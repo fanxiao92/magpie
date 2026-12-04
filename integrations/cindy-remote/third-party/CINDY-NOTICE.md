@@ -1,0 +1,11 @@
+# Cindy source attribution
+
+Source: https://github.com/makecindy/cindy
+
+Revision: e39f54d24165ad2e4d03988e66ed928efda883c2
+
+The generated src/cindy-upstream/{auth,link,credential}.js files bundle selected code from packages/auth-client, packages/device-link, packages/device-link-protocol, and the Desktop account-vault commit and cross-process lock modules. The lock's logger is replaced with an injected silent logger; its locking logic is unchanged. Copyright XD Inc. and Cindy contributors. Licensed under Apache-2.0; see CINDY-LICENSE. zod remains an external runtime dependency. No Cindy desktop process is used.
+
+Rebuild with npm run build:cindy after obtaining this revision in the adjacent cindy-source directory.
+
+This Magpie integration preserves the upstream notice above. Its extracted files are under src/core/cindy-upstream; the original pi-remote-providers package performed the extraction. VENDOR.json records the exact copied module hashes. The native Magpie adapter does not depend on the Pi SDK.

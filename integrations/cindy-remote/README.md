@@ -1,0 +1,79 @@
+# Cindy Remote for Magpie
+
+This fork adds a native provider plugin for existing, authorized Cindy provider shares. Magpie supplies its local gateway and protocol translators; the plugin supplies Cindy account renewal, share discovery and remote text turns. It does not use the local Pi CLI or Pi SDK. The supplier's existing remote-agent protocol still runs an isolated Pi Agent on the supplier.
+
+The verified `pi-remote-providers` 0.1.2 local package is an independent fallback. Installing this plugin does not change its files, configuration or model selection.
+
+## Install and connect
+
+Windows and the Windows account that owns the current Cindy login are required for this first version. Install Node.js 22.19+ to install/test the package. Magpie runs the plugin on its own Bun runtime.
+
+From this fork's root:
+
+```powershell
+npm ci --prefix integrations/cindy-remote --ignore-scripts
+magpie plugin add ./integrations/cindy-remote
+magpie plugin login cindy-remote
+magpie serve
+```
+
+`plugin login` explicitly adopts Cindy's current account. It asks for no API key and submits no provider-share join request. Defaults use `%APPDATA%\CindyGlobal`; for another Cindy profile, set plugin package options before login:
+
+```powershell
+magpie plugin options ./integrations/cindy-remote '{"profile":"C:\\path\\to\\CindyGlobal","share":"yan","shareRegion":"cn"}'
+```
+
+`share` optionally selects an owner display name or a share ID. Leave it out to list all active shares in `shareRegion` (the source account's region by default). An explicit `sourceDeviceId` is also supported. Use the same plugin path as the installed entry when setting its options. After changing package options, sign in again if adopting another profile/account.
+
+For a separate Magpie configuration, set an absolute `XDG_CONFIG_HOME` before **every** command; Magpie keeps its files in `<XDG_CONFIG_HOME>/magpie`. Set `MAGPIE_NO_ACCOUNTS=1` to disable discovery of other applications' subscription accounts. The development verification uses a separate configuration and `MAGPIE_ADDR=127.0.0.1:3426`, leaving the default gateway and all agent configs alone.
+
+After installing and signing in under that configuration, `./integrations/cindy-remote/start.ps1 -Magpie <binary> -ConfigRoot <the-same-XDG_CONFIG_HOME>` starts a loopback gateway on port 3426. Its default configuration root is `~/.config/cindy-remote-gateway`; use the same root for installation and login. `-Port` changes the port and `-BunPath` selects an existing Bun runtime. The script restores its environment when the gateway stops.
+
+## Connect a client
+
+With that development gateway running, use:
+
+```text
+OpenAI base URL: http://127.0.0.1:3426/v1
+API key: magpie (Magpie's default loopback gateway setting)
+Model: choose the exact id returned by GET /v1/models
+```
+
+The model IDs have the form `cindy-remote/<share-id>/<supplier-model-id>`. Share IDs keep identically named models from different suppliers separate. Display names include the supplier's name. Use Magpie's gateway access controls for a gateway shared beyond loopback; the Cindy token is never the client's API key.
+
+Magpie's Chat Completions, Responses and Anthropic Messages translators can all reach the text adapter. A coding client must disable its tools for now.
+
+## Authorization and state
+
+- `plugin-auth.json` contains only a nonsecret adoption marker and the selected profile, source device ID and account key. No Cindy refresh/access token is copied into it or this package.
+- The selected profile's `Local State` and `.enc` records are read through Windows DPAPI. Source refresh uses Cindy's device identity; rotated credentials are committed under Cindy's existing account-vault lock and commit rule. Access tokens renew five minutes before expiry.
+- `<Magpie config>/cindy-remote/cindy-remote-device.json` keeps Magpie's own device identity, separate from the fallback Pi package. A supported device handoff obtains its device session; the resulting short-lived credentials stay in memory and renew as needed.
+- Each request checks the source account and re-reads share authorization and the supplier's live model catalog before sending. Logout/account changes stop reuse; sign in again to adopt an intended account. No automatic share application is sent.
+- The native plugin runs once in Magpie's existing plugin host; it starts no second HTTP server. Its models use a nonresolving `.invalid` API URL because all requests are handled by its custom fetch. No request goes to that hostname.
+
+## Current limits
+
+This is the same text-only remote-agent adapter as the fallback, exposed through Magpie. Tools, tool history, images, assistant prefills and structured-output requests are rejected before a model call. Reasoning output is not advertised. Multi-turn text is reconstructed as a transcript; it is not the model's native message/session API. Sampling parameters and token caps are not forwarded by the current supplier Agent protocol. Unknown usage is omitted by the plugin (Magpie may represent it as zero); zero is not a measured token count.
+
+Each accepted model request is sent once by the plugin. A failed or incomplete turn is reported, never replayed by this adapter; Magpie routing and client retry settings remain independent. Cancellation releases the remote run. Text that changes an already streamed prefix is reported as an error, rather than silently presenting a different completion.
+
+The source profile remains machine/user-bound Windows storage. Copying `.enc` files to another Windows account or computer is not a login method. A gateway can run without the Cindy desktop process once that profile's authorized login exists.
+
+## Verify
+
+Offline tests never read a real Cindy account or call a supplier:
+
+```powershell
+npm test --prefix integrations/cindy-remote
+bun test integrations/cindy-remote/test/provider.test.mjs
+```
+
+The following is an explicit **live** check. It lists the gateway's authorized models and sends one real model request per selected API, without retrying failures:
+
+```powershell
+node integrations/cindy-remote/scripts/verify-live.mjs --base-url http://127.0.0.1:3426
+```
+
+Use `--cases stream,responses,messages` to select checks, `--model <exact-id>` to select another model, and `--output <path>` for a credential-free receipt. A gateway with a nondefault key reads it from `MAGPIE_GATEWAY_KEY`, never a command-line argument.
+
+The extracted core is a pinned copy of `pi-remote-providers` 0.1.2's Cindy modules. Its source hashes and upstream Cindy revision are in [third-party/VENDOR.json](third-party/VENDOR.json). Both original MIT and upstream Apache-2.0 licenses are included in `third-party/`.
