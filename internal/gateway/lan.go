@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -34,11 +35,18 @@ import (
 // (127.0.0.1 behind Tailscale Serve, one interface's address) is kept
 // while shared too: sharing asks remote callers for a gateway key, and
 // never widens the listener past the address the user chose (#1112).
-func listenAddr() string {
-	if s := settings.Load(); s.LAN && pinnedHost() == "" {
-		return "0.0.0.0:" + Port()
+func listenAddr() string { return listenAddrOf(settings.Load()) }
+
+// listenAddrOf is listenAddr by the settings st.
+func listenAddrOf(st settings.Settings) string {
+	a := os.Getenv("MAGPIE_ADDR")
+	if a == "" {
+		a = settings.SavedAddrOf(st)
 	}
-	return Addr()
+	if st.LAN && pinnedHost() == "" {
+		return "0.0.0.0:" + portOf(a)
+	}
+	return a
 }
 
 // pinnedHost is the host MAGPIE_ADDR names, "" when it isn't set or names
@@ -59,8 +67,11 @@ func pinnedHost() string {
 }
 
 // Port is the gateway's port.
-func Port() string {
-	_, p, err := net.SplitHostPort(Addr())
+func Port() string { return portOf(Addr()) }
+
+// portOf is the port of the gateway's address a.
+func portOf(a string) string {
+	_, p, err := net.SplitHostPort(a)
 	if err != nil {
 		return strconv.Itoa(settings.DefaultPort)
 	}
@@ -508,6 +519,14 @@ func (s *Server) listen(addr string) (net.Listener, error) {
 // Relisten moves the gateway to where settings now say it listens — onto
 // the network or back to loopback, or to another port. Requests in flight
 // finish.
+//
+// A move it can't make leaves the gateway where it was only when that
+// place is no wider than where settings say (wider): sharing turned off
+// ends off the network whatever the bind on loopback says. It was put back
+// on [::] when 127.0.0.1 was refused for a moment, and stayed shared
+// (#9050, WSL: "can't move to 127.0.0.1:37963 ... address already in
+// use"). Then it listens nowhere (offline) until a look of
+// followSavedAddr's binds where settings say.
 func (s *Server) Relisten() error {
 	migrateLANKeyBestEffort()
 	s.lnMu.Lock()
@@ -515,21 +534,53 @@ func (s *Server) Relisten() error {
 	if s.ln == nil {
 		return nil // not serving
 	}
-	// where it listens now is what a command in another shell is told
-	defer func() { recordListening(s.ln.Addr()) }()
-	to := listenAddr()
+	// where it listens now is what a command in another shell is told,
+	// and nothing while it listens nowhere
+	defer func() {
+		if s.offline() {
+			forgetListening()
+			return
+		}
+		recordListening(s.ln.Addr())
+	}()
+	// one read of settings.json decides the move, the port included: a
+	// look that found the file whole, then a read here that caught another
+	// program's write of it (truncated first) moved the gateway to the
+	// defaults' 127.0.0.1:3425, or to the last good generation's place
+	// (#9094 again, ubuntu CI at 4700f8a21a). The write's end wakes
+	// followSavedAddr, which moves it then.
+	to, whole := savedListenAddr()
+	if !whole {
+		return nil
+	}
 	// 0.0.0.0 reads back as [::]: by string it was never the same, and
 	// every look closed and opened the socket again
 	if listensAt(s.ln.Addr(), to) {
 		return nil
 	}
-	was := s.ln.Addr().String()
-	// another port (Settings' port changed): the new one is taken up before
-	// the old one lets go, so one the gateway can't have leaves it serving
-	// where it was
-	if _, p, _ := net.SplitHostPort(was); p != Port() {
+	// listening nowhere, after a move it couldn't make: where settings
+	// say, once it can
+	if s.offline() {
 		ln, err := s.listen(to)
 		if err != nil {
+			return err
+		}
+		s.ln.Close()
+		s.ln = ln
+		return nil
+	}
+	was := s.ln.Addr().String()
+	stay := !wider(was, to)
+	// another port (Settings' port changed): the new one is taken up before
+	// the old one lets go, so one the gateway can't have leaves it serving
+	// where it was, unless that is wider than where it goes
+	if _, p, _ := net.SplitHostPort(was); p != portOf(to) {
+		ln, err := s.listen(to)
+		if err != nil {
+			if !stay {
+				s.goOffline()
+				return closedFor(was, to, err)
+			}
 			return err
 		}
 		old := s.ln
@@ -540,15 +591,55 @@ func (s *Server) Relisten() error {
 	// the port is the same, so the old one goes first
 	s.ln.Close()
 	ln, err := s.listenOnceFreed(to)
-	if err != nil {
-		if ln, _ = s.listenOnceFreed(was); ln == nil {
-			return err
-		}
+	if err == nil {
 		s.ln = ln
+		return nil
+	}
+	if !stay {
+		s.goOffline()
+		return closedFor(was, to, err)
+	}
+	if ln, _ = s.listenOnceFreed(was); ln == nil {
+		// not back where it was either: listening nowhere, rather than
+		// on a socket it closed, which ended the gateway
+		s.goOffline()
 		return err
 	}
 	s.ln = ln
-	return nil
+	return err
+}
+
+// closedFor is the error of a move off the network that couldn't bind:
+// the wider socket was closed all the same.
+func closedFor(was, to string, err error) error {
+	return fmt.Errorf("stopped listening on %s, and listens on %s once it can: %w", was, to, err)
+}
+
+// wider is whether a listener at was takes connections one at to doesn't:
+// every interface beside one address, or an address other computers reach
+// beside loopback. An address that doesn't parse is wider: unknown.
+func wider(was, to string) bool {
+	wh, _, err := net.SplitHostPort(was)
+	if err != nil {
+		return true
+	}
+	th, _, err := net.SplitHostPort(to)
+	if err != nil {
+		return true
+	}
+	if wh == "localhost" {
+		return false
+	}
+	w, t := net.ParseIP(wh), net.ParseIP(th)
+	switch {
+	case w != nil && w.IsLoopback():
+		return false
+	case th == "" || t != nil && t.IsUnspecified():
+		return false
+	case wh == "" || w != nil && w.IsUnspecified():
+		return true
+	}
+	return w == nil || t == nil || !w.Equal(t)
 }
 
 // closedSocketFor is how long a move on one port waits for the socket it
@@ -904,6 +995,13 @@ func accountOf(p provider.Provider) string {
 func appendUsage(r *http.Request, rec usage.Record) {
 	if rec.Session == "" {
 		rec.Session = sessionOf(r.Header)
+	}
+	if rec.Session == "" {
+		// an advisor call magpie made, in the session it was made for
+		var native string
+		if rec.Session, native = advisedFor(r); rec.NativeSession == "" {
+			rec.NativeSession = native
+		}
 	}
 	if rec.Subagent == "" {
 		rec.Subagent, rec.ParentAgent = subagentOf(r.Header)
