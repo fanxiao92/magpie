@@ -9,7 +9,7 @@ import { readJSON } from "../src/storage.js"
 
 const source = () => ({ data: [
   { id: "supplier/sol", display_name: "Supplier · Sol", context_window: 500000, max_output_tokens: 128000, reasoning: false, tool_call: false, modalities: { input: ["text"], output: ["text"] } },
-  { id: "supplier/astra", display_name: "Supplier · Astra", context_window: 272000, max_output_tokens: 128000, reasoning: true, supported_reasoning_levels: ["low", "high", "xhigh"], tool_call: true, modalities: { input: ["text", "image"], output: ["text"] }, pricing: { prompt: "0.000002", completion: "0.00001" } },
+  { id: "supplier/astra", display_name: "Supplier · Astra", context_window: 272000, max_output_tokens: 128000, reasoning: true, supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "xhigh" }], tool_call: true, modalities: { input: ["text", "image"], output: ["text"] }, pricing: { prompt: "0.000002", completion: "0.00001" } },
 ] })
 function setup({ fetch } = {}) {
   let credential, catalog = source(), request, cache
@@ -52,6 +52,21 @@ test("login validates the gateway and populates all models without models.json e
   assert.equal(f.request.init.headers.Authorization, "Bearer magpie")
   assert.equal(f.request.init.redirect, "error")
   assert.equal(JSON.stringify(f.cache).includes('"key"'), false)
+})
+
+test("reasoning levels accept Magpie objects and flat names, preserving the remote off capability", () => {
+  const row = { id: "remote/sol", owned_by: "cindy-remote", reasoning: true, tool_call: false,
+    supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max", "ultra"].map(effort => ({ effort })) }
+  const mapped = modelCatalog({ data: [row] }, gatewayURL()).models[0]
+  assert.deepEqual(mapped.thinkingLevelMap, { minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max", off: null })
+  assert.equal(mapped.compat.supportsReasoningEffort, true)
+  assert.equal(mapped.magpie.tools, false)
+  assert.ok(mapped.magpie.reasoningLevels.includes("ultra"))
+  const toggle = modelCatalog({ data: [{ ...row, supported_reasoning_levels: [], reasoning_levels: ["none", "low", "high"] }] }, gatewayURL()).models[0]
+  assert.equal(toggle.thinkingLevelMap.off, "none")
+  assert.equal(toggle.thinkingLevelMap.high, "high")
+  const other = modelCatalog({ data: [{ ...row, owned_by: "ordinary-api" }] }, gatewayURL()).models[0]
+  assert.equal(other.thinkingLevelMap.off, undefined)
 })
 
 test("refresh adds/removes gateway models and offline failures retain the last successful catalog", async () => {

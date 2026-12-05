@@ -6,7 +6,7 @@ import { spawn } from "node:child_process"
 import { parseArgs } from "node:util"
 import { fetchCatalog } from "../src/catalog.js"
 
-const { values } = parseArgs({ options: { "package-dir": { type: "string" }, model: { type: "string" }, output: { type: "string" } } })
+const { values } = parseArgs({ options: { "package-dir": { type: "string" }, model: { type: "string" }, thinking: { type: "string", default: "off" }, output: { type: "string" } } })
 const packageRoot = resolve(values["package-dir"] || fileURLToPath(new URL("../", import.meta.url)))
 const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent")
 const auth = JSON.parse(await readFile(join(agentDir, "auth.json"), "utf8"))?.magpie
@@ -21,7 +21,7 @@ const selected = values.model ? catalog.models.filter(model => model.id === valu
 if (!selected.length) throw new Error("No matching authorized gateway model")
 const report = { startedAt: new Date().toISOString(), client: `Pi ${version}`, provider: "magpie", baseUrl,
   discovery: catalog.source, discoveredModels: catalog.models.map(m => ({ id: m.id, name: m.name, tools: m.magpie.tools })),
-  checks: [], toolsEnabledInPi: true, modelIdsHandConfigured: false, retries: false }
+  checks: [], thinkingLevel: values.thinking, toolsEnabledInPi: true, modelIdsHandConfigured: false, retries: false }
 const scratchRoot = resolve(tmpdir()), directory = resolve(await mkdtemp(join(scratchRoot, "pi-magpie-live-")))
 const within = relative(scratchRoot, directory)
 if (!within || within.startsWith("..") || isAbsolute(within)) throw new Error("Invalid verification directory")
@@ -31,7 +31,7 @@ try {
     const expected = "PI_MAGPIE_ALL_MODELS_OK"
     const args = [cli, "--agent-dir", directory, "--no-extensions", "-e", packageRoot, "--no-mcp", "--no-skills",
       "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve", "--no-session",
-      "--provider", "magpie", "--model", model.id, "--thinking", "off", "--mode", "json", "--print",
+      "--provider", "magpie", "--model", model.id, "--thinking", values.thinking, "--mode", "json", "--print",
       `Reply with exactly ${expected}. Do not call any tools.`]
     const began = Date.now()
     const child = spawn(process.execPath, args, { cwd: directory, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],

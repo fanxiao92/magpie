@@ -25,7 +25,9 @@ export function modelCatalog(value, baseUrl) {
     if (Array.isArray(output) && output.length && !output.includes("text")) { skipped.push(row.id); continue }
     const contextWindow = Number(positive(row.context_window, row.context_length, row.max_input_tokens) || 32768)
     const maxTokens = Math.min(contextWindow, Number(positive(row.max_output_tokens, row.max_tokens) || 4096))
-    const levels = row.supported_reasoning_levels || row.reasoning_levels
+    const normalizeLevels = values => Array.isArray(values) ? [...new Set(values.map(value => typeof value === "string" ? value : value?.effort).filter(value => typeof value === "string"))] : []
+    const declaredLevels = normalizeLevels(row.supported_reasoning_levels)
+    const levels = declaredLevels.length ? declaredLevels : normalizeLevels(row.reasoning_levels)
     const tools = typeof row.tool_call === "boolean" ? row.tool_call : Array.isArray(row.supported_parameters) ? row.supported_parameters.includes("tools") : true
     const reasoning = row.reasoning === true
     const model = { type: "chat", id: row.id, name: row.magpie_label || row.display_name || row.name || row.id,
@@ -34,12 +36,14 @@ export function modelCatalog(value, baseUrl) {
       contextWindow, maxTokens,
       cost: { input: money(row.pricing?.prompt), output: money(row.pricing?.completion),
         cacheRead: money(row.pricing?.input_cache_read), cacheWrite: money(row.pricing?.input_cache_write) },
-      compat: { supportsStore: false },
+      compat: { supportsStore: false, supportsReasoningEffort: reasoning },
       magpie: { tools, ownedBy: row.owned_by || "", limitsKnown: !!positive(row.context_window, row.context_length),
-        pricingKnown: !!row.pricing, textOnly: !tools && !reasoning && !row.modalities?.input?.includes("image") },
+        pricingKnown: !!row.pricing, textOnly: !tools && !row.modalities?.input?.includes("image"), reasoningLevels: levels },
     }
     if (reasoning && Array.isArray(levels) && levels.length) {
       model.thinkingLevelMap = Object.fromEntries(["minimal", "low", "medium", "high", "xhigh", "max"].map(level => [level, levels.includes(level) ? level : null]))
+      if (levels.includes("none") || levels.includes("off")) model.thinkingLevelMap.off = levels.includes("none") ? "none" : "off"
+      else if (row.owned_by === "cindy-remote") model.thinkingLevelMap.off = null
     }
     models.push(model)
   }

@@ -1,6 +1,6 @@
 {
   "name": "pi-magpie",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Log in to Magpie from Pi and automatically discover every gateway chat model",
   "type": "module",
   "license": "MIT",

@@ -3,7 +3,7 @@ import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
 import { receivedShares, connectShare } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
-import { sharedModels } from "./catalog.js"
+import { sharedModels, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL } from "./core/cindy-upstream/link.js"
 
 export async function createBackend(config, { directory, share, shareRegion }) {
@@ -38,11 +38,13 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         if (!row) throw new Error("This Cindy share is no longer authorized")
         const connection = await connectShare(account, current, row, { signal })
         try {
-          if (!sharedModels(await connection.invoke("maker:provider:list", []), row).some(m => m.id === route.id && m.model === route.model && m.agentKind === route.agentKind)) {
+          const selected = sharedModels(await connection.invoke("maker:provider:list", []), row).find(m => m.id === route.id && m.model === route.model && m.agentKind === route.agentKind)
+          if (!selected) {
             throw new Error("This model is no longer available in the authorized share")
           }
+          const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
           yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
-            prompt: request.prompt, instructions: request.instructions, effort: request.effort,
+            prompt: request.prompt, instructions: request.instructions, ...thinking,
             signal, applicationId: "magpie-cindy-remote" })
         } finally { connection.close() }
       },

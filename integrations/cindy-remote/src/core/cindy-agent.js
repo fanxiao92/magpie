@@ -30,7 +30,7 @@ export function clientOnlyReply(request, allowedModels = []) {
  * This first vertical slice verifies a text turn without granting file/command
  * access or replaying an ambiguous open/send operation. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {} }) {
+  effort, thinkingEnabled, agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {} }) {
   const runId = randomUUID(), sessionId = randomUUID(), callId = randomUUID();
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
@@ -42,7 +42,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   }
   const payload = {
     sessionId, virtualWorkspace: true,
-    options: { model, providerId, ...(effort ? { effort } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
+    options: { model, providerId, ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
       userPrompt: instructions,
       localApplication: { mcpName: "pi_client", hostToolsOnly: true,
         storageKey: createHash("sha256").update(applicationId).digest("hex") } },

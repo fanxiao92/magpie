@@ -28,12 +28,13 @@ function run(args, directory) {
   })
 }
 
-test("real Pi lists the complete gateway catalog and completes a local read tool loop", { timeout: 60000 }, async t => {
+test("real Pi lists the full catalog, sends selected thinking levels and completes a local read tool loop", { timeout: 60000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "pi-magpie-native-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const marker = join(directory, "fixture.txt")
   await writeFile(marker, "MAGPIE_LOCAL_READ_中文🙂")
   let calls = 0
+  const thinking = []
   const server = createServer(async (request, response) => {
     if (request.headers.authorization !== `Bearer ${key}`) { response.writeHead(401).end(); return }
     if (request.url === "/v1/models") {
@@ -45,10 +46,20 @@ test("real Pi lists the complete gateway catalog and completes a local read tool
     if (request.url === "/v1/magpie/accounts?models=full") {
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ on: true, models: [
         { id: "fixture/not-picked", display_name: "Unpicked fixture", context_window: 32768, max_output_tokens: 1024, tool_call: true },
+        { id: "fixture/thinking", display_name: "Remote thinking fixture", owned_by: "cindy-remote", context_window: 32768, max_output_tokens: 1024, tool_call: false, reasoning: true,
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "max" }] },
       ] }] })); return
     }
     const chunks = []; for await (const chunk of request) chunks.push(chunk)
     const body = JSON.parse(Buffer.concat(chunks))
+    if (body.model === "fixture/thinking") {
+      assert.ok(!body.tools?.length)
+      thinking.push(body.reasoning_effort)
+      response.writeHead(200, { "content-type": "text/event-stream" })
+      response.end("data: " + JSON.stringify({ id: "fixture-thinking", object: "chat.completion.chunk", created: 1, model: body.model,
+        choices: [{ index: 0, delta: { role: "assistant", content: "MAGPIE_THINKING_OK" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n")
+      return
+    }
     calls++
     assert.equal(body.model, "fixture/tools")
     assert.ok(body.tools.some(tool => tool.function?.name === "read"))
@@ -80,4 +91,10 @@ test("real Pi lists the complete gateway catalog and completes a local read tool
   assert.match(result.stdout, /MAGPIE_TOOL_LOOP_OK/)
   assert.match(result.stdout, /tool_execution_start/)
   assert.equal(calls, 2)
+  for (const level of ["high", "max"]) {
+    const result = await run(["--provider", "magpie", "--model", "fixture/thinking", "--thinking", level, "--mode", "json", "--print", "Reply with the marker."], directory)
+    assert.equal(result.code, 0, result.stderr + result.stdout)
+    assert.match(result.stdout, /MAGPIE_THINKING_OK/)
+  }
+  assert.deepEqual(thinking, ["high", "max"])
 })

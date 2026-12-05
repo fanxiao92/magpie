@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { sharedModels } from "../src/catalog.js"
+import { sharedModels, thinkingForModel } from "../src/catalog.js"
 import { askCindyShare } from "../src/core/cindy-agent.js"
 
 const share = { shareId: "fixture-share", providerId: "openai", providerLabel: "OpenAI group", owner: { displayName: "fixture-owner" } }
@@ -30,6 +30,22 @@ test("a catalog row with missing limits is retained with conservative limits", (
   assert.equal(rows[0].output, 4096)
 })
 
+test("thinking levels and defaults come from the selected engine, separately from tools", () => {
+  const value = { providers: [{ id: "openai", models: {
+    pi: [model("chatgpt/gpt-current", { efforts: ["low", "high", "max"], defaultEffort: "high" })],
+    codex: [model("gpt-current", { efforts: ["low", "ultra"] }), model("gpt-previous", { efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "medium", reasoningRequired: true, thinkingToggle: true })],
+  } }] }
+  const rows = sharedModels(value, share)
+  assert.deepEqual(rows[0].efforts, ["low", "high", "max"])
+  assert.equal(rows[0].defaultEffort, "high")
+  assert.deepEqual(rows[1].efforts, ["low", "medium", "high", "xhigh", "max", "ultra"])
+  assert.deepEqual(thinkingForModel(rows[1]), { effort: "medium", thinkingEnabled: true })
+  assert.deepEqual(thinkingForModel(rows[1], "high"), { effort: "high", thinkingEnabled: true })
+  assert.throws(() => thinkingForModel(rows[1], "none"), error => error.status === 400)
+  assert.throws(() => thinkingForModel(rows[0], "ultra"), error => error.code === "unsupported_reasoning_effort")
+  assert.deepEqual(thinkingForModel({ ...rows[0], canDisableThinking: true }, "none"), { thinkingEnabled: false })
+})
+
 for (const agentKind of ["pi", "codex", "claude-code"]) test(`remote turn opens the selected ${agentKind} engine and keeps tools disabled`, async () => {
   const operations = []
   let opened, sent, polled = 0
@@ -53,9 +69,11 @@ for (const agentKind of ["pi", "codex", "claude-code"]) test(`remote turn opens 
     return {}
   } }
   const events = []
-  for await (const event of askCindyShare(connection, { providerId: "openai", model: "fixture-model", prompt: "hello", agentKind })) events.push(event)
+  for await (const event of askCindyShare(connection, { providerId: "openai", model: "fixture-model", prompt: "hello", agentKind, effort: "high", thinkingEnabled: true })) events.push(event)
   assert.equal(opened.agentKind, agentKind)
   assert.equal(opened.payload.json.options.model, "fixture-model")
+  assert.equal(opened.payload.json.options.effort, "high")
+  assert.equal(opened.payload.json.options.thinkingEnabled, true)
   assert.equal(opened.payload.json.options.localApplication.hostToolsOnly, true)
   assert.equal(sent.payload.json[1].toolsDisabled, true)
   assert.ok(events.some(e => e.type === "done"))

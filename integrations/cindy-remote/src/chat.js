@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { thinkingForModel } from "./catalog.js"
 
 const fail = message => { throw Object.assign(new Error(message), { status: 400, code: "unsupported_request" }) }
 const encoder = new TextEncoder()
@@ -19,8 +20,8 @@ export function readChat(body) {
   if (!transcript.length || transcript.at(-1).role !== "user") fail("The last conversation message must be from the user")
   const prompt = transcript.length === 1 ? transcript[0].text : "Continue this conversation. Reply to the last user message:\n" + JSON.stringify(transcript)
   const effort = body.reasoning_effort
-  if (effort && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) fail("Unsupported reasoning_effort")
-  return { prompt, instructions: instructions.join("\n\n"), ...(effort && effort !== "none" ? { effort } : {}) }
+  if (effort !== undefined && !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) fail("Unsupported reasoning_effort")
+  return { prompt, instructions: instructions.join("\n\n"), ...(effort !== undefined ? { effort } : {}) }
 }
 
 export function errorResponse(error, started = false) {
@@ -53,7 +54,8 @@ async function* textDeltas(events) {
 /** The upstream is an isolated Agent text turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
 export async function chatResponse(body, route, backend, signal) {
-  const request = readChat(body)
+  const { effort, ...parsed } = readChat(body)
+  const request = { ...parsed, ...thinkingForModel(route, effort) }
   const id = "chatcmpl-" + randomUUID(), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
   const ctl = new AbortController()

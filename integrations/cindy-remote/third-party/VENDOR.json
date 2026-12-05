@@ -5,7 +5,7 @@
   "files": {
     "cindy-account.js": "2cb5c45f271d757880b986cb0ab5ddebc28217f1d292a63e5afd4a06d256644d",
     "cindy-shares.js": "6bbfe7979adde9fbed2de811731703fef5bdf40159881e9f4d686cdff5ca940a",
-    "cindy-agent.js": "abe5dd7b0aa95edabbb69a6f6262f7b591e18501bc53b70bb00dc915c2d52a6e",
+    "cindy-agent.js": "c3a4424c5f0317a292ac76d4adfde419b057ecd8db6dc15ac0950e9345028483",
     "cindy-session.js": "2e2fe078ad444e5165ce1a3d3a21b518eaa69f5df461061e5079d8452ff3df0a",
     "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",
@@ -15,7 +15,7 @@
   "localPatches": {
     "cindy-agent.js": {
       "originalSha256": "1e1784581e8549b3f2e22634a17c788cf8ffde74e8c7cad6c9a6ac10464d9fec",
-      "description": "Select and validate the supplier engine (Pi, Codex or Claude Code) instead of hardcoding Pi; allow 90s startup and 60s long-poll transport budgets for remote group members, without replay. Client-only isolation remains unchanged."
+      "description": "Select and validate the supplier engine; use bounded 90s startup/60s poll transport budgets; forward an explicit thinkingEnabled setting independently of tools. No request replay; client-only isolation is unchanged."
     }
   }
 }
