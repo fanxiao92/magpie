@@ -1,6 +1,6 @@
 # Cindy Remote for Magpie
 
-This fork adds a native provider plugin for existing, authorized Cindy provider shares. Magpie supplies its local gateway and protocol translators; the plugin supplies Cindy account renewal, share discovery and remote text turns. It does not use the local Pi CLI or Pi SDK. The supplier's existing remote-agent protocol still runs an isolated Pi Agent on the supplier.
+This fork adds a native provider plugin for existing, authorized Cindy provider shares. Magpie supplies its local gateway and protocol translators; the plugin supplies Cindy account renewal, share discovery and remote text turns. It does not use the local Pi CLI or Pi SDK. The supplier's existing remote-agent protocol runs an isolated session with the engine that actually serves the selected model (Pi, Codex or Claude Code).
 
 The verified `pi-remote-providers` 0.1.2 local package is an independent fallback. Installing this plugin does not change its files, configuration or model selection.
 
@@ -39,7 +39,9 @@ API key: magpie (Magpie's default loopback gateway setting)
 Model: choose the exact id returned by GET /v1/models
 ```
 
-The model IDs have the form `cindy-remote/<share-id>/<supplier-model-id>`. Share IDs keep identically named models from different suppliers separate. Display names include the supplier's name. Use Magpie's gateway access controls for a gateway shared beyond loopback; the Cindy token is never the client's API key.
+Model discovery merges all three engine directories that the supplier declares available. The Pi route is preferred when the same ChatGPT model also exists in Codex; a Codex-only model is retained with its native model ID and runs Codex. Existing Pi model IDs remain `cindy-remote/<share-id>/<supplier-model-id>`; additional routes include the engine: `cindy-remote/<share-id>/codex/<supplier-model-id>` (or `claude-code`). Share IDs keep identically named models from different suppliers separate. The supplier's projected directory controls visibility and authorization; the adapter does not discard an owner-visible model merely because its default visibility is false. Unknown limits use conservative fallbacks rather than hiding the model.
+
+Display names include the supplier's name. Use Magpie's gateway access controls for a gateway shared beyond loopback; the Cindy token is never the client's API key. Local API connections such as Cindy's sub2api can separately be configured as ordinary Magpie API-key providers, keeping their native tools and capabilities; they do not need the remote text adapter.
 
 Magpie's Chat Completions, Responses and Anthropic Messages translators can all reach the text adapter. [Pi Magpie](../pi-magpie/README.md) supplies native Pi login and complete model discovery and automatically selects text mode for this adapter. Other coding clients must disable tools for this adapter until a tool bridge exists.
 
@@ -56,6 +58,8 @@ Magpie's Chat Completions, Responses and Anthropic Messages translators can all 
 This is the same text-only remote-agent adapter as the fallback, exposed through Magpie. Tools, tool history, images, assistant prefills and structured-output requests are rejected before a model call. Reasoning output is not advertised. Multi-turn text is reconstructed as a transcript; it is not the model's native message/session API. Sampling parameters and token caps are not forwarded by the current supplier Agent protocol. Unknown usage is omitted by the plugin (Magpie may represent it as zero); zero is not a measured token count.
 
 Each accepted model request is sent once by the plugin. A failed or incomplete turn is reported, never replayed by this adapter; Magpie routing and client retry settings remain independent. Cancellation releases the remote run. Text that changes an already streamed prefix is reported as an error, rather than silently presenting a different completion.
+
+Opening an isolated engine allows 90 seconds and each transport long-poll allows 60 seconds, accommodating cold starts and another member of a supplier group. These are bounded waits, not retries; other protocol operations retain 30-second transport limits.
 
 The source profile remains machine/user-bound Windows storage. Copying `.enc` files to another Windows account or computer is not a login method. A gateway can run without the Cindy desktop process once that profile's authorized login exists.
 
@@ -76,4 +80,4 @@ node integrations/cindy-remote/scripts/verify-live.mjs --base-url http://127.0.0
 
 Use `--cases stream,responses,messages` to select checks, `--model <exact-id>` to select another model, and `--output <path>` for a credential-free receipt. A gateway with a nondefault key reads it from `MAGPIE_GATEWAY_KEY`, never a command-line argument.
 
-The extracted core is a pinned copy of `pi-remote-providers` 0.1.2's Cindy modules. Its source hashes and upstream Cindy revision are in [third-party/VENDOR.json](third-party/VENDOR.json). Both original MIT and upstream Apache-2.0 licenses are included in `third-party/`.
+The extracted core originates from `pi-remote-providers` 0.1.2's Cindy modules. The local agent-engine selection patch, original source hash, current file hashes and upstream Cindy revision are recorded in [third-party/VENDOR.json](third-party/VENDOR.json). Both original MIT and upstream Apache-2.0 licenses are included in `third-party/`.

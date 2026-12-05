@@ -3,6 +3,8 @@ import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
 import { receivedShares, connectShare } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
+import { sharedModels } from "./catalog.js"
+import { REMOTE_AGENT_CHANNEL } from "./core/cindy-upstream/link.js"
 
 export async function createBackend(config, { directory, share, shareRegion }) {
   const bridge = createCindySessionBridge(config)
@@ -13,8 +15,6 @@ export async function createBackend(config, { directory, share, shareRegion }) {
     const region = shareRegion || bridge.region
     if (!["cn", "global"].includes(region)) throw new Error("shareRegion must be cn or global")
     const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
-    const modelsOf = (catalog, row) => (catalog.providers?.find(p => p.id === row.providerId)?.models?.pi ?? [])
-      .filter(m => !m.disabled && m.defaultEnabled !== false && Number.isFinite(m.contextWindow) && Number.isFinite(m.maxOutput))
     const session = signal => receivedShares(account, null, { region, signal })
     return {
       metadata: { profile: bridge.profile, sourceDeviceId: bridge.sourceDeviceId, accountKey: bridge.accountKey },
@@ -25,11 +25,9 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         for (const row of current.shares.filter(matches)) {
           const connection = await connectShare(account, current, row, { signal })
           try {
-            for (const model of modelsOf(await connection.invoke("maker:provider:list", []), row)) {
-              result.push({ id: `${row.shareId}/${model.id}`, model: model.id, shareId: row.shareId,
-                name: `${row.providerLabel} · ${row.owner?.displayName || "Shared"} · ${model.name || model.id}`,
-                context: model.contextWindowOverride ?? model.contextWindow, output: model.maxOutput })
-            }
+            const caps = await connection.invoke(REMOTE_AGENT_CHANNEL, [{ op: "caps" }])
+            const agents = (caps.agents || []).filter(a => a.available).map(a => a.kind)
+            result.push(...sharedModels(await connection.invoke("maker:provider:list", []), row, agents))
           } finally { connection.close() }
         }
         return result
@@ -40,10 +38,10 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         if (!row) throw new Error("This Cindy share is no longer authorized")
         const connection = await connectShare(account, current, row, { signal })
         try {
-          if (!modelsOf(await connection.invoke("maker:provider:list", []), row).some(m => m.id === route.model)) {
+          if (!sharedModels(await connection.invoke("maker:provider:list", []), row).some(m => m.id === route.id && m.model === route.model && m.agentKind === route.agentKind)) {
             throw new Error("This model is no longer available in the authorized share")
           }
-          yield* askCindyShare(connection, { providerId: row.providerId, model: route.model,
+          yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
             prompt: request.prompt, instructions: request.instructions, effort: request.effort,
             signal, applicationId: "magpie-cindy-remote" })
         } finally { connection.close() }

@@ -8,4 +8,4 @@ The generated src/cindy-upstream/{auth,link,credential}.js files bundle selected
 
 Rebuild with npm run build:cindy after obtaining this revision in the adjacent cindy-source directory.
 
-This Magpie integration preserves the upstream notice above. Its extracted files are under src/core/cindy-upstream; the original pi-remote-providers package performed the extraction. VENDOR.json records the exact copied module hashes. The native Magpie adapter does not depend on the Pi SDK.
+This Magpie integration preserves the upstream notice above. Its extracted files are under src/core/cindy-upstream; the original pi-remote-providers package performed the extraction. VENDOR.json records current module hashes and the local cindy-agent.js patch that selects the supplier's actual agent engine instead of always opening Pi. The native Magpie adapter does not depend on the Pi SDK.

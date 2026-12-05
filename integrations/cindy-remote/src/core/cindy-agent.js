@@ -30,12 +30,15 @@ export function clientOnlyReply(request, allowedModels = []) {
  * This first vertical slice verifies a text turn without granting file/command
  * access or replaying an ambiguous open/send operation. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, applicationId = "pi-remote-providers", onStage = () => {} }) {
+  effort, agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {} }) {
   const runId = randomUUID(), sessionId = randomUUID(), callId = randomUUID();
-  const invoke = operation => connection.invoke(REMOTE_AGENT_CHANNEL, [operation]);
+  // A group can cold-start Codex on another member before replying. Keep a
+  // bounded startup/long-poll budget without replaying an ambiguous request.
+  const invoke = operation => connection.invoke(REMOTE_AGENT_CHANNEL, [operation],
+    operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000);
   const caps = parseRemoteAgentCaps(await invoke({ op: "caps" }));
-  if (!caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === "pi" && agent.available)) {
-    throw new Error("The shared supplier does not support isolated external Pi sessions");
+  if (!["pi", "codex", "claude-code"].includes(agentKind) || !caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
+    throw new Error("The shared supplier does not support the selected isolated agent engine");
   }
   const payload = {
     sessionId, virtualWorkspace: true,
@@ -55,7 +58,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     onStage("opening");
     // Mark before dispatch: even a timed-out open may have created a run.
     opened = true;
-    await invoke({ op: "open", runId, agentKind: "pi", payload: { json: payload } });
+    await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
     for (;;) {
       signal?.throwIfAborted();
       const polled = parseRemoteAgentPollResult(await invoke({ op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 }));

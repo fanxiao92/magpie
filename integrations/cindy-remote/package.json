@@ -1,6 +1,6 @@
 {
   "name": "magpie-cindy-remote",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Use authorized Cindy remote provider shares through Magpie's local gateway",
   "type": "module",
   "main": "./index.js",
