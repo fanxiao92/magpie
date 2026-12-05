@@ -6,6 +6,8 @@ The verified `pi-remote-providers` 0.1.2 local package is an independent fallbac
 
 ## Install and connect
 
+For a Windows first-use wizard and native Magpie configuration page, run `Setup-Magpie.cmd` (or `./setup.ps1 -Magpie C:\path\to\magpie.exe`). Choose the current Windows user's existing Cindy login or API-only mode. API addresses and keys are entered in Magpie's native Providers page. `Start-Magpie.cmd` reopens the same gateway and configuration page. See [first use and safe distribution](SHARING.zh-CN.md). Defaults store private state outside the program directory in `~/.config/cindy-remote-gateway/magpie`; neither config nor credentials are distributed. New installations have no preselected owner or share region.
+
 Windows and the Windows account that owns the current Cindy login are required for this first version. Install Node.js 22.19+ to install/test the package. Magpie runs the plugin on its own Bun runtime.
 
 From this fork's root:
@@ -27,7 +29,7 @@ magpie plugin options ./integrations/cindy-remote '{"profile":"C:\\path\\to\\Cin
 
 For a separate Magpie configuration, set an absolute `XDG_CONFIG_HOME` before **every** command; Magpie keeps its files in `<XDG_CONFIG_HOME>/magpie`. Set `MAGPIE_NO_ACCOUNTS=1` to disable discovery of other applications' subscription accounts. The development verification uses a separate configuration and `MAGPIE_ADDR=127.0.0.1:3426`, leaving the default gateway and all agent configs alone.
 
-After installing and signing in under that configuration, `./integrations/cindy-remote/start.ps1 -Magpie <binary> -ConfigRoot <the-same-XDG_CONFIG_HOME>` starts a loopback gateway on port 3426. Its default configuration root is `~/.config/cindy-remote-gateway`; use the same root for installation and login. `-Port` changes the port and `-BunPath` selects an existing Bun runtime. The script restores its environment when the gateway stops.
+After installing and signing in under that configuration, `./integrations/cindy-remote/start.ps1 -Magpie <binary> -ConfigRoot <the-same-XDG_CONFIG_HOME>` starts a loopback gateway on port 3426. Its default configuration root is `~/.config/cindy-remote-gateway`; use the same root for installation and login. `-Web` starts the native configuration page as well, `-NoOpen` suppresses opening a browser, `-WebPort` selects its loopback port (default 3430), `-Port` changes the model gateway port, and `-BunPath` selects an existing Bun runtime. Scripts restore their environment when they end and support Windows PowerShell 5 and PowerShell 7.
 
 ## Connect a client
 
@@ -52,6 +54,7 @@ Magpie's Chat Completions, Responses and Anthropic Messages translators can all 
 - `<Magpie config>/cindy-remote/cindy-remote-device.json` keeps Magpie's own device identity, separate from the fallback Pi package. A supported device handoff obtains its device session; the resulting short-lived credentials stay in memory and renew as needed.
 - Each request checks the source account and re-reads share authorization and the supplier's live model catalog before sending. Logout/account changes stop reuse; sign in again to adopt an intended account. No automatic share application is sent.
 - The native plugin runs once in Magpie's existing plugin host; it starts no second HTTP server. Its models use a nonresolving `.invalid` API URL because all requests are handled by its custom fetch. No request goes to that hostname.
+- The source repository and plugin package exclude local configuration. `npm pack` runs a private-file guard in addition to its file allowlist; it fails if a selected file is `providers.json`, `plugin-auth.json`, `local.env`, `.enc` or another credential store. This is a distribution check, not network isolation: inference still sends the request and necessary credentials to the selected service. Do not distribute your entire runtime configuration directory or bypass the package guard.
 
 ## Current limits
 

@@ -12,3 +12,19 @@
 /internal/conptypair/amd64/
 /internal/conptypair/arm64/
 /.amp/portals/*
+
+# Local gateway state and credentials never belong in a source checkout.
+local.env
+local.env.*
+.env
+.env.*
+providers.json
+providers.json.*
+plugin-auth.json
+plugin-auth.json.*
+caller-keys.json
+caller-keys.json.*
+local-credentials.json
+local-credentials.json.*
+*.enc
+magpie-profile/

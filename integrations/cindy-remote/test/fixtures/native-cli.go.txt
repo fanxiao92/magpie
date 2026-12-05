@@ -1,0 +1,18 @@
+package main
+
+import (
+    "encoding/json"
+    "os"
+    "strings"
+)
+
+func main() {
+    f, err := os.OpenFile(os.Getenv("MAGPIE_FIXTURE_RECORD"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+    if err != nil { os.Exit(2) }
+    defer f.Close()
+    _ = json.NewEncoder(f).Encode(map[string]any{
+        "args": os.Args[1:], "config": os.Getenv("XDG_CONFIG_HOME"),
+        "noAccounts": os.Getenv("MAGPIE_NO_ACCOUNTS"), "address": os.Getenv("MAGPIE_ADDR"),
+    })
+    if want := os.Getenv("MAGPIE_FIXTURE_FAIL"); want != "" && strings.HasPrefix(strings.Join(os.Args[1:], " "), want) { os.Exit(17) }
+}

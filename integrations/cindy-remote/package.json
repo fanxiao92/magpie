@@ -1,6 +1,6 @@
 {
   "name": "magpie-cindy-remote",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Use authorized Cindy remote provider shares through Magpie's local gateway",
   "type": "module",
   "main": "./index.js",
@@ -16,10 +16,15 @@
     "README.md",
     "LICENSE",
     "start.ps1",
+    "setup.ps1",
+    "Setup-Magpie.cmd",
+    "Start-Magpie.cmd",
+    "SHARING.zh-CN.md",
     "scripts"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "prepack": "node scripts/check-package.mjs"
   },
   "dependencies": {
     "ws": "^8.23.1",
@@ -32,9 +37,6 @@
       "zh": "已授权的 Cindy 远程分享，自动续期本机登录。当前仅支持文本。"
     },
     "maxConcurrency": 1,
-    "options": {
-      "share": "yan",
-      "shareRegion": "cn"
-    }
+    "options": {}
   }
 }
