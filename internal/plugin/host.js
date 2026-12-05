@@ -2309,7 +2309,11 @@ function hooked(m) {
   if (caps.attachment === undefined && typeof m.attachment === "boolean") more.attachment = m.attachment
   if (caps.input === undefined && Array.isArray(m.modalities?.input)) more.input = modalities(m.modalities.input)
   if (caps.output === undefined && Array.isArray(m.modalities?.output)) more.output = modalities(m.modalities.output)
-  return Object.keys(more).length ? { ...m, capabilities: { ...caps, ...more } } : m
+  // A normalized OpenCode capabilities object contains a default false even
+  // when its source said nothing. Only a hook's own top-level declaration (or
+  // an already recorded one) can disable name-based reasoning inference.
+  const reasoningSaid = typeof m.reasoning === "boolean" || m.reasoningSaid === true
+  return Object.keys(more).length || reasoningSaid ? { ...m, ...(reasoningSaid ? { reasoningSaid: true } : {}), capabilities: { ...caps, ...more } } : m
 }
 
 // fromModelsDev is a models.dev model as OpenCode's provider list has it.
@@ -2977,6 +2981,8 @@ function rowOf(id, a, keys, stored, p, own) {
         input: m.limit?.input ?? 0,
         output: m.limit?.output ?? 0,
         reasoning: !!m.capabilities?.reasoning,
+        reasoningSaid: m.reasoningSaid === true,
+        ...(typeof m.capabilities?.toolcall === "boolean" ? { toolCall: m.capabilities.toolcall } : {}),
         image: !!m.capabilities?.input?.image,
         imageSaid: typeof m.capabilities?.input?.image === "boolean",
         // every kind it takes and gives, not image alone (#1595)

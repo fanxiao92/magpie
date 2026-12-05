@@ -6,6 +6,8 @@
 
 > 本 fork 新增 [Cindy Remote](integrations/cindy-remote/README.md)：通过本地网关接入已授权的 Cindy 远程分享，保留现有 Pi local package 作为独立保底。当前适配仅支持文本。
 
+> Pi 使用 [Pi Magpie](integrations/pi-magpie/README.md) 原生登录网关，自动读取完整模型目录，在 `/model` 中选择，无需逐个维护 models.json。
+
 ### 所有套餐，一池通用。
 
 **Claude Code 用你的 ChatGPT Pro，Codex 用你的 Claude Max，Claude Desktop 用你的 GLM Coding Plan。**<br>

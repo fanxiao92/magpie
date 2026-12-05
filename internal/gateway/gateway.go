@@ -1876,14 +1876,17 @@ func modelObject(e provider.Entry) map[string]any {
 // offer a model their tools. Without either, a client that matches what a
 // model can do by its id (psikent on Discord: an SSH client) found none
 // for a routing group, whose id is the user's own name, and wouldn't hand
-// it a tool. Every chat model magpie lists takes tools — the gateway reads
-// one written as text back as a call (textcalls.go) — so a group, all of
-// whose members do, says so as well. The decision models and Claude
+// it a tool. The legacy default is tools supported (textcalls.go), while
+// a provider's explicit false is authoritative. The decision models and Claude
 // Desktop's and Claude Science's lists, shaped for their own readers, are
 // left as they were.
 func toolsTold(m map[string]any, e provider.Entry) {
-	m["tool_call"] = true
-	params := []string{"tools", "tool_choice"}
+	tools := e.ToolCall == nil || *e.ToolCall
+	m["tool_call"] = tools
+	params := []string{}
+	if tools {
+		params = append(params, "tools", "tool_choice")
+	}
 	if e.Thinks() {
 		params = append(params, "reasoning")
 	}

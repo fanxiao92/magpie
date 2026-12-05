@@ -1,6 +1,8 @@
 # Cindy Remote integration (this fork)
 
-This fork's [native provider plugin](../../integrations/cindy-remote/src/plugin.js) adds the `cindy-remote` provider through the existing OpenCode plugin host. It changes no Go gateway, provider migration or agent-wiring path. Magpie's normal gateway translators reach the plugin's OpenAI Chat fetch, which adapts an isolated remote Agent text turn. See its [installation and limits](../../integrations/cindy-remote/README.md).
+This fork's [native provider plugin](../../integrations/cindy-remote/src/plugin.js) adds the `cindy-remote` provider through the existing OpenCode plugin host. Magpie's normal gateway translators reach the plugin's OpenAI Chat fetch, which adapts an isolated remote Agent text turn. The fork also preserves explicit plugin capabilities in its model catalog; it changes no provider migration or agent-wiring ownership. See its [installation and limits](../../integrations/cindy-remote/README.md).
+
+Pi clients use [Pi Magpie](../../integrations/pi-magpie/README.md) for native gateway login and full model discovery. Its `/login`, `/model` and `/magpie` commands replace per-model JSON editing. It merges the standard directory with Magpie's scoped full account-model directory, preserving enabled accounts and public routing groups. Gateway credentials remain in Pi's native auth store, independent of Cindy's source credentials.
 
 ## Ownership and source of truth
 
@@ -14,6 +16,8 @@ This fork's [native provider plugin](../../integrations/cindy-remote/src/plugin.
 Before adoption the plugin lists no models and performs no source authentication. Adoption uses Windows DPAPI under the current Windows account. A host restart reconstructs its state from the marker and source encrypted store; it does not require a fixed access token or the desktop process. Source access renews five minutes before JWT expiry, and rotated refresh tokens commit under Cindy's own cross-process vault lock/rule.
 
 The [Chat adapter](../../integrations/cindy-remote/src/chat.js) reconstructs text history and separate instructions, emits standard JSON or SSE, cancels a remote turn when the reader cancels, and rejects unsupported input before inference. Tools/tool history, images, assistant prefills and structured output are unsupported. The provider labels models `Text only`, leaves reasoning output unadvertised, and does not invent measured token usage. Sampling/length controls are not forwarded by the current remote Agent protocol. Magpie may translate text calls from Responses or Anthropic Messages, which does not add these missing capabilities.
+
+The Go catalog now preserves a plugin's explicit tool capability and its top-level reasoning declaration instead of guessing those features from a public model name. This keeps Cindy's text adapter from being advertised as a coding-tool endpoint. Pi Magpie automatically offers no tools on such a model request, so ordinary text use does not require a manual `--no-tools` flag; other models keep Pi's native tool loop. Existing plugins that made no declaration retain the prior inference behavior.
 
 A failed model turn is never replayed by this adapter. An incomplete nonstream turn returns 409; an incomplete stream emits an error and no successful stop or `[DONE]`. Upstream error details and credentials are not copied into that error. A changed cumulative text prefix fails instead of silently replacing already delivered text. Magpie/client routing and retry rules remain their own.
 

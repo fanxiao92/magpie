@@ -1,0 +1,45 @@
+import { getAgentDir, readStoredCredential, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import { normalizeContext, getCurrentSystemPrompt, openAICompletionsApi } from "@earendil-works/pi-ai"
+import { join } from "node:path"
+import { createMagpieProvider } from "../src/provider.js"
+import { readJSON, writeJSON } from "../src/storage.js"
+
+export default async function magpieExtension(pi: ExtensionAPI) {
+  const directory = getAgentDir(), configPath = join(directory, "magpie.json"), cachePath = join(directory, "magpie-models-cache.json")
+  const connection = await readJSON(configPath, {})
+  const api = createMagpieProvider({ connection, initialCache: await readJSON(cachePath, undefined), streams: openAICompletionsApi(),
+    normalizeContext, getCurrentSystemPrompt,
+    readCredential: () => readStoredCredential("magpie", join(directory, "auth.json")),
+    saveConnection: value => writeJSON(configPath, value), saveCache: value => writeJSON(cachePath, value),
+  })
+  if (api.status().authenticated && !/^(1|true|yes)$/i.test(process.env.PI_OFFLINE || "")) {
+    try { await api.refresh() } catch (error: any) { process.stderr.write(`[magpie] ${error.message}\n`) }
+  }
+  pi.registerProvider(api.provider)
+  pi.registerCommand("magpie", { description: "Magpie：status | models | refresh（登录用 /login magpie）", handler: async (args, ctx) => {
+    const action = args.trim() || "status"
+    if (action === "refresh") {
+      if (!api.status().authenticated) { ctx.ui.notify("请先 /login magpie", "warning"); return }
+      await api.refresh({ force: true, signal: ctx.signal })
+      pi.registerProvider(api.provider)
+      ctx.ui.notify(`Magpie 已刷新，共 ${api.status().modelCount} 个模型。打开 /model 选择。`, "info")
+    } else if (action === "models") {
+      if (!api.status().authenticated) { ctx.ui.notify("请先 /login magpie", "warning"); return }
+      const lines = api.provider.getModels().map(model => `${model.name}${model.magpie.tools ? "" : " [文本模式]"}\n${model.id}`)
+      ctx.ui.notify(lines.join("\n\n") || "暂无模型。请 /login magpie，或在 Magpie 启用供应商后 /magpie refresh", "info")
+    } else {
+      const status = api.status()
+      const skipped = status.skipped.length ? `\n另有 ${status.skipped.length} 个图片生成、音频或其他非聊天模型，保留在 Magpie 的对应功能中。` : ""
+      ctx.ui.notify(`${status.baseUrl}\n${status.authenticated ? "已登录" : "未登录：/login magpie"} · ${status.modelCount} 个聊天模型 · ${status.toolModels} 个支持工具\n${status.lastError || status.discoveryNote || "已读取完整目录。新增或移除模型后可 /magpie refresh；用 /model 切换。"}${skipped}`, "info")
+    }
+  } })
+  pi.on("session_start", async (_event, ctx) => {
+    if (!api.status().authenticated && ctx.hasUI) ctx.ui.notify("Magpie 已安装：输入 /login 并选择 Magpie，即可自动加载网关全部模型。", "info")
+  })
+  pi.on("model_select", async (event, ctx) => {
+    const selected = event.model.provider === "magpie" ? api.provider.getModels().find(model => model.id === event.model.id) : undefined
+    if (selected?.magpie?.tools === false && ctx.hasUI) {
+      ctx.ui.notify("这个 Magpie 模型目前提供文本对话，已自动关闭本次模型请求的工具；支持工具的模型会保留 Pi 工具循环。", "info")
+    }
+  })
+}

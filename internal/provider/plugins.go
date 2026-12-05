@@ -160,6 +160,24 @@ func subscriptionID(id string) bool {
 // IsPlugin is whether the provider is a plugin's.
 func (p Provider) IsPlugin() bool { return p.Account != nil && p.Account.plugin != nil }
 
+// PluginModelCapabilities returns only declarations a plugin made, so an
+// explicit false is not replaced by a guess from the model's public name.
+func (p Provider) PluginModelCapabilities(model string) (tools, reasoning *bool) {
+	if !p.IsPlugin() {
+		return nil, nil
+	}
+	for _, m := range p.Account.plugin.Models {
+		if m.ID == model {
+			if m.ReasoningSaid {
+				v := m.Reasoning
+				reasoning = &v
+			}
+			return m.ToolCall, reasoning
+		}
+	}
+	return nil, nil
+}
+
 // PluginForTest is the provider id served by the plugin's provider
 // pluginID, for a test to build a candidate of.
 func PluginForTest(id, pluginID string) Provider {

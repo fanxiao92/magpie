@@ -41,7 +41,7 @@ Model: choose the exact id returned by GET /v1/models
 
 The model IDs have the form `cindy-remote/<share-id>/<supplier-model-id>`. Share IDs keep identically named models from different suppliers separate. Display names include the supplier's name. Use Magpie's gateway access controls for a gateway shared beyond loopback; the Cindy token is never the client's API key.
 
-Magpie's Chat Completions, Responses and Anthropic Messages translators can all reach the text adapter. A coding client must disable its tools for now.
+Magpie's Chat Completions, Responses and Anthropic Messages translators can all reach the text adapter. [Pi Magpie](../pi-magpie/README.md) supplies native Pi login and complete model discovery and automatically selects text mode for this adapter. Other coding clients must disable tools for this adapter until a tool bridge exists.
 
 ## Authorization and state
 

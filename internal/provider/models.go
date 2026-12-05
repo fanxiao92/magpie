@@ -4026,6 +4026,8 @@ type Entry struct {
 	// (SetModelReasonless): it is sent none, and as a group's member it
 	// leaves the group the levels the others have
 	Reasonless bool `json:"-"`
+	// ToolCall is the provider's explicit answer; nil keeps legacy inference.
+	ToolCall *bool `json:"tool_call,omitempty"`
 	// AgentsV2 is set on a model offering Codex's Ultra that no ChatGPT
 	// account answers for (a group's: none of its members): Codex is told
 	// multi-agent V2 for it, so Ultra hands work to its agents, whose
@@ -4456,6 +4458,12 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	// one the user said takes no reasoning ask offers none and is sent
 	// none (SetModelReasonless), whatever its list says
 	if s.ModelReasonless[e.ID] {
+		e.Efforts, e.Reasoning, e.AgentsV2, e.Reasonless = nil, false, false, true
+		e.AlwaysThinks, e.DefaultEffort = false, ""
+	}
+	tools, reasoning := p.PluginModelCapabilities(m.ID)
+	e.ToolCall = tools
+	if reasoning != nil && !*reasoning {
 		e.Efforts, e.Reasoning, e.AgentsV2, e.Reasonless = nil, false, false, true
 		e.AlwaysThinks, e.DefaultEffort = false, ""
 	}

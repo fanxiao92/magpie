@@ -1,0 +1,134 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { mkdtemp, writeFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { modelCatalog, gatewayURL, fetchCatalog } from "../src/catalog.js"
+import { createMagpieProvider } from "../src/provider.js"
+import { readJSON } from "../src/storage.js"
+
+const source = () => ({ data: [
+  { id: "supplier/sol", display_name: "Supplier · Sol", context_window: 500000, max_output_tokens: 128000, reasoning: false, tool_call: false, modalities: { input: ["text"], output: ["text"] } },
+  { id: "supplier/astra", display_name: "Supplier · Astra", context_window: 272000, max_output_tokens: 128000, reasoning: true, supported_reasoning_levels: ["low", "high", "xhigh"], tool_call: true, modalities: { input: ["text", "image"], output: ["text"] }, pricing: { prompt: "0.000002", completion: "0.00001" } },
+] })
+function setup({ fetch } = {}) {
+  let credential, catalog = source(), request, cache
+  const notices = []
+  const api = createMagpieProvider({ readCredential: () => credential,
+    saveCache: async value => { cache = value }, streams: { stream: (_m, c) => c, streamSimple: (_m, c) => c },
+    normalizeContext: c => c, getCurrentSystemPrompt: () => "system",
+    fetch: fetch || (async (url, init) => { request = { url, init }; return Response.json(catalog) }),
+  })
+  const login = async (url = "", key = "") => {
+    credential = await api.provider.auth.apiKey.login({ signal: new AbortController().signal,
+      prompt: async prompt => prompt.type === "text" ? url : prompt.type === "secret" ? key : prompt.options.some(o => o.id === "current") ? (url ? "custom" : "current") : (key ? "custom" : "default"), notify: e => notices.push(e) })
+    return credential
+  }
+  return { api, login, notices, get request() { return request }, get cache() { return cache },
+    get credential() { return credential }, set credential(value) { credential = value }, set catalog(value) { catalog = value } }
+}
+
+test("catalog discovers every chat model with names, limits, image, tools and reasoning metadata", () => {
+  const all = source(); all.data.push({ id: "other/new-model", name: "New model" })
+  const { models } = modelCatalog(all, gatewayURL())
+  assert.equal(models.length, 3)
+  assert.deepEqual(models.map(m => m.id), ["supplier/sol", "supplier/astra", "other/new-model"])
+  assert.equal(models[0].magpie.tools, false)
+  assert.equal(models[0].contextWindow, 500000)
+  assert.deepEqual(models[1].input, ["text", "image"])
+  assert.equal(models[1].thinkingLevelMap.xhigh, "xhigh")
+  assert.equal(models[1].thinkingLevelMap.max, null)
+  assert.equal(models[1].cost.input, 2)
+  assert.equal(models[1].cost.output, 10)
+})
+
+test("login validates the gateway and populates all models without models.json edits", async () => {
+  const f = setup()
+  assert.equal(f.api.provider.getModels().length, 0)
+  const credential = await f.login()
+  assert.deepEqual(credential, { type: "api_key", key: "magpie", env: { MAGPIE_BASE_URL: "http://127.0.0.1:3426/v1" } })
+  assert.equal(f.api.provider.getModels().length, 2)
+  assert.match(f.notices[0].message, /2 个聊天模型/)
+  assert.equal(f.request.init.headers.Authorization, "Bearer magpie")
+  assert.equal(f.request.init.redirect, "error")
+  assert.equal(JSON.stringify(f.cache).includes('"key"'), false)
+})
+
+test("refresh adds/removes gateway models and offline failures retain the last successful catalog", async () => {
+  const f = setup()
+  await f.login()
+  f.catalog = { data: [{ id: "third/model", name: "Third" }] }
+  await f.api.refresh({ force: true })
+  assert.deepEqual(f.api.provider.getModels().map(m => m.id), ["third/model"])
+  f.catalog = { invalid: true }
+  await assert.rejects(f.api.refresh({ force: true }), /格式无效/)
+  assert.deepEqual(f.api.provider.getModels().map(m => m.id), ["third/model"])
+  f.credential = undefined
+  assert.equal(f.api.status().modelCount, 0)
+  assert.equal(f.api.provider.filterModels(f.api.provider.getModels(), undefined).length, 0)
+})
+
+test("a failed or rejected login does not save a credential or publish a model list", async () => {
+  const f = setup({ fetch: async () => Response.json({ error: "private-key-marker" }, { status: 401 }) })
+  await assert.rejects(f.login(), error => /重新 \/login/.test(error.message) && !error.message.includes("private-key-marker"))
+  assert.equal(f.credential, undefined)
+  assert.equal(f.api.provider.getModels().length, 0)
+})
+
+test("a generation-rejected refresh does not overwrite the models already visible", async () => {
+  const f = setup(); await f.login()
+  f.catalog = { data: [{ id: "late/result" }] }
+  await f.api.provider.refreshModels({ credential: f.credential, allowNetwork: true, force: true,
+    signal: new AbortController().signal, publish: async () => false })
+  assert.equal(f.api.provider.getModels().length, 2)
+})
+
+test("text models omit tool declarations automatically while tool models keep native tools", async () => {
+  const f = setup(); await f.login()
+  const [plain, tools] = f.api.provider.getModels()
+  const context = { messages: [{ role: "system", content: "system", toolsAdded: [{ name: "read" }] },
+    { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "fixture" } }] },
+    { role: "toolResult", toolName: "read", content: [{ type: "text", text: "file content" }] }] }
+  const textRequest = f.api.provider.streamSimple(plain, context)
+  assert.deepEqual(textRequest.tools, [])
+  assert.match(textRequest.messages[1].content[0].text, /file content/)
+  assert.equal(f.api.provider.streamSimple(tools, context), context)
+})
+
+test("gateway URLs reject embedded secrets and remote cleartext; errors do not echo values", async t => {
+  for (const url of ["http://remote.invalid/v1", "https://key-secret@host/v1", "https://host/v1?key=secret", "https://host/v1#secret"]) {
+    assert.throws(() => gatewayURL(url), error => !error.message.includes("key-secret") && !error.message.includes("?key="))
+  }
+  const dir = await mkdtemp(join(tmpdir(), "pi-magpie-config-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, "magpie.json")
+  await writeFile(file, "{ private-key-marker not JSON")
+  await assert.rejects(readJSON(file), error => !error.message.includes("private-key-marker"))
+})
+
+test("catalog cancellation and changing keys never exposes a previous key's cached models", async () => {
+  const signal = AbortSignal.abort()
+  let called = false
+  await assert.rejects(fetchCatalog(gatewayURL(), "fixture", { signal, fetch: async () => { called = true } }))
+  assert.equal(called, false)
+  const f = setup(); await f.login()
+  f.credential = { ...f.credential, key: "different-key" }
+  assert.equal(f.api.provider.filterModels(f.api.provider.getModels(), f.credential).length, 0)
+})
+
+test("login's authoritative credential exposes the new catalog before a disk write settles", async () => {
+  const f = setup()
+  await f.login()
+  const signedIn = f.credential
+  f.credential = undefined // Simulate the native runtime's pending auth.json flush.
+  assert.equal(f.api.provider.filterModels(f.api.provider.getModels(), signedIn).length, 2)
+  assert.equal(f.api.provider.filterModels(f.api.provider.getModels(), undefined).length, 0)
+})
+
+test("environment-only credentials bind catalog and requests to the same gateway", async () => {
+  const f = setup()
+  const resolved = await f.api.provider.auth.apiKey.resolve({ ctx: { env: async key => ({
+    PI_MAGPIE_API_KEY: "fixture-env-key", PI_MAGPIE_BASE_URL: "https://gateway.invalid/custom/v1",
+  })[key] } })
+  assert.deepEqual(resolved.auth, { apiKey: "fixture-env-key", baseUrl: "https://gateway.invalid/custom/v1" })
+})

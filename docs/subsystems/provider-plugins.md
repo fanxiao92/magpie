@@ -1,5 +1,7 @@
 # Provider and plugin ownership
 
+In this fork, a dynamic models hook's explicit `reasoning: false` is carried by `reasoningSaid` in the host's model record, and `capabilities.toolcall` is carried by the optional `toolCall` boolean. [`Provider.PluginModelCapabilities`](../../internal/provider/plugins.go) applies these declarations to [`sharedEntry`](../../internal/provider/models.go), so public model-name heuristics cannot turn a text adapter into a reasoning/tool model. [`toolsTold`](../../internal/gateway/gateway.go) publishes that answer on both the public and full account-model lists. Older plugins with no declaration retain the prior defaults; a normalized OpenCode default false alone is not treated as an explicit reasoning declaration. `TestPluginExplicitCapabilitiesWinOverModelName` and `TestModelsHonorExplicitToolCapability` cover the distinction.
+
 Some built-in subscriptions are deprecated and have community plugins that provide the same service. A subscription can still use its built-in implementation or move to its plugin. That ownership determines where sign-in, refresh, model discovery, requests, usage, and errors are handled.
 
 ## Responsibilities and sources of truth

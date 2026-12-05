@@ -6,6 +6,8 @@
 
 > This fork includes [Cindy Remote](integrations/cindy-remote/README.md): authorized Cindy shares through the local gateway, with the existing Pi local package kept as an independent fallback. The current adapter supports text only.
 
+> Pi users can install [Pi Magpie](integrations/pi-magpie/README.md) for native `/login`, automatic full-catalog discovery and `/model` selection, instead of maintaining a static models.json list.
+
 ### All your plans, one pool. Any agent.
 
 **Claude Code on your ChatGPT Pro. Codex on your Claude Max. Claude Desktop on your GLM Coding Plan.**<br>
