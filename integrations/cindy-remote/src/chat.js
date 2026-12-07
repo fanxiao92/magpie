@@ -33,19 +33,55 @@ export function errorResponse(error, started = false) {
 }
 
 async function* textDeltas(events) {
-  let text = "", done = false
+  // Full-text snapshots belong to an agentMessageId, not the whole turn.
+  // Codex can stream a progress message and then a separate final answer.
+  const messages = new Map()
+  let active = Symbol("anonymous"), lastOutput, text = "", done = false, generation = 0
+  const conflict = () => { throw Object.assign(new Error("Remote text replaced an already emitted message prefix"), { code: "remote_text_prefix_changed" }) }
+  function append(key, value, full) {
+    const previous = messages.get(key) || ""
+    const next = full ? value : previous + value
+    if (!next.startsWith(previous)) conflict()
+    messages.set(key, next)
+    const delta = next.slice(previous.length)
+    if (!delta) return ""
+    const output = (text && lastOutput !== key ? "\n\n" : "") + delta
+    lastOutput = key
+    text += output
+    return output
+  }
+  function finish(value) {
+    const current = messages.get(active) || ""
+    // Different engines report the last message or an aggregate at done.
+    // In either case only a suffix may be added; emitted text is immutable.
+    if (text && value.startsWith(text)) return append(active, current + value.slice(text.length), true)
+    const aggregate = [...messages.values()].join("")
+    if (aggregate && value.startsWith(aggregate)) return append(active, current + value.slice(aggregate.length), true)
+    return append(active, value, true)
+  }
   for await (const event of events) {
-    let next
-    if (event.type === "text" && typeof event.data?.text === "string") next = event.data.isFullText ? event.data.text : text + event.data.text
-    if (event.type === "done") {
-      done = true
-      if (typeof event.data?.result === "string") next = event.data.result
-    }
-    if (next !== undefined) {
-      if (!next.startsWith(text)) throw new Error("Remote text replaced an already emitted prefix")
-      const delta = next.slice(text.length)
-      text = next
+    if (event.type === "text" && typeof event.data?.text === "string") {
+      const id = event.data.agentMessageId
+      let key = typeof id === "string" && id ? `${generation}:${id}` : active
+      if (event.standaloneText && key === active) key = Symbol("standalone")
+      // Some older senders only attach the id to the final snapshot. Bind
+      // that first id to the anonymous prefix rather than duplicating it.
+      if (!event.standaloneText && typeof active === "symbol" && messages.has(active) && typeof key === "string" && !messages.has(key)) {
+        messages.set(key, messages.get(active)); messages.delete(active)
+        if (lastOutput === active) lastOutput = key
+        active = key
+      }
+      const known = messages.has(key)
+      const delta = append(key, event.data.text, event.data.isFullText === true)
+      if (!event.standaloneText && !known) active = key
       if (delta) yield delta
+    } else if (event.type === "done") {
+      if (typeof event.data?.result === "string") {
+        const delta = finish(event.data.result)
+        if (delta) yield delta
+      }
+      if (event.turnContinuationId === undefined) done = true
+      else { generation++; active = Symbol("continuation") }
     }
   }
   if (!done) throw new Error("Remote turn ended without completion")
@@ -89,9 +125,9 @@ export async function chatResponse(body, route, backend, signal) {
         controller.enqueue(sse(chunk({}, "stop")))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
-      } catch {
+      } catch (error) {
         ended = true
-        controller.enqueue(sse({ error: { message: "The Cindy remote stream did not complete. No replay was attempted.", type: "server_error", code: "remote_turn_incomplete" } }))
+        controller.enqueue(sse({ error: { message: "The Cindy remote stream did not complete. No replay was attempted.", type: "server_error", code: error?.code === "remote_text_prefix_changed" ? "remote_text_prefix_changed" : "remote_turn_incomplete" } }))
         controller.close()
       }
     },
