@@ -13,3 +13,5 @@ This Magpie integration preserves the upstream notice above. Its extracted files
 The local diagnostic patch records only fixed stage/reason codes, RPC timing, byte counts and completion flags. Share and session wrappers retain structured failure status/codes; renewal, authorization, vault locking and the no-replay policy are unchanged. Raw errors and request contents are not logged.
 
 The group-recovery patch follows Cindy remoteAgent.ts acceptsGroupSwitch/providerGroupSwitch/groupSwitchToken and its 16–64 character relay-key shape. The group owner retains member selection and authorization; only its authenticated task-scoped credential is forwarded, in memory. Each isolated run sends once; the outer adapter owns bounded recovery before output/tool handoff.
+
+The local application adapter distinguishes attempted sends from explicitly unsent transport failures. Only a BACKPRESSURE failure of the send itself with `inFlight === false` clears its dispatch marker; any bounded reconnect remains owned by the outer recovery adapter. The upstream transport bundle is unchanged.

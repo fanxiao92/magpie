@@ -5,7 +5,7 @@ import { randomUUID, createHash } from "node:crypto"
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
   "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "completed", "unknown"])
 const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog"])
-const reasons = new Set(["timeout", "connection_lost", "authentication_failed", "authorization_revoked", "rate_limited",
+const reasons = new Set(["timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
   "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
   "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
@@ -15,7 +15,7 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor"])
-const flags = new Set(["open_dispatched", "open_acknowledged", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested"])
+const flags = new Set(["open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested"])
 const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const details = new WeakMap()
 
@@ -34,16 +34,18 @@ export function clientError(message, status, code) {
 export const publicError = error => details.get(error)?.public === true
 
 export function classifyFailure(error, aborted) {
-  let reason = details.get(error)?.reason, source_code, upstream_status
+  let reason = details.get(error)?.reason, source_code, upstream_status, failed_rpc_in_flight
   for (let value = error, depth = 0; value && depth < 4; value = value.cause, depth++) {
     const code = sourceCodes.has(value.code) ? value.code : undefined
     source_code ||= code
+    if (code && typeof value.inFlight === "boolean") failed_rpc_in_flight ??= value.inFlight
     const status = value.upstreamStatus ?? value.status ?? value.statusCode
     if (Number.isInteger(status) && status >= 400 && status <= 599) upstream_status ??= status
     if (reason && reason !== "unknown") continue
     if (value.name === "AbortError" || code === "ABORT_ERR") reason = "cancelled"
     else if (value.name === "TimeoutError" || ["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)) reason = "timeout"
     else if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN"].includes(code)) reason = "connection_lost"
+    else if (code === "BACKPRESSURE") reason = "transport_busy"
     else if (code === "PAYLOAD_TOO_LARGE") reason = "payload_too_large"
     else if (status === 401 || ["UNAUTHORIZED", "TOKEN_EXPIRED"].includes(code)) reason = "authentication_failed"
     else if (status === 403 || code === "FORBIDDEN") reason = "authorization_revoked"
@@ -52,7 +54,8 @@ export function classifyFailure(error, aborted) {
     else if (value.code === "not_signed_in") reason = "authentication_failed"
     else if (value.code === "remote_text_prefix_changed") reason = "text_prefix_changed"
   }
-  return { reason: aborted ? "cancelled" : reason || "unknown", ...(source_code ? { source_code } : {}), ...(upstream_status ? { upstream_status } : {}) }
+  return { reason: aborted ? "cancelled" : reason || "unknown", ...(source_code ? { source_code } : {}),
+    ...(upstream_status ? { upstream_status } : {}), ...(failed_rpc_in_flight === undefined ? {} : { failed_rpc_in_flight }) }
 }
 
 export function createDiagnostics({ write = line => console.error(line), now = Date.now, signal } = {}) {

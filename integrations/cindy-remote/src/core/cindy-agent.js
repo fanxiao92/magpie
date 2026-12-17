@@ -150,11 +150,21 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             sent = true;
             if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");
-            diagnostics?.mark({ send_dispatched: true });
+            diagnostics?.mark({ send_attempted: true, send_dispatched: true });
             onStage("sending");
-            await invoke({ op: "call", runId, callId, method: "send", payload: { json: [
-              { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
-            ] } });
+            try {
+              await invoke({ op: "call", runId, callId, method: "send", payload: { json: [
+                { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
+              ] } });
+            } catch (error) {
+              // Only this send's explicit transport receipt proves it never
+              // reached the wire. A failed later poll cannot clear this flag.
+              if (error?.code === "BACKPRESSURE" && error.inFlight === false) {
+                if (recovery) recovery.sendDispatched = false;
+                diagnostics?.mark({ send_dispatched: false });
+              }
+              throw error;
+            }
             diagnostics?.mark({ send_acknowledged: true });
             diagnostics?.stage("waiting_completion");
           } else if (item.t === "event" && sent) {

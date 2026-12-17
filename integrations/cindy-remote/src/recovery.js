@@ -14,7 +14,7 @@ function modeFor(error, recovery, exposed, signal) {
   // O issues this only for a machine-scoped failure with another authorized
   // member. Reopening keeps the task id so O can exclude failed members.
   if (validGroupSwitchToken(recovery.nextGroupSwitchToken)) return "group_switch"
-  if (!recovery.sendDispatched && ["timeout", "connection_lost"].includes(failure.reason)) return "reconnect"
+  if (!recovery.sendDispatched && ["timeout", "connection_lost", "transport_busy"].includes(failure.reason)) return "reconnect"
   if (failure.reason === "remote_model_error" && (failure.upstream_status === 429 || failure.upstream_status >= 500)) return "transient_retry"
   // A send timeout is ambiguous; an unknown model error may be a bad request.
   // Neither becomes a paid replay without an authoritative switch offer.
