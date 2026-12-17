@@ -88,7 +88,8 @@ export function createCindySessionBridge(config = {}, deps = {}) {
       // A concurrent Desktop refresh may have replaced the rejected token.
       const latest = await lock(() => currentSession(store, accountKey));
       if (!replacementAttempt && [401, 403].includes(error.statusCode) && latest.token !== before.token) return renew(true, true);
-      throw new Error(`Cindy session refresh failed${Number.isInteger(error.statusCode) ? ` (HTTP ${error.statusCode})` : ""}`);
+      throw Object.assign(new Error(`Cindy session refresh failed${Number.isInteger(error.statusCode) ? ` (HTTP ${error.statusCode})` : ""}`),
+        { upstreamStatus: error.statusCode });
     }
     if (!pair || typeof pair.accessToken !== "string" || !pair.accessToken ||
         JSON.stringify([before.realm, pair.membership?.id]) !== accountKey) throw new Error("Cindy refresh returned a different account");

@@ -4,9 +4,9 @@
   "cindyRevision": "e39f54d24165ad2e4d03988e66ed928efda883c2",
   "files": {
     "cindy-account.js": "2cb5c45f271d757880b986cb0ab5ddebc28217f1d292a63e5afd4a06d256644d",
-    "cindy-shares.js": "6bbfe7979adde9fbed2de811731703fef5bdf40159881e9f4d686cdff5ca940a",
-    "cindy-agent.js": "c84444b80b63b46acf8887f482759dcf1a635072e31d9a3e2f6474f33e21bdb1",
-    "cindy-session.js": "2e2fe078ad444e5165ce1a3d3a21b518eaa69f5df461061e5079d8452ff3df0a",
+    "cindy-shares.js": "2bcfd47f33ac7377feb12545563bbaa2c7921e1dc742011fdbe31843c649acf4",
+    "cindy-agent.js": "d82663ce46b55f4d9cb9d181afc0b63d9dabeb5f4bcf95100002048b5a8a813f",
+    "cindy-session.js": "7f303a7bb09c7523b54a4a612e4750ccbbaa5aee4b8b10fc126bb806939c1a4a",
     "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",
     "cindy-upstream/link.js": "4cc2808d7b0d8a7de98687588babb7dd981caaa4cc376d9f14ce691af40b09e2",
@@ -15,7 +15,15 @@
   "localPatches": {
     "cindy-agent.js": {
       "originalSha256": "1e1784581e8549b3f2e22634a17c788cf8ffde74e8c7cad6c9a6ac10464d9fec",
-      "description": "Select and validate the supplier engine; use bounded 90s startup/60s poll transport budgets; forward explicit thinking controls. Expose request-declared application tools and return scoped MCP or permission requests as client tool boundaries without remote execution or approval. No request replay; client-only isolation remains."
+      "description": "Select and validate the supplier engine; use bounded 90s startup/60s poll transport budgets; forward explicit thinking controls. Expose request-declared application tools and return scoped MCP or permission requests as client tool boundaries without remote execution or approval. No request replay; client-only isolation remains. Attach closed-vocabulary request stages, RPC timing, completion flags, and typed failures for content-free diagnostics; preserve the failed operation during cleanup."
+    },
+    "cindy-shares.js": {
+      "originalSha256": "6bbfe7979adde9fbed2de811731703fef5bdf40159881e9f4d686cdff5ca940a",
+      "description": "Retain structured HTTP status and remote RPC error codes for closed-vocabulary diagnostics; do not change authorization or transport behavior."
+    },
+    "cindy-session.js": {
+      "originalSha256": "2e2fe078ad444e5165ce1a3d3a21b518eaa69f5df461061e5079d8452ff3df0a",
+      "description": "Retain the refresh failure HTTP status as diagnostic metadata without changing retry, renewal, locking, or vault commit rules."
     }
   }
 }

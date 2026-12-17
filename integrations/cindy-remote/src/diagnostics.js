@@ -1,0 +1,111 @@
+import { randomUUID, createHash } from "node:crypto"
+
+// All emitted strings except the generated id are closed vocabularies. Never
+// serialize an error, remote event, request, account selector, or tool payload.
+const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
+  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "completed", "unknown"])
+const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog"])
+const reasons = new Set(["timeout", "connection_lost", "authentication_failed", "authorization_revoked", "rate_limited",
+  "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
+  "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
+  "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
+const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN",
+  "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
+  "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
+const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
+  "event_count", "received_bytes", "cursor"])
+const flags = new Set(["open_dispatched", "open_acknowledged", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff"])
+const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
+const details = new WeakMap()
+
+export function diagnosticError(reason, cause) {
+  const message = reason === "capability_unsupported" ? "The shared supplier does not support the selected isolated agent engine" : "Cindy remote operation failed"
+  const error = new Error(message, cause ? { cause } : undefined)
+  details.set(error, { reason: reasons.has(reason) ? reason : "unknown" })
+  return error
+}
+
+export function clientError(message, status, code) {
+  const error = Object.assign(new Error(message), { status, code })
+  details.set(error, { public: true })
+  return error
+}
+export const publicError = error => details.get(error)?.public === true
+
+function classify(error, aborted) {
+  let reason = details.get(error)?.reason, source_code, upstream_status
+  for (let value = error, depth = 0; value && depth < 4; value = value.cause, depth++) {
+    const code = sourceCodes.has(value.code) ? value.code : undefined
+    source_code ||= code
+    const status = value.upstreamStatus ?? value.status ?? value.statusCode
+    if (Number.isInteger(status) && status >= 400 && status <= 599) upstream_status ??= status
+    if (reason && reason !== "unknown") continue
+    if (value.name === "AbortError" || code === "ABORT_ERR") reason = "cancelled"
+    else if (value.name === "TimeoutError" || ["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)) reason = "timeout"
+    else if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN"].includes(code)) reason = "connection_lost"
+    else if (code === "PAYLOAD_TOO_LARGE") reason = "payload_too_large"
+    else if (status === 401 || ["UNAUTHORIZED", "TOKEN_EXPIRED"].includes(code)) reason = "authentication_failed"
+    else if (status === 403 || code === "FORBIDDEN") reason = "authorization_revoked"
+    else if (status === 429 || code === "RATE_LIMITED") reason = "rate_limited"
+    else if (["unsupported_request", "invalid_json", "unsupported_reasoning_effort"].includes(value.code)) reason = "request_invalid"
+    else if (value.code === "not_signed_in") reason = "authentication_failed"
+    else if (value.code === "remote_text_prefix_changed") reason = "text_prefix_changed"
+  }
+  return { reason: aborted ? "cancelled" : reason || "unknown", ...(source_code ? { source_code } : {}), ...(upstream_status ? { upstream_status } : {}) }
+}
+
+export function createDiagnostics({ write = line => console.error(line), now = Date.now, signal } = {}) {
+  const diagnostic_id = "cr_" + randomUUID(), began = now()
+  let stage = "accepted", stageAt = began, finished, activeSignal = signal
+  const history = [], rpc = [], state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }, meta = {}
+  const snapshot = () => ({ schema: 1, diagnostic_id, stage, elapsed_ms: Math.max(0, now() - began),
+    stage_elapsed_ms: Math.max(0, now() - stageAt), ...meta, ...state,
+    stages: history.slice(-16), operations: rpc.slice(-8), replayed: false })
+  const emit = record => { try { write("[cindy-remote] " + JSON.stringify(record)) } catch { /* Logging cannot fail or replay a model request. */ } }
+  const finish = (event, error, aborted = false) => {
+    if (finished) return finished
+    finished = { ...snapshot(), event, ...(event === "failure" ? classify(error, aborted || activeSignal?.aborted) : {}) }
+    emit(finished)
+    return finished
+  }
+  emit({ schema: 1, diagnostic_id, event: "start", stage, replayed: false })
+  return {
+    stage(value) {
+      if (finished) return
+      const next = stages.has(value) ? value : "unknown"
+      if (next === stage) return
+      stage = next; stageAt = now()
+      history.push({ stage, at_ms: Math.max(0, stageAt - began) })
+      if (history.length > 16) history.shift()
+    },
+    route(route) {
+      meta.engine = ["pi", "codex", "claude-code"].includes(route?.agentKind) ? route.agentKind : "unknown"
+      if (typeof route?.model === "string") meta.model_ref = createHash("sha256").update(route.model).digest("hex").slice(0, 16)
+    },
+    signal(value) { activeSignal = value },
+    mark(values) {
+      if (finished) return
+      for (const [key, value] of Object.entries(values)) {
+        if (numbers.has(key) && Number.isSafeInteger(value) && value >= 0) state[key] = value
+        else if (flags.has(key) && typeof value === "boolean") state[key] = value
+      }
+    },
+    event(type) {
+      if (finished) return
+      state.event_count = (state.event_count || 0) + 1
+      state.last_event = eventTypes.has(type) ? type : "other"
+    },
+    operation(name, ms, timeout, ok) {
+      if (finished) return
+      const operation = operations.has(name) ? name : "other"
+      state.last_operation = operation
+      if (operation === "poll") state.poll_count = (state.poll_count || 0) + 1
+      rpc.push({ operation, ms: Math.max(0, Math.round(ms)), timeout_ms: timeout, ok: ok === true })
+      if (rpc.length > 8) rpc.shift()
+    },
+    fail: error => finish("failure", error),
+    cancel: () => finish("failure", undefined, true),
+    complete() { this.stage("completed"); return finish("complete") },
+  }
+}

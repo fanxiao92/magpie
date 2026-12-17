@@ -9,3 +9,5 @@ The generated src/cindy-upstream/{auth,link,credential}.js files bundle selected
 Rebuild with npm run build:cindy after obtaining this revision in the adjacent cindy-source directory.
 
 This Magpie integration preserves the upstream notice above. Its extracted files are under src/core/cindy-upstream; the original pi-remote-providers package performed the extraction. VENDOR.json records current module hashes and the local cindy-agent.js patch that selects the supplier's actual engine, allows bounded startup/poll transport waits, forwards explicit thinking controls, and hands application-scoped tool requests to the client's tool loop. The native Magpie adapter does not depend on the Pi SDK.
+
+The local diagnostic patch records only fixed stage/reason codes, RPC timing, byte counts and completion flags. Share and session wrappers retain structured failure status/codes; renewal, authorization, vault locking and the no-replay policy are unchanged. Raw errors and request contents are not logged.

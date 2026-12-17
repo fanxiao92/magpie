@@ -88,3 +88,25 @@ node integrations/cindy-remote/scripts/verify-live.mjs --base-url http://127.0.0
 Use `--cases stream,responses,messages` to select checks, `--model <exact-id>` to select another model, and `--output <path>` for a credential-free receipt. A gateway with a nondefault key reads it from `MAGPIE_GATEWAY_KEY`, never a command-line argument.
 
 The extracted core originates from `pi-remote-providers` 0.1.2's Cindy modules. The local agent-engine selection patch, original source hash, current file hashes and upstream Cindy revision are recorded in [third-party/VENDOR.json](third-party/VENDOR.json). Both original MIT and upstream Apache-2.0 licenses are included in `third-party/`.
+
+## Fault diagnostics
+
+Every Chat request has a generated `diagnostic_id` (`cr_...`). Errors keep the existing incomplete-turn response code but append `diagnostic_id`, `stage` and `reason` to the message, so clients that only display the message still expose the reference. JSON errors and mid-stream SSE errors also carry these three structured fields. No failure is replayed.
+
+The plugin writes two bounded `[cindy-remote]` JSON records per accepted request: a start and one completion/failure. Magpie captures plugin stderr in its normal log. Search that log for the `cr_...` shown by Pi. A terminal record contains the current stage, recent stage transitions and RPC timings, elapsed time, safe reason/source codes, byte/count metrics, and whether open/send were dispatched or acknowledged and terminal completion was seen. Cleanup does not replace the failed operation. Repeated polls do not emit extra log lines.
+
+Stages include `validation`, `authorization`, `share_connect`, `model_lookup`, `capabilities`, `opening`, `waiting_start`, `sending`, and `waiting_completion`. Reasons distinguish `timeout`, `connection_lost`, `authentication_failed`, `authorization_revoked`, `payload_too_large`, `remote_start_failed`, `remote_model_error`, `session_missing`, `session_closed`, `protocol_invalid`, and `missing_completion`. An unrecognized failure stays `unknown`; arbitrary upstream codes/messages are not printed. A source HTTP status, when known, is diagnostic metadata rather than a change to the remote request's retry policy.
+
+No prompts, answers, system instructions, tool schemas/arguments/results, raw error messages/stacks, credentials, URLs, account/share/device identifiers or profile paths enter these diagnostic records. Model identity is a short SHA-256 reference and engine name; the gateway's existing request log and the diagnostic id identify the selected route. This policy concerns the new diagnostic records, not separate logging configured elsewhere.
+
+### 当前 Windows 启动方式下查看日志
+
+本工作区现有后台启动器将日志写到 `integration-artifacts/magpie-autostart.stderr.log`。从工作区执行：
+
+```powershell
+Get-Content integration-artifacts/magpie-autostart.stderr.log -Tail 100 | Select-String 'cindy-remote|diagnostic_id'
+# 将下面的示例关联编号换成 Pi 报错中的值；它不是账号或密钥。
+Select-String -Path integration-artifacts/magpie-autostart.stderr.log -SimpleMatch 'cr_REPLACE_WITH_ERROR_REFERENCE'
+```
+
+其他启动方式应查看其对应的 Magpie stderr 日志。旧日志无法补回此前未保存的底层原因；新记录从插件重新加载后产生。本次只增加诊断，不代表已修复原始 409 故障。

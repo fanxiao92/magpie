@@ -14,7 +14,8 @@ async function responseJson(response, label) {
       const candidate = value?.error?.code ?? value?.code;
       if (typeof candidate === "string" && /^[A-Z0-9_]{1,80}$/.test(candidate)) code = candidate;
     } catch { /* Response details may contain private data; never echo them. */ }
-    throw new Error(`${label}: HTTP ${response.status}${code ? ` (${code})` : ""}`);
+    throw Object.assign(new Error(`${label}: HTTP ${response.status}${code ? ` (${code})` : ""}`),
+      { upstreamStatus: response.status, ...(code ? { code } : {}) });
   }
   return response.json();
 }
@@ -85,7 +86,8 @@ export async function connectShare(account, session, share, { signal } = {}) {
   return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
     signal?.throwIfAborted();
     const result = await client.invoke(peer, { channel, args }, timeoutMs);
-    if (!result.ok) throw new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`);
+    if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
+      { code: result.error?.code ?? "REMOTE_ERROR" });
     return result.result;
   }, close: () => { signal?.removeEventListener("abort", stop); client.closeLink(peer, "user"); client.stop(); } };
 }

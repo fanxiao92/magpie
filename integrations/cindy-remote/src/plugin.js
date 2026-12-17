@@ -1,5 +1,6 @@
 import { createBackend } from "./backend.js"
 import { readChat, chatResponse, errorResponse } from "./chat.js"
+import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
 
 export const PROVIDER = "cindy-remote"
 const MARKER = "cindy-encrypted-local-session"
@@ -12,17 +13,17 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
   const keyOf = metadata => JSON.stringify([metadata?.profile, metadata?.sourceDeviceId, metadata?.accountKey])
   async function backendOf(auth) {
     if (auth?.type !== "api" || auth.key !== MARKER || !auth.metadata?.accountKey || !auth.metadata?.profile) {
-      throw Object.assign(new Error("Sign in to Cindy Remote in Magpie first"), { status: 401, code: "not_signed_in" })
+      throw clientError("Sign in to Cindy Remote in Magpie first", 401, "not_signed_in")
     }
     const key = keyOf(auth.metadata)
     if (!backends.has(key)) backends.set(key, make(auth.metadata, settings))
     try { return await backends.get(key) }
     catch (error) { backends.delete(key); throw error }
   }
-  async function catalog(backend, force, signal) {
+  async function catalog(backend, force, signal, diagnostics) {
     let entry = catalogs.get(backend)
     if (force || !entry || Date.now() - entry.at > 30_000) {
-      const rows = await backend.catalog(signal)
+      const rows = await backend.catalog(signal, diagnostics)
       entry = { rows, at: Date.now() }
       catalogs.set(backend, entry)
     }
@@ -55,20 +56,26 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
       async loader(getAuth) {
         return { apiKey: MARKER, baseURL: "https://cindy-remote.invalid/v1",
           async fetch(input, init) {
+            let diagnostic
             try {
               const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url)
               const method = init?.method || (input instanceof Request ? input.method : "GET")
               if (method !== "POST" || !url.pathname.endsWith("/chat/completions")) return Response.json({ error: { message: "Unsupported Cindy endpoint" } }, { status: 404 })
+              diagnostic = createDiagnostics({ write: deps.diagnosticLog })
+              diagnostic.stage("validation")
               let body
               try { body = JSON.parse(typeof init?.body === "string" ? init.body : input instanceof Request ? await input.text() : "null") }
-              catch { throw Object.assign(new Error("Invalid JSON request"), { status: 400, code: "invalid_json" }) }
+              catch { throw clientError("Invalid JSON request", 400, "invalid_json") }
               readChat(body)
+              diagnostic.stage("authorization")
               const backend = await backendOf(await getAuth())
               const signal = init?.signal || (input instanceof Request ? input.signal : undefined)
-              const route = (await catalog(backend, false, signal)).find(row => row.id === body.model || row.legacyId === body.model)
-              if (!route) return Response.json({ error: { message: "Model is not in the authorized Cindy catalog" } }, { status: 404 })
-              return await chatResponse(body, route, backend, signal)
-            } catch (error) { return errorResponse(error) }
+              diagnostic.signal(signal)
+              diagnostic.stage("catalog_lookup")
+              const route = (await catalog(backend, false, signal, diagnostic)).find(row => row.id === body.model || row.legacyId === body.model)
+              if (!route) throw Object.assign(diagnosticError("model_unavailable"), { status: 404 })
+              return await chatResponse(body, route, backend, signal, diagnostic)
+            } catch (error) { return errorResponse(error, false, diagnostic) }
           },
         }
       },

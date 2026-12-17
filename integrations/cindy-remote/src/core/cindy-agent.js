@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
+import { diagnosticError } from "../diagnostics.js";
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 
@@ -59,15 +60,25 @@ function clientToolCall(request, tools) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {} }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics }) {
   const runId = randomUUID(), sessionId = randomUUID(), callId = randomUUID();
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
-  const invoke = operation => connection.invoke(REMOTE_AGENT_CHANNEL, [operation],
-    operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000);
-  const caps = parseRemoteAgentCaps(await invoke({ op: "caps" }));
+  let cleaning = false;
+  const invoke = async operation => {
+    const timeout = operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000;
+    const began = Date.now();
+    let ok = false;
+    try { const result = await connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout); ok = true; return result; }
+    finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, Date.now() - began, timeout, ok); }
+  };
+  const parse = (parser, value) => {
+    try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
+  };
+  diagnostics?.stage("capabilities");
+  const caps = parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
   if (!["pi", "codex", "claude-code"].includes(agentKind) || !caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
-    throw new Error("The shared supplier does not support the selected isolated agent engine");
+    throw diagnosticError("capability_unsupported");
   }
   const payload = {
     sessionId, virtualWorkspace: true,
@@ -81,39 +92,46 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       extraDirs: [], writableDirs: [], platform: process.platform, shell: process.platform === "win32" ? "powershell" : "sh", isGitRepo: false },
     projectFiles: [], ancestorFiles: [], personal: { files: [], managedSkills: [] }, mcpServers: ["pi_client"],
   };
-  let opened = false, sent = false, done = false, returned = false, cursor = 0, pending = Buffer.alloc(0);
+  let opened = false, sent = false, done = false, returned = false, cursor = 0, receivedBytes = 0, pending = Buffer.alloc(0);
   const abort = () => { if (opened) void invoke({ op: "call", runId, callId: randomUUID(), method: "abort", payload: { json: [] } }).catch(() => {}); };
   signal?.throwIfAborted();
   signal?.addEventListener("abort", abort, { once: true });
   try {
+    diagnostics?.stage("opening");
     onStage("opening");
     // Mark before dispatch: even a timed-out open may have created a run.
     opened = true;
+    diagnostics?.mark({ open_dispatched: true });
     await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
+    diagnostics?.mark({ open_acknowledged: true });
+    diagnostics?.stage("waiting_start");
     for (;;) {
       signal?.throwIfAborted();
-      const polled = parseRemoteAgentPollResult(await invoke({ op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 }));
+      const polled = parse(parseRemoteAgentPollResult, await invoke({ op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 }));
       for (const run of polled.runs) {
-        if (run.runId !== runId) throw new Error("Remote poll returned a different run");
-        if (run.missing) throw new Error("Remote session disappeared; the paid request was not replayed");
+        if (run.runId !== runId) throw diagnosticError("protocol_invalid");
+        if (run.missing) throw diagnosticError("session_missing");
         const from = run.from ?? cursor;
-        if (from > cursor) throw new Error("Remote event cursor has a gap");
+        if (from > cursor) throw diagnosticError("cursor_gap");
         const bytes = Buffer.from(run.data ?? "", "base64");
         const skip = cursor - from;
         if (skip < bytes.length) pending = Buffer.concat([pending, bytes.subarray(skip)]);
         cursor = Math.max(cursor, run.cursor);
-        if (pending.length > 64 * 1024 * 1024) throw new Error("Remote event exceeds size limit");
+        receivedBytes += Math.max(0, bytes.length - skip);
+        diagnostics?.mark({ received_bytes: receivedBytes, cursor });
+        if (pending.length > 64 * 1024 * 1024) throw diagnosticError("event_too_large");
         let newline;
         while ((newline = pending.indexOf(10)) >= 0) {
           const line = pending.subarray(0, newline).toString("utf8");
           pending = pending.subarray(newline + 1);
-          const item = parseRemoteAgentStreamItem(line);
+          const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
-          if (item.t === "start-failed") throw new Error(`${item.error.code}: ${item.error.message}`);
+          if (item.t === "start-failed") throw diagnosticError("remote_start_failed", item.error);
           if (item.t === "request") {
             signal?.throwIfAborted();
             const toolCall = sent && clientToolCall(item.request, tools);
             if (toolCall) {
+              diagnostics?.mark({ tool_handoff: true });
               yield { type: "client-tool-call", data: toolCall };
               return;
             }
@@ -122,30 +140,39 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (item.t === "started" && !sent) {
             signal?.throwIfAborted();
             sent = true;
+            diagnostics?.stage("sending");
+            diagnostics?.mark({ send_dispatched: true });
             onStage("sending");
             await invoke({ op: "call", runId, callId, method: "send", payload: { json: [
               { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
             ] } });
+            diagnostics?.mark({ send_acknowledged: true });
+            diagnostics?.stage("waiting_completion");
           } else if (item.t === "event" && sent) {
             const event = item.event;
+            diagnostics?.event(event?.type);
             if (event?.type === "error" && event.data?.willRetry !== true && event.data?.isTerminal !== false) {
-              throw new Error(typeof event.data?.message === "string" ? event.data.message : "Remote model turn failed");
+              throw diagnosticError("remote_model_error", { code: event.data?.code, status: event.data?.status });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
+            if (done) diagnostics?.mark({ terminal_seen: true });
             yield event;
           } else if (item.t === "result" && item.callId === callId) {
-            if (!item.ok) throw new Error(`${item.error.code}: ${item.error.message}`);
+            if (!item.ok) throw diagnosticError("remote_call_failed", item.error);
             returned = true;
+            diagnostics?.mark({ send_result_seen: true });
           } else if (item.t === "closed") {
-            if (!done) throw new Error(`Remote session closed: ${item.reason}`);
+            if (!done) throw diagnosticError("session_closed", item.error);
             return;
           }
         }
         if (done && returned) return;
-        if (run.done && !done) throw new Error("Remote event stream ended before the model turn finished");
+        if (run.done && !done) throw diagnosticError("missing_completion");
       }
     }
   } finally {
+    // Cleanup must not replace the last failed operation in the diagnostic.
+    cleaning = true;
     signal?.removeEventListener("abort", abort);
     if (opened) await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
   }

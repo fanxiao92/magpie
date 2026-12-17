@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { thinkingForModel } from "./catalog.js"
+import { clientError, diagnosticError, publicError } from "./diagnostics.js"
 
-const fail = message => { throw Object.assign(new Error(message), { status: 400, code: "unsupported_request" }) }
+const fail = message => { throw clientError(message, 400, "unsupported_request") }
 const encoder = new TextEncoder()
 const object = value => value && typeof value === "object" && !Array.isArray(value)
 const toolName = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value)
@@ -62,18 +63,32 @@ export function readChat(body) {
   return { prompt, instructions: instructions.join("\n\n"), ...(tools.length ? { tools } : {}), ...(effort !== undefined ? { effort } : {}) }
 }
 
-export function errorResponse(error, started = false) {
-  const status = Number.isInteger(error?.status) ? error.status : started ? 409 : 502
-  const message = error?.status ? error.message : started
+function errorBody(error, started, diagnostics) {
+  const record = diagnostics?.fail(error)
+  const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed"].includes(error?.code) ? error.code : undefined
+  const message = publicError(error) ? error.message : started
     ? "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"
-  return Response.json({ error: { message, type: "invalid_request_error", code: error?.code || (started ? "remote_turn_incomplete" : "remote_unavailable") } }, { status })
+  return { message: message + (record ? ` [diagnostic_id=${record.diagnostic_id} stage=${record.stage} reason=${record.reason}]` : ""),
+    type: "invalid_request_error", code: knownCode || (started ? "remote_turn_incomplete" : "remote_unavailable"),
+    ...(record ? { diagnostic_id: record.diagnostic_id, stage: record.stage, reason: record.reason } : {}) }
 }
 
-async function* completionDeltas(events, tools = []) {
+export function errorResponse(error, started = false, diagnostics) {
+  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502
+  return Response.json({ error: errorBody(error, started, diagnostics) }, { status })
+}
+
+async function* completionDeltas(events, tools = [], diagnostics) {
   // Full-text snapshots belong to an agentMessageId, not the whole turn.
   // Codex can stream a progress message and then a separate final answer.
   const messages = new Map()
+  let outputBytes = 0
+  const content = value => {
+    outputBytes += Buffer.byteLength(value)
+    diagnostics?.mark({ output_bytes: outputBytes })
+    return { content: value }
+  }
   let active = Symbol("anonymous"), lastOutput, text = "", done = false, generation = 0
   const conflict = () => { throw Object.assign(new Error("Remote text replaced an already emitted message prefix"), { code: "remote_text_prefix_changed" }) }
   function append(key, value, full) {
@@ -112,49 +127,55 @@ async function* completionDeltas(events, tools = []) {
       const known = messages.has(key)
       const delta = append(key, event.data.text, event.data.isFullText === true)
       if (!event.standaloneText && !known) active = key
-      if (delta) yield { content: delta }
+      if (delta) yield content(delta)
     } else if (event.type === "client-tool-call") {
       const call = event.data
       if (!tools.some(tool => tool.name === call?.name) || !object(call.arguments) || typeof call.id !== "string" || !call.id) throw new Error("Invalid remote client tool call")
+      diagnostics?.mark({ tool_handoff: true })
       yield { tool_calls: [{ index: 0, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
       return
     } else if (event.type === "done") {
       if (typeof event.data?.result === "string") {
         const delta = finish(event.data.result)
-        if (delta) yield { content: delta }
+        if (delta) yield content(delta)
       }
-      if (event.turnContinuationId === undefined) done = true
+      if (event.turnContinuationId === undefined) { done = true; diagnostics?.mark({ terminal_seen: true }) }
       else { generation++; active = Symbol("continuation") }
     }
   }
-  if (!done) throw new Error("Remote turn ended without completion")
+  if (!done) throw diagnosticError("missing_completion")
 }
 
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
-export async function chatResponse(body, route, backend, signal) {
+export async function chatResponse(body, route, backend, signal, diagnostics) {
   const { effort, ...parsed } = readChat(body)
   const request = { ...parsed, ...thinkingForModel(route, effort) }
   const id = "chatcmpl-" + randomUUID(), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
   const ctl = new AbortController()
   const activeSignal = signal ? AbortSignal.any([signal, ctl.signal]) : ctl.signal
-  const events = backend.stream(route, request, activeSignal)
+  diagnostics?.signal(activeSignal)
+  diagnostics?.route(route)
+  diagnostics?.mark({ prompt_bytes: Buffer.byteLength(parsed.prompt), instruction_bytes: Buffer.byteLength(parsed.instructions),
+    tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
+  const events = backend.stream(route, request, activeSignal, diagnostics)
   if (!body.stream) {
     let text = "", toolCalls
     try {
-      for await (const delta of completionDeltas(events, request.tools)) {
+      for await (const delta of completionDeltas(events, request.tools, diagnostics)) {
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
+      diagnostics?.complete()
       return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
-    } catch (error) { return errorResponse(error, true) }
+    } catch (error) { return errorResponse(error, true, diagnostics) }
   }
-  const iterator = completionDeltas(events, request.tools)[Symbol.asyncIterator]()
+  const iterator = completionDeltas(events, request.tools, diagnostics)[Symbol.asyncIterator]()
   let first
   try { first = await iterator.next() }
-  catch (error) { return errorResponse(error, true) }
+  catch (error) { return errorResponse(error, true, diagnostics) }
   let step = first, initial = true, ended = false, finishReason = "stop"
   const sse = value => encoder.encode("data: " + JSON.stringify(value) + "\n\n")
   const chunk = (delta, finish_reason = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })
@@ -170,16 +191,17 @@ export async function chatResponse(body, route, backend, signal) {
           return
         }
         ended = true
+        diagnostics?.complete()
         controller.enqueue(sse(chunk({}, finishReason)))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {
         ended = true
-        controller.enqueue(sse({ error: { message: "The Cindy remote stream did not complete. No replay was attempted.", type: "server_error", code: error?.code === "remote_text_prefix_changed" ? "remote_text_prefix_changed" : "remote_turn_incomplete" } }))
+        controller.enqueue(sse({ error: { ...errorBody(error, true, diagnostics), type: "server_error" } }))
         controller.close()
       }
     },
-    async cancel() { ended = true; ctl.abort(); await iterator.return?.() },
+    async cancel() { ended = true; diagnostics?.cancel(); ctl.abort(); await iterator.return?.() },
   })
   return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" } })
 }
