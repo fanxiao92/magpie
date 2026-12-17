@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { CINDY_CN, CINDY_GLOBAL, cindyRequest, resolveCindyAuthorization } from "./cindy-account.js";
-import { DeviceLinkClient, providerShareHostPeer, createProviderShareApi, PROVIDER_SHARE_RELAY_CAPABILITY } from "./cindy-upstream/link.js";
+import { DeviceLinkClient, providerShareHostPeer, createProviderShareApi, PROVIDER_SHARE_RELAY_CAPABILITY, REMOTE_AGENT_CHANNEL } from "./cindy-upstream/link.js";
 
 const SHARE_CAPABILITY = PROVIDER_SHARE_RELAY_CAPABILITY;
 const HASH = text => createHash("sha256").update(text).digest("hex");
@@ -59,17 +59,95 @@ export async function receivedShares(account, runtime, { region = account.endpoi
   } };
 }
 
-export async function connectShare(account, session, share, { signal } = {}) {
-  if (share.status !== "active") throw new Error("This provider share is paused");
-  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
-  const client = new DeviceLinkClient({
-    getWsUrl: () => session.endpoints.link.replace(/^http/, "ws") + "/api/device-link/ws",
-    authorizationScheme: session.authorizationScheme, getToken: session.getToken,
+const sharedTransports = new WeakMap();
+const closedSharedAccounts = new WeakSet();
+
+function waitForCaller(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+function shareClient(account, session) {
+  return new DeviceLinkClient({
+    getWsUrl: () => session().endpoints.link.replace(/^http/, "ws") + "/api/device-link/ws",
+    authorizationScheme: session().authorizationScheme, getToken: () => session().getToken(),
     getHello: () => ({ deviceName: account.device.name, platform: process.platform, appVersion: "0.1.0",
       remoteControlEnabled: false, busy: false, capabilities: [SHARE_CAPABILITY] }),
     createWebSocket: (url, headers) => new WebSocket(url, { headers }),
     peerFailurePolicy: "isolate-peer",
   });
+}
+
+async function invokeShare(client, peer, channel, args, timeoutMs) {
+  const result = await client.invoke(peer, { channel, args }, timeoutMs);
+  if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
+    { code: result.error?.code ?? "REMOTE_ERROR" });
+  return result.result;
+}
+
+export function closeSharedConnections(account) {
+  closedSharedAccounts.add(account);
+  const state = sharedTransports.get(account);
+  if (!state) return;
+  sharedTransports.delete(account);
+  for (const peer of state.peers) state.client.closeLink(peer, "user");
+  state.client.stop();
+}
+
+async function sharedConnection(account, session, share, signal) {
+  if (closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
+  let state = sharedTransports.get(account);
+  if (!state) {
+    state = { session, peers: new Set(), opening: new Map() };
+    state.client = shareClient(account, () => state.session);
+    sharedTransports.set(account, state);
+    try { state.client.start(); }
+    catch (error) { sharedTransports.delete(account); state.client.stop(); throw error; }
+  } else {
+    if (state.session.endpoints.link !== session.endpoints.link || state.session.authorizationScheme !== session.authorizationScheme) {
+      throw new Error("Shared transport authorization realm changed");
+    }
+    state.session = session;
+  }
+  const { client } = state;
+  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
+  await waitForCaller(client.waitUntilOnline(15_000), signal);
+  signal?.throwIfAborted();
+  if (closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
+  if (!client.isLinkReady(peer)) {
+    let opening = state.opening.get(peer);
+    if (!opening) {
+      state.peers.add(peer);
+      opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: "0.1.0",
+        capabilities: [SHARE_CAPABILITY] }, 20_000);
+      state.opening.set(peer, opening);
+      const clear = () => { if (state.opening.get(peer) === opening) state.opening.delete(peer); };
+      opening.then(clear, clear);
+    }
+    await waitForCaller(opening, signal);
+  }
+  signal?.throwIfAborted();
+  let released = false;
+  return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
+    if (released || closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
+    const operation = args?.[0];
+    const cleanup = channel === REMOTE_AGENT_CHANNEL && (operation?.op === "close" || (operation?.op === "call" && operation?.method === "abort"));
+    if (!cleanup) signal?.throwIfAborted();
+    return invokeShare(client, peer, channel, args, timeoutMs);
+  }, close: () => { released = true; } };
+}
+
+export async function connectShare(account, session, share, { signal, shared = false } = {}) {
+  if (share.status !== "active") throw new Error("This provider share is paused");
+  signal?.throwIfAborted();
+  if (shared) return sharedConnection(account, session, share, signal);
+  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
+  const client = shareClient(account, () => session);
   const stop = () => client.stop();
   signal?.throwIfAborted();
   signal?.addEventListener("abort", stop, { once: true });
@@ -85,9 +163,6 @@ export async function connectShare(account, session, share, { signal } = {}) {
   } catch (error) { signal?.removeEventListener("abort", stop); client.stop(); throw error; }
   return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
     signal?.throwIfAborted();
-    const result = await client.invoke(peer, { channel, args }, timeoutMs);
-    if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
-      { code: result.error?.code ?? "REMOTE_ERROR" });
-    return result.result;
+    return invokeShare(client, peer, channel, args, timeoutMs);
   }, close: () => { signal?.removeEventListener("abort", stop); client.closeLink(peer, "user"); client.stop(); } };
 }

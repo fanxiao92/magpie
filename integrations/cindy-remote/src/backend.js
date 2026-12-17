@@ -1,7 +1,7 @@
 import { join } from "node:path"
 import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
-import { receivedShares, connectShare } from "./core/cindy-shares.js"
+import { receivedShares, connectShare, closeSharedConnections } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
 import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL } from "./core/cindy-upstream/link.js"
@@ -28,7 +28,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         const shares = current.shares.filter(matches), aliases = shareRouteAliases(shares)
         for (const row of shares) {
           diagnostics?.stage("share_connect")
-          const connection = await connectShare(account, current, row, { signal })
+          const connection = await connectShare(account, current, row, { signal, shared: true })
           try {
             diagnostics?.stage("catalog_lookup")
             const caps = await connection.invoke(REMOTE_AGENT_CHANNEL, [{ op: "caps" }])
@@ -45,7 +45,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
         if (!row) throw diagnosticError("authorization_revoked")
         diagnostics?.stage("share_connect")
-        const connection = await connectShare(account, current, row, { signal })
+        const connection = await connectShare(account, current, row, { signal, shared: true })
         try {
           diagnostics?.stage("model_lookup")
           const selected = sharedModels(await connection.invoke("maker:provider:list", []), row).find(m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind)
@@ -58,7 +58,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
             signal, diagnostics, recovery, applicationId: "magpie-cindy-remote" })
         } finally { connection.close() }
       },
-      close: () => bridge.close(),
+      close: () => { closeSharedConnections(account); bridge.close() },
     }
   } catch (error) { bridge.close(); throw error }
 }

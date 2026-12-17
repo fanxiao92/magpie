@@ -17,3 +17,5 @@ The group-recovery patch follows Cindy remoteAgent.ts acceptsGroupSwitch/provide
 The local application adapter distinguishes attempted sends from explicitly unsent transport failures. Only a BACKPRESSURE failure of the send itself with `inFlight === false` clears its dispatch marker; any bounded reconnect remains owned by the outer recovery adapter. The upstream transport bundle is unchanged.
 
 Cleanup profiling measures only elapsed milliseconds; it does not change the remote close operation or error precedence.
+
+The local shares adapter adds opt-in account-scoped connection reuse. Concurrent requests share the relay and peer handshake, while run IDs, authorization, cancellation and cleanup remain request scoped. The backend owns final link shutdown.

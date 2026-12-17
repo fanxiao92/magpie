@@ -4,7 +4,7 @@
   "cindyRevision": "e39f54d24165ad2e4d03988e66ed928efda883c2",
   "files": {
     "cindy-account.js": "2cb5c45f271d757880b986cb0ab5ddebc28217f1d292a63e5afd4a06d256644d",
-    "cindy-shares.js": "2bcfd47f33ac7377feb12545563bbaa2c7921e1dc742011fdbe31843c649acf4",
+    "cindy-shares.js": "f2b7457e9fbfecaea9999d7ef5df9e8f6b576303e14a66f0d44e3aa86a0e64fe",
     "cindy-agent.js": "5ef609501cf54bcc6b8b9b6e22c87d54543e5e6977504670c28ed552b0ab9f8e",
     "cindy-session.js": "7f303a7bb09c7523b54a4a612e4750ccbbaa5aee4b8b10fc126bb806939c1a4a",
     "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
@@ -19,7 +19,7 @@
     },
     "cindy-shares.js": {
       "originalSha256": "6bbfe7979adde9fbed2de811731703fef5bdf40159881e9f4d686cdff5ca940a",
-      "description": "Retain structured HTTP status and remote RPC error codes for closed-vocabulary diagnostics; do not change authorization or transport behavior."
+      "description": "Retain structured HTTP status and remote RPC error codes for closed-vocabulary diagnostics; do not change authorization or transport behavior. Add opt-in account-scoped relay reuse with single-flight peer handshakes. Release request leases without closing siblings; keep cancellation local while allowing abort/close cleanup; close all links at backend shutdown. Keep legacy isolated connections and per-request authorization checks unchanged."
     },
     "cindy-session.js": {
       "originalSha256": "2e2fe078ad444e5165ce1a3d3a21b518eaa69f5df461061e5079d8452ff3df0a",

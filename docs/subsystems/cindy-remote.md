@@ -33,6 +33,14 @@ The retry schedule belongs to `recovery.js`; the native backend opts in without 
 
 Cold engine startup across supplier-group members has a 90-second transport budget; long-poll transport has 60 seconds while its requested server wait remains 10 seconds. Other protocol operations retain 30 seconds. A timeout still ends that attempt without replay.
 
+## Shared relay ownership for parallel requests
+
+The backend opts into account-scoped connection reuse in the vendored shares adapter. A single Device Link client belongs to one backend account and authorization realm; peer handshakes are single-flight, while each request retains a separate lease and remote run id. Catalog and capability reads share the relay with model runs. Releasing or cancelling one lease never closes a sibling connection. A cancelled lease rejects new work but still permits its own remote abort/close; backend shutdown closes the shared peers/client once. Source share/model authorization remains checked per request and the latest scoped share session supplies reconnect credentials. Legacy isolated callers keep their prior lifecycle.
+
+Two independent clients with the same device identity can supersede each other's peer stream. A metadata-only live probe reproduced a successful first connection timing out once a second opened. Reusing one client passed eight parallel capability queries and preserved the remaining lease after seven closed. Offline shared-connection tests cover concurrent cold starts, cancellation, peer separation, authorization realm changes, shutdown, revoked/paused access and legacy isolated cleanup. This adapter change does not alter Magpie's global error/retry classifier.
+
+Local account admission remains Magpie's native setting: `magpie provider account-concurrency cindy-remote <account-ref> 8` under the existing gateway config root. The CLI resolves the displayed account/key reference to its canonical storage key; read back through the CLI and live concurrency endpoint. This is an installation override; the plugin's conservative default is retained for other installations. Do not equate remote `maxRuns` instance capacity with supplier-group execution concurrency.
+
 ## Latency attribution
 
 Successful response IDs are `chatcmpl-<diagnostic_id>`, allowing the native gateway's usage `response_id`/`route_id`, Pi's `responseId` and the content-free server diagnostic to be joined. No client header allowlist or vendor envelope is changed. Server records keep a wall-clock start for correlation, monotonic durations, cumulative stage/RPC totals, first remote event/content times, catalog cache hit and separate cleanup time. The bounded recent-operation ring remains for fault diagnosis. Recovery waits have their own stage; cleanup does not overwrite the failed RPC.
