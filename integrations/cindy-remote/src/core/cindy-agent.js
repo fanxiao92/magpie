@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError } from "../diagnostics.js";
@@ -33,7 +34,7 @@ export function clientOnlyReply(request, allowedModels = [], tools = []) {
 }
 
 // Intercept only this application's declared MCP tools. The gateway never
-// executes a tool: ending this run hands the call to the OpenAI client's loop.
+// executes a tool. The OpenAI client owns approval and local execution.
 function clientToolCall(request, tools) {
   let name, args;
   if (request.type === "interaction") {
@@ -57,6 +58,23 @@ function clientToolCall(request, tools) {
   return { id: "call_" + randomUUID().replaceAll("-", ""), name, arguments: args };
 }
 
+function mcpResult(id, text) {
+  const response = rpcResult(id, { content: [{ type: "text", text }] });
+  return { type: "http", status: 200, headers: [["content-type", "application/json"]],
+    body: Buffer.from(JSON.stringify(response)).toString("base64") };
+}
+
+function pendingRequest(request) {
+  if (request.type === "http") {
+    const { id: rpcId } = JSON.parse(Buffer.from(request.body, "base64").toString("utf8"));
+    return { rpcId };
+  }
+  const inner = request.request;
+  if (inner?.kind !== "permission" || typeof inner.requestId !== "string" || !inner.requestId ||
+      inner.toolUseId !== inner.requestId || inner.unavailableHandoff || inner.forcePrompt) return;
+  return { permissionId: inner.requestId };
+}
+
 /** Existing remote-agent v1 protocol, isolated to client-declared tools.
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
@@ -64,7 +82,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
-  let parked = false;
+  let parked = false, expected = prior?.permissionId ? continuation.call : undefined;
+  let answeredId = prior?.requestId;
   diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
   // A group can cold-start Codex on another member before replying. Keep a
@@ -83,6 +102,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   diagnostics?.stage("capabilities");
   const caps = cachedCaps ?? parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
   if (!["pi", "codex", "claude-code"].includes(agentKind) || !caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
+    if (prior) await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
     throw diagnosticError("capability_unsupported");
   }
   const payload = {
@@ -110,11 +130,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       if (recovery) { recovery.resumed = true; recovery.sendDispatched = true; }
       diagnostics?.mark({ run_resumed: true });
       diagnostics?.stage("sending");
-      const response = rpcResult(prior.rpcId, { content: [{ type: "text", text: continuation.result }] });
-      await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json: {
-        type: "http", status: 200, headers: [["content-type", "application/json"]],
-        body: Buffer.from(JSON.stringify(response)).toString("base64")
-      } } });
+      // Only acknowledge the original pi_client handshake after receiving
+      // the bound client's result. This never enables supplier tools.
+      const json = prior.permissionId
+        ? { type: "interaction", result: { kind: "permission", requestId: prior.permissionId, behavior: "allow" } }
+        : mcpResult(prior.rpcId, continuation.result);
+      await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json } });
       diagnostics?.stage("waiting_completion");
     } else {
       diagnostics?.stage("opening");
@@ -156,20 +177,35 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             diagnostics?.mark({ group_switch_offered: true });
           }
           if (item.t === "start-failed") throw diagnosticError("remote_start_failed", item.error);
+          if (item.t === "cancel" && item.requestId === answeredId) throw diagnosticError("session_closed");
           if (item.t === "request") {
+            if (item.requestId === answeredId) throw diagnosticError("protocol_invalid");
             signal?.throwIfAborted();
             const toolCall = sent && clientToolCall(item.request, tools);
+            if (expected && (item.request.type === "interaction" || item.request.type === "http" &&
+                item.request.method === "POST" && item.request.path.split("?")[0] === "/mcp/pi_client")) {
+              if (item.request.type !== "http" || !toolCall || toolCall.name !== expected.name ||
+                  !isDeepStrictEqual(toolCall.arguments, expected.arguments)) throw diagnosticError("protocol_invalid");
+              const { rpcId } = pendingRequest(item.request);
+              expected = undefined;
+              answeredId = item.requestId;
+              await invoke({ op: "reply", runId, requestId: item.requestId,
+                payload: { json: mcpResult(rpcId, continuation.result) } });
+              diagnostics?.mark({ permission_result_delivered: true });
+              continue;
+            }
             if (toolCall) {
               diagnostics?.mark({ tool_handoff: true });
               const event = { type: "client-tool-call", data: toolCall };
-              // Only the final, fully consumed HTTP frame may be parked. Never
-              // synthesize permission approval or discard a partial next frame.
-              if (continuation && item.request.type === "http" && !pending.length &&
-                  !run.done && !done && polled.runs.length === 1) {
-                const { id: rpcId } = JSON.parse(Buffer.from(item.request.body, "base64").toString("utf8"));
+              const target = continuation && pendingRequest(item.request);
+              // Poll acknowledges only the supplied cursor. Re-read any tail,
+              // including a partial UTF-8 frame, on the next request.
+              // Pi may acknowledge send before requesting a tool. Only done is terminal.
+              if (target && !run.done && !done && polled.runs.length === 1 &&
+                  cursor === from + bytes.length && cursor >= pending.length) {
                 event.park = text => {
                   parked = continuation.park(toolCall, text, {
-                    runId, callId, cursor, returned, requestId: item.requestId, rpcId
+                    runId, callId, cursor: cursor - pending.length, returned, requestId: item.requestId, ...target
                   });
                   diagnostics?.mark({ run_parked: parked });
                 };
@@ -204,6 +240,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (item.t === "event" && sent) {
             const event = item.event;
             diagnostics?.event(event?.type);
+            if (expected && ["text", "done"].includes(event?.type)) throw diagnosticError("protocol_invalid");
             if (event?.type === "error" && event.data?.willRetry !== true && event.data?.isTerminal !== false) {
               throw diagnosticError("remote_model_error", { code: event.data?.code, status: event.data?.status });
             }

@@ -3,12 +3,15 @@ import assert from "node:assert/strict"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
 
-function fixture() {
+function fixture(mode) {
   const ops = [], share = { shareId: "share", status: "active", providerId: "p", hostDeviceId: "host", owner: {displayName:"yan"} }
   const requestId = "00000000-0000-0000-0000-000000000001"
   const request = { type:"http", method:"POST", path:"/mcp/pi_client", headers:[],
     body: Buffer.from(JSON.stringify({id:42,method:"tools/call",params:{name:"read",arguments:{path:"demo"}}})).toString("base64") }
-  let polls = 0, send, checks = 0
+  const permission = {type:"interaction",request:{kind:"permission",requestId:"inner-id",toolUseId:"inner-id",
+    toolName:"mcp__pi_client__read",input:{path:"demo"}}}
+  if(mode==="invalid") permission.request.toolUseId="other"
+  let polls = 0, send, checks = 0, resumeCursor
   const api = {ops,share, get checks(){return checks}}
   const backend = shareBackend({bridge:{close(){}}, account:{}, region:"cn",
     list:async()=>{ checks++; return {shares:[share]} },
@@ -17,15 +20,29 @@ function fixture() {
       if (!op) return {providers:[{id:"p",models:{pi:[{id:"test"}]}}]}
       if (op.op==="caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op==="call") send=op
-      if (op.op==="reply" && api.fail) throw Object.assign(Error(),{code:"INVOKE_TIMEOUT"})
+      if (op.op==="reply" && (api.fail || (mode==="lost" && op.payload.json.type==="http"))) throw Object.assign(Error(),{code:"INVOKE_TIMEOUT"})
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0]
-        if (polls>=3) throw Error("unexpected poll")
+        if (polls>=4) throw Error("unexpected poll")
         if (!cursor && polls) return {runs:[{runId,missing:true,cursor:0}]}
+        if (mode && polls===2) {
+          assert.equal(cursor,resumeCursor)
+          const next = {...request}
+          if(mode==="changed") next.body=Buffer.from(JSON.stringify({id:43,method:"tools/call",params:{name:"read",arguments:{path:"other"}}})).toString("base64")
+          const data=Buffer.from(JSON.stringify({t:"request",requestId:"00000000-0000-0000-0000-000000000002",request:next})+"\n")
+          polls++
+          return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+        }
         const items = polls++===0 ? [{t:"started",handle:{}}] : polls===2 ? [
-          {t:"event",event:{type:"text",data:{text:"reading"}}},{t:"request",requestId,request}
-        ] : [{t:"result",callId:send.callId,ok:true},{t:"event",event:{type:"done",data:{result:"finished"}}}]
+          ...(mode ? [{t:"result",callId:send.callId,ok:true}] : []),
+          {t:"event",event:{type:"text",data:{text:"reading"}}},{t:"request",requestId,request:mode ? permission : request}
+        ] : [...(mode ? [] : [{t:"result",callId:send.callId,ok:true}]),{t:"event",event:{type:"done",data:{result:"finished"}}}]
         const data=Buffer.from(items.map(x=>JSON.stringify(x)+"\n").join(""))
+        if (mode && polls===2) {
+          resumeCursor=cursor+data.length
+          const chunk=Buffer.concat([data,Buffer.from('{"t":"req')])
+          return {runs:[{runId,from:cursor,cursor:cursor+chunk.length,data:chunk.toString("base64")}]}
+        }
         return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
       }
       return {}
@@ -34,8 +51,8 @@ function fixture() {
   return Object.assign(api,{backend,count:name=>ops.filter(o=>o.op===name).length})
 }
 
-async function start(t) {
-  const f=fixture()
+async function start(t,mode) {
+  const f=fixture(mode)
   t.after(()=>f.backend.close())
   const [route]=await f.backend.catalog()
   const messages=[{role:"user",content:"test"}]
@@ -77,4 +94,47 @@ test("uncertain continuation reply cannot trigger replay",async t=>{
   assert.equal(f.count("reply"),1)
   assert.equal(f.count("open"),1)
   assert.equal(f.count("close"),1)
+})
+
+test("Pi permission continues into one matching MCP result, including a partial tail",async t=>{
+  const f=await start(t,"permission")
+  assert.equal(f.count("reply"),0)
+  assert.equal(f.count("close"),0)
+  assert.equal((await f.ask()).choices[0].message.content,"finished")
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("call"),1)
+  const replies=f.ops.filter(op=>op.op==="reply")
+  assert.equal(replies.length,2)
+  assert.equal(replies[0].requestId,"00000000-0000-0000-0000-000000000001")
+  assert.deepEqual(replies[0].payload.json,{type:"interaction",result:{kind:"permission",requestId:"inner-id",behavior:"allow"}})
+  assert.equal(replies[1].requestId,"00000000-0000-0000-0000-000000000002")
+  assert.equal(JSON.parse(Buffer.from(replies[1].payload.json.body,"base64")).result.content[0].text,"local answer")
+})
+test("changed MCP arguments cannot receive the result or trigger a second tool call",async t=>{
+  const f=await start(t,"changed")
+  assert.ok((await f.ask()).error)
+  assert.equal(f.count("reply"),1)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("close"),1)
+})
+
+test("lost Pi MCP result acknowledgement never retries the reply or model send",async t=>{
+  const f=await start(t,"lost")
+  assert.ok((await f.ask()).error)
+  assert.equal(f.count("reply"),2)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("call"),1)
+  assert.equal(f.count("close"),1)
+})
+test("conflicting inner permission identity cannot be acknowledged",async t=>{
+  const f=await start(t,"invalid")
+  assert.equal(f.count("reply"),0)
+  assert.equal(f.count("close"),1)
+})
+test("a changed client tool call cannot release the permission",async t=>{
+  const f=await start(t,"permission")
+  f.body.messages[1].tool_calls[0].function.arguments=JSON.stringify({path:"other"})
+  await f.ask()
+  assert.equal(f.count("reply"),0)
+  assert.equal(f.count("open"),2)
 })

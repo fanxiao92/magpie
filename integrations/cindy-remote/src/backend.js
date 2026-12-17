@@ -81,7 +81,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
           const state = result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
             ? parked.take(call.id, continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)) : undefined
           state?.release()
-          continuation = { state, result: result.text, park(call, text, pending) {
+          continuation = { state, call, result: result.text, park(call, text, pending) {
             if (signal?.aborted) return false
             retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
               { ...pending, release: connection.close }, releaseParked(connection, pending.runId))
