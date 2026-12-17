@@ -86,6 +86,7 @@ async function* completionDeltas(events, tools = [], diagnostics) {
   const messages = new Map()
   let outputBytes = 0
   const content = value => {
+    if (value) diagnostics?.milestone("first_content_ms")
     outputBytes += Buffer.byteLength(value)
     diagnostics?.mark({ output_bytes: outputBytes })
     return { content: value }
@@ -130,6 +131,7 @@ async function* completionDeltas(events, tools = [], diagnostics) {
       if (!event.standaloneText && !known) active = key
       if (delta) yield content(delta)
     } else if (event.type === "client-tool-call") {
+      diagnostics?.milestone("first_content_ms")
       const call = event.data
       if (!tools.some(tool => tool.name === call?.name) || !object(call.arguments) || typeof call.id !== "string" || !call.id) throw new Error("Invalid remote client tool call")
       diagnostics?.mark({ tool_handoff: true })
@@ -153,7 +155,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
   if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
   const { effort, ...parsed } = readChat(body)
   const request = { ...parsed, ...thinkingForModel(route, effort) }
-  const id = "chatcmpl-" + randomUUID(), created = Math.floor(Date.now() / 1000)
+  const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
   const ctl = new AbortController()
   const activeSignal = signal ? AbortSignal.any([signal, ctl.signal]) : ctl.signal

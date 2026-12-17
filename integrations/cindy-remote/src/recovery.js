@@ -48,6 +48,7 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
       const baseMs = retryDelaysMs[attempt - 1]
       const ms = baseMs + Math.round(baseMs * 0.2 * random())
       diagnostics?.retry(error, nextMode, ms)
+      diagnostics?.stage("retry_wait")
       // A transport retry of a handoff keeps O's still-valid exclusions.
       nextToken = nextMode === "group_switch" ? recovery.nextGroupSwitchToken : recovery.groupSwitchToken
       mode = nextMode

@@ -22,6 +22,7 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
   }
   async function catalog(backend, force, signal, diagnostics) {
     let entry = catalogs.get(backend)
+    diagnostics?.mark({ catalog_cache_hit: !!entry && !force && Date.now() - entry.at <= 30_000 })
     if (force || !entry || Date.now() - entry.at > 30_000) {
       const rows = await backend.catalog(signal, diagnostics)
       entry = { rows, at: Date.now() }

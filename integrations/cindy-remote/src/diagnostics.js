@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "node:crypto"
 // All emitted strings except the generated id are closed vocabularies. Never
 // serialize an error, remote event, request, account selector, or tool payload.
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
-  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "completed", "unknown"])
+  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "completed", "unknown"])
 const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog"])
 const reasons = new Set(["timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
@@ -14,8 +14,8 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
-  "event_count", "received_bytes", "cursor"])
-const flags = new Set(["open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested"])
+  "event_count", "received_bytes", "cursor", "cleanup_ms"])
+const flags = new Set(["open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit"])
 const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const details = new WeakMap()
 
@@ -58,13 +58,16 @@ export function classifyFailure(error, aborted) {
     ...(upstream_status ? { upstream_status } : {}), ...(failed_rpc_in_flight === undefined ? {} : { failed_rpc_in_flight }) }
 }
 
-export function createDiagnostics({ write = line => console.error(line), now = Date.now, signal } = {}) {
-  const diagnostic_id = "cr_" + randomUUID(), began = now()
+export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal } = {}) {
+  const diagnostic_id = "cr_" + randomUUID(), began = now(), started_at_ms = wallNow()
   let stage = "accepted", stageAt = began, finished, activeSignal = signal
-  const history = [], rpc = [], meta = {}
+  const history = [], rpc = [], meta = {}, stageTotals = {}, rpcTotals = {}, milestones = {}
+  const elapsed = () => Math.max(0, Math.round(now() - began))
   let state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }
-  const snapshot = () => ({ schema: 1, diagnostic_id, stage, elapsed_ms: Math.max(0, now() - began),
-    stage_elapsed_ms: Math.max(0, now() - stageAt), ...meta, ...state,
+  const snapshot = () => ({ schema: 1, diagnostic_id, started_at_ms, stage, elapsed_ms: elapsed(),
+    stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones,
+    stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },
+    rpc_totals: Object.fromEntries(Object.entries(rpcTotals).map(([key, value]) => [key, { ...value }])),
     stages: history.slice(-16), operations: rpc.slice(-8), replayed: (meta.retry_count || 0) > 0 })
   const emit = record => { try { write("[cindy-remote] " + JSON.stringify(record)) } catch { /* Logging cannot fail or replay a model request. */ } }
   const finish = (event, error, aborted = false) => {
@@ -73,8 +76,12 @@ export function createDiagnostics({ write = line => console.error(line), now = D
     emit(finished)
     return finished
   }
-  emit({ schema: 1, diagnostic_id, event: "start", stage, replayed: false })
+  emit({ schema: 1, diagnostic_id, started_at_ms, event: "start", stage, replayed: false })
   return {
+    id: diagnostic_id,
+    milestone(name) {
+      if (!finished && ["first_remote_event_ms", "first_content_ms"].includes(name)) milestones[name] ??= elapsed()
+    },
     beginAttempt(attempt, max, mode) {
       if (finished) return
       if (attempt > 1) {
@@ -95,8 +102,10 @@ export function createDiagnostics({ write = line => console.error(line), now = D
       if (finished) return
       const next = stages.has(value) ? value : "unknown"
       if (next === stage) return
-      stage = next; stageAt = now()
-      history.push({ stage, at_ms: Math.max(0, stageAt - began) })
+      const at = now()
+      stageTotals[stage] = (stageTotals[stage] || 0) + Math.max(0, Math.round(at - stageAt))
+      stage = next; stageAt = at
+      history.push({ stage, at_ms: Math.max(0, Math.round(stageAt - began)) })
       if (history.length > 16) history.shift()
     },
     route(route) {
@@ -113,15 +122,20 @@ export function createDiagnostics({ write = line => console.error(line), now = D
     },
     event(type) {
       if (finished) return
+      milestones.first_remote_event_ms ??= elapsed()
       state.event_count = (state.event_count || 0) + 1
       state.last_event = eventTypes.has(type) ? type : "other"
     },
     operation(name, ms, timeout, ok) {
       if (finished) return
       const operation = operations.has(name) ? name : "other"
+      const duration = Math.max(0, Math.round(ms))
+      const total = rpcTotals[operation] ||= { count: 0, ms: 0, max_ms: 0, failures: 0 }
+      total.count++; total.ms += duration; total.max_ms = Math.max(total.max_ms, duration)
+      if (ok !== true) total.failures++
       state.last_operation = operation
       if (operation === "poll") state.poll_count = (state.poll_count || 0) + 1
-      rpc.push({ operation, ms: Math.max(0, Math.round(ms)), timeout_ms: timeout, ok: ok === true })
+      rpc.push({ operation, ms: duration, timeout_ms: timeout, ok: ok === true })
       if (rpc.length > 8) rpc.shift()
     },
     fail: error => finish("failure", error),

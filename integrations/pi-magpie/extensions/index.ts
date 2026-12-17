@@ -1,17 +1,43 @@
 import { getAgentDir, readStoredCredential, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { normalizeContext, getCurrentSystemPrompt, openAICompletionsApi } from "@earendil-works/pi-ai"
 import { join } from "node:path"
+import { appendFile } from "node:fs/promises"
 import { createMagpieProvider } from "../src/provider.js"
 import { readJSON, writeJSON } from "../src/storage.js"
 
 export default async function magpieExtension(pi: ExtensionAPI) {
   const directory = getAgentDir(), configPath = join(directory, "magpie.json"), cachePath = join(directory, "magpie-models-cache.json")
   const connection = await readJSON(configPath, {})
+  let turnStartedAt: number | undefined
+  const profiling = !/^(0|false|no)$/i.test(process.env.PI_MAGPIE_PROFILE || "")
+  const writeProfile = (record: object) => appendFile(join(directory, "magpie-profile.jsonl"), JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 }).catch(() => {})
+  let lastProfile: { profile_id: string; diagnostic_id?: string } | undefined
+  const toolTimes = new Map<string, { at: number; started_at_ms: number; tool_kind: string; profile_id: string; diagnostic_id?: string }>()
   const api = createMagpieProvider({ connection, initialCache: await readJSON(cachePath, undefined), streams: openAICompletionsApi(),
     normalizeContext, getCurrentSystemPrompt,
     readCredential: () => readStoredCredential("magpie", join(directory, "auth.json")),
     saveConnection: value => writeJSON(configPath, value), saveCache: value => writeJSON(cachePath, value),
+    profileLog: profiling ? record => {
+      lastProfile = { profile_id: record.profile_id, diagnostic_id: record.diagnostic_id }
+      return writeProfile(record)
+    } : undefined,
+    getTurnStartedAt: () => turnStartedAt,
   })
+  pi.on("turn_start", () => { turnStartedAt = performance.now() })
+  pi.on("turn_end", () => { turnStartedAt = undefined })
+  pi.on("tool_execution_start", (event, ctx) => {
+    if (!profiling || !lastProfile || ctx.model?.provider !== "magpie" || !ctx.model.id.startsWith("cindy-remote/")) return
+    toolTimes.set(event.toolCallId, { ...lastProfile, at: performance.now(), started_at_ms: Date.now(),
+      tool_kind: ["read", "bash", "edit", "write", "grep", "find", "ls"].includes(event.toolName) ? event.toolName : "other" })
+  })
+  pi.on("tool_execution_end", event => {
+    const value = toolTimes.get(event.toolCallId)
+    if (!value) return
+    toolTimes.delete(event.toolCallId)
+    const { at, ...safe } = value
+    return writeProfile({ schema: 1, ...safe, event: "tool_complete", elapsed_ms: Math.max(0, Math.round(performance.now() - at)), failed: event.isError === true })
+  })
+  pi.on("agent_end", () => { toolTimes.clear(); lastProfile = undefined })
   if (api.status().authenticated && !/^(1|true|yes)$/i.test(process.env.PI_OFFLINE || "")) {
     try { await api.refresh() } catch (error: any) { process.stderr.write(`[magpie] ${error.message}\n`) }
   }

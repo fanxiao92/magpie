@@ -2,12 +2,16 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { once } from "node:events"
-import { mkdtemp, writeFile, rm } from "node:fs/promises"
+import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { loadPi } from "./helpers.mjs"
+import { randomUUID } from "node:crypto"
+import { chatResponse } from "../../cindy-remote/src/chat.js"
+import { askCindyShare } from "../../cindy-remote/src/core/cindy-agent.js"
+import { createDiagnostics } from "../../cindy-remote/src/diagnostics.js"
 
 const { cli } = await loadPi()
 const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url))
@@ -97,4 +101,81 @@ test("real Pi lists the full catalog, sends selected thinking levels and complet
     assert.match(result.stdout, /MAGPIE_THINKING_OK/)
   }
   assert.deepEqual(thinking, ["high", "max"])
+})
+
+test("real Pi executes a Cindy remote permission handoff locally and returns the actual result", { timeout: 60000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-cindy-tool-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const contents = "CINDY_CLIENT_FILE_" + randomUUID()
+  await writeFile(join(directory, "fixture.txt"), contents)
+  const route = { id: "cindy-remote/fixture/pi/model", model: "fixture" }
+  let calls = 0, closed = 0, resultReturned = false, failure
+  const diagnosticIds = []
+  const server = createServer(async (request, response) => {
+    try {
+      assert.equal(request.headers.authorization, `Bearer ${key}`)
+      if (request.url === "/v1/models") {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: route.id, tool_call: true, owned_by: "cindy-remote" }] })); return
+      }
+      if (request.url === "/v1/magpie/accounts?models=full") {
+        response.writeHead(200, { "content-type": "application/json" }).end('{"data":[]}'); return
+      }
+      calls++
+      const chunks = []; for await (const chunk of request) chunks.push(chunk)
+      const body = JSON.parse(Buffer.concat(chunks))
+      assert.ok(body.tools.some(tool => tool.function.name === "read"))
+      const backend = { stream: (_route, parsed, signal) => {
+        let opened, sent, polls = 0
+        const completed = parsed.prompt.includes(contents)
+        resultReturned ||= completed
+        const connection = { async invoke(_channel, [op]) {
+          if (op.op === "caps") return { version: 1, agents: [{ kind: "pi", available: true }], virtualWorkspace: true,
+            localApplication: true, maxRuns: 1, uploadChunkBytes: 524288, maxPayloadBytes: 67108864 }
+          if (op.op === "open") opened = op
+          if (op.op === "call" && op.method === "send") { sent = op; assert.equal(op.payload.json[1].toolsDisabled, false) }
+          if (op.op === "close") closed++
+          if (op.op === "poll") {
+            const items = polls++ === 0 ? [{ t: "started", handle: {} }] : completed ? [
+              { t: "event", event: { type: "done", data: { result: "CINDY_TOOL_RESULT_OK" } } }, { t: "result", callId: sent.callId, ok: true },
+            ] : [{ t: "request", requestId: randomUUID(), request: { type: "interaction",
+              request: { kind: "permission", toolName: "mcp__pi_client__read", input: { path: "fixture.txt" } } } }]
+            if (polls > 2) throw new Error("No client tool boundary")
+            const data = Buffer.from(items.map(item => JSON.stringify(item) + "\n").join("")), from = op.runs[0].cursor
+            return { runs: [{ runId: opened.runId, from, cursor: from + data.length, data: data.toString("base64") }] }
+          }
+          return {}
+        } }
+        return askCindyShare(connection, { model: "fixture", ...parsed, signal })
+      } }
+      const diagnostic = createDiagnostics({ write: () => {} })
+      diagnosticIds.push(diagnostic.id)
+      const result = await chatResponse(body, route, backend, undefined, diagnostic)
+      response.writeHead(result.status, Object.fromEntries(result.headers))
+      for await (const chunk of result.body) response.write(chunk)
+      response.end()
+    } catch (error) { failure = error; response.writeHead(500).end() }
+  })
+  server.listen(0, "127.0.0.1"); await once(server, "listening")
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`
+  await writeFile(join(directory, "auth.json"), JSON.stringify({ magpie: { type: "api_key", key, env: { MAGPIE_BASE_URL: baseUrl } } }))
+  await writeFile(join(directory, "settings.json"), JSON.stringify({ retry: { enabled: false }, quietStartup: true }))
+  const result = await run(["--provider", "magpie", "--model", route.id, "--tools", "read", "--mode", "json", "--print", "Read fixture.txt"], directory)
+  assert.ifError(failure)
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /tool_execution_start/)
+  assert.match(result.stdout, /CINDY_TOOL_RESULT_OK/)
+  assert.equal(resultReturned, true)
+  assert.equal(calls, 2)
+  assert.equal(closed, 2)
+  const profile = await readFile(join(directory, "magpie-profile.jsonl"), "utf8")
+  const rows = profile.trim().split("\n").map(line => JSON.parse(line))
+  const completed = rows.filter(row => row.event === "complete")
+  assert.deepEqual(completed.map(row => row.diagnostic_id), diagnosticIds)
+  assert.equal(completed.length, 2)
+  assert.ok(completed.every(row => row.http_requests === 1 && row.http[0].status === 200))
+  assert.ok(rows.some(row => row.event === "tool_complete" && row.tool_kind === "read" && row.failed === false))
+  assert.equal(profile.includes(contents), false)
+  assert.equal(profile.includes("fixture.txt"), false)
+  assert.equal(profile.includes(key), false)
 })

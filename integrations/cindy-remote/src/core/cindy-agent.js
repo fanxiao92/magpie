@@ -193,6 +193,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     // Cleanup must not replace the last failed operation in the diagnostic.
     cleaning = true;
     signal?.removeEventListener("abort", abort);
-    if (opened) await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
+    if (opened) {
+      const began = performance.now();
+      await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
+      diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
+    }
   }
 }

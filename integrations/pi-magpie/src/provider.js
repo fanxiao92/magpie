@@ -1,8 +1,9 @@
 import { gatewayURL, DEFAULT_URL, fetchCatalog } from "./catalog.js"
 import { credentialScope } from "./storage.js"
+import { profileStream } from "./profile.js"
 
 export function createMagpieProvider({ connection = {}, initialCache, readCredential, saveConnection = async () => {},
-  saveCache = async () => {}, fetch, streams, normalizeContext, getCurrentSystemPrompt, now = Date.now }) {
+  saveCache = async () => {}, fetch, streams, normalizeContext, getCurrentSystemPrompt, now = Date.now, profileLog, getTurnStartedAt }) {
   let configuredURL = gatewayURL(connection.baseUrl || DEFAULT_URL)
   let models = [], skipped = [], checkedAt = 0, scope, lastError = "", discoveryNote = "", catalogSource = "public"
   const keyOf = credential => credential?.type === "api_key" ? credential.key : undefined
@@ -45,6 +46,12 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
     })
     return normalizeContext({ systemPrompt: getCurrentSystemPrompt(context.messages) + "\nThis model is in text mode. Local tool execution is unavailable for this request.", tools: [], messages })
   }
+  function stream(method, model, context, options) {
+    const run = given => streams[method](model, contextFor(model, context), given)
+    return profileLog && model.id.startsWith("cindy-remote/")
+      ? profileStream(run, options, { write: profileLog, model: model.id, messageCount: context.messages?.length || 0,
+        toolCount: context.tools?.length || 0, turnStartedAt: getTurnStartedAt?.() }) : run(options)
+  }
   const provider = {
     id: "magpie", name: "Magpie · 全部网关模型", baseUrl: configuredURL,
     auth: { apiKey: {
@@ -85,8 +92,8 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
     getModels: () => models,
     filterModels: (rows, credential) => allowed(rows, credential || current()),
     refreshModels: async context => { if (context.allowNetwork) await discover(context.credential || current(), context) },
-    stream: (model, context, options) => streams.stream(model, contextFor(model, context), options),
-    streamSimple: (model, context, options) => streams.streamSimple(model, contextFor(model, context), options),
+    stream: (model, context, options) => stream("stream", model, context, options),
+    streamSimple: (model, context, options) => stream("streamSimple", model, context, options),
   }
   return { provider, refresh: (options = {}) => discover(current(), options),
     status: () => ({ baseUrl: urlOf(current()), authenticated: !!keyOf(current()), modelCount: available().length,

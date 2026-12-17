@@ -135,3 +135,11 @@ SSE 和 JSON 使用相同保守边界；已经有局部回答时不把另一次�
 `retry` 日志包含同一个 `diagnostic_id`、失败尝试的阶段／原因、下一次尝试号、随机错峰后的计划等待 `retry_delay_ms`（毫秒）以及 `recovery_mode`（`reconnect`、`group_switch`、`transient_retry`）。终态记录报告实际尝试次数；`group_switch_offered`／`group_switch_requested` 只记录布尔值。换机凭证、会话标识、真实电脑身份和请求内容不会写入日志。
 
 这是 cindy-remote 自身的恢复，保持现有 409 错误码，不把所有 409 都改为可重试。每个请求结束后丢弃换机凭证，不将它写入磁盘、客户端报错或其他请求。
+
+## Latency profiling
+
+Successful Chat responses use `chatcmpl-<diagnostic_id>` as their standard OpenAI response id. This links Pi's `responseId`, Magpie's native usage `response_id`/`route_id`, and the existing Cindy diagnostic record without adding headers, prompts or supplier-side metadata. Errors retain their existing diagnostic fields.
+
+Diagnostic records add `started_at_ms` for cross-layer alignment, monotonic elapsed time, cumulative `stage_ms`, bounded per-operation `rpc_totals`, first remote event/content times, `catalog_cache_hit` and separate `cleanup_ms`. `retry_wait` isolates recovery backoff from generation. Poll totals include intentional long-poll waits and are not a network RTT measurement; remote completion includes execution and relay polling, not pure model compute.
+
+Use native loopback `/v1/magpie/concurrency` for busy/waiting/limit and `/v1/magpie/trace` or `usage.jsonl` for the matching gateway route. Save only allowlisted timing/status fields from these native sources: their full records may include account or session details. A large difference between gateway duration and adapter duration means time before/after the adapter; queue observations are needed to attribute it to admission. Concurrent-account limits apply across client sessions. Pi Magpie supplies the corresponding client and local-tool timing records.
