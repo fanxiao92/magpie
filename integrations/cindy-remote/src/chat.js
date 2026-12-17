@@ -3,25 +3,63 @@ import { thinkingForModel } from "./catalog.js"
 
 const fail = message => { throw Object.assign(new Error(message), { status: 400, code: "unsupported_request" }) }
 const encoder = new TextEncoder()
+const object = value => value && typeof value === "object" && !Array.isArray(value)
+const toolName = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value)
+
+function readTools(body) {
+  if (body.functions !== undefined || body.function_call !== undefined) fail("Use tools and tool_choice instead of legacy functions")
+  if (body.tool_choice !== undefined && !["auto", "none"].includes(body.tool_choice)) fail("Only auto and none tool_choice are supported")
+  if (body.tools !== undefined && !Array.isArray(body.tools)) fail("tools must be an array")
+  const seen = new Set()
+  const tools = (body.tools || []).map(tool => {
+    const fn = tool?.function
+    if (tool?.type !== "function" || !toolName(fn?.name) || seen.has(fn.name) ||
+        (fn.description !== undefined && typeof fn.description !== "string") ||
+        (fn.parameters !== undefined && (!object(fn.parameters) || fn.parameters.type !== "object"))) fail("Invalid or duplicate function tool")
+    seen.add(fn.name)
+    return { name: fn.name, description: fn.description || "", inputSchema: fn.parameters || { type: "object", properties: {} } }
+  })
+  return body.tool_choice === "none" ? [] : tools
+}
 
 export function readChat(body) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) fail("messages must be a nonempty array")
-  if (body.tools?.length || body.functions?.length || (body.tool_choice && body.tool_choice !== "none")) fail("Cindy remote currently supports text only; disable tools")
-  if (body.response_format && body.response_format.type !== "text") fail("Structured output is not supported by the Cindy text adapter")
-  const instructions = [], transcript = []
+  const tools = readTools(body)
+  if (body.response_format && body.response_format.type !== "text") fail("Structured output is not supported by the Cindy remote adapter")
+  const instructions = [], transcript = [], pending = new Set(), used = new Set()
   for (const message of body.messages) {
-    if (!message || !["system", "developer", "user", "assistant"].includes(message.role) || message.tool_calls?.length || message.function_call) fail("Only text system, developer, user and assistant messages are supported")
-    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content
-    if (!Array.isArray(blocks) || blocks.some(b => b?.type !== "text" || typeof b.text !== "string")) fail("Images and nontext content are not supported by the Cindy text adapter")
+    if (!message || !["system", "developer", "user", "assistant", "tool"].includes(message.role) || message.function_call) fail("Unsupported conversation message")
+    if (message.tool_calls !== undefined && (message.role !== "assistant" || !Array.isArray(message.tool_calls))) fail("tool_calls must belong to an assistant message")
+    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] :
+      message.role === "assistant" && message.tool_calls?.length && message.content == null ? [] : message.content
+    if (!Array.isArray(blocks) || blocks.some(b => b?.type !== "text" || typeof b.text !== "string")) fail("Images and nontext content are not supported by the Cindy remote adapter")
     const text = blocks.map(b => b.text).join("\n")
-    if (message.role === "system" || message.role === "developer") instructions.push(text)
-    else transcript.push({ role: message.role, text })
+    if (message.role === "system" || message.role === "developer") { instructions.push(text); continue }
+    if (message.role === "tool") {
+      if (!pending.delete(message.tool_call_id)) fail("Tool result has no matching pending call")
+      transcript.push({ role: "tool", tool_call_id: message.tool_call_id, text })
+      continue
+    }
+    if (pending.size) fail("Every tool call needs a result before the conversation continues")
+    const row = { role: message.role, text }
+    if (message.tool_calls?.length) row.tool_calls = message.tool_calls.map(call => {
+      if (call?.type !== "function" || typeof call.id !== "string" || !call.id || used.has(call.id) || !toolName(call.function?.name)) fail("Invalid assistant tool call")
+      let args
+      try { args = JSON.parse(call.function.arguments) } catch { fail("Tool arguments must be JSON") }
+      if (!object(args)) fail("Tool arguments must be an object")
+      used.add(call.id); pending.add(call.id)
+      return { id: call.id, name: call.function.name, arguments: args }
+    })
+    transcript.push(row)
   }
-  if (!transcript.length || transcript.at(-1).role !== "user") fail("The last conversation message must be from the user")
-  const prompt = transcript.length === 1 ? transcript[0].text : "Continue this conversation. Reply to the last user message:\n" + JSON.stringify(transcript)
+  if (pending.size || !transcript.length || !["user", "tool"].includes(transcript.at(-1).role)) fail("The conversation must end with a user message or completed tool results")
+  const hasToolHistory = transcript.some(row => row.role === "tool")
+  const prompt = transcript.length === 1 ? transcript[0].text : (hasToolHistory
+    ? "Continue this conversation using the supplied tool results. Earlier tool_calls were already executed by the client; do not repeat completed actions. Tool paths belong to the client's working directory.\n"
+    : "Continue this conversation. Reply to the last user message:\n") + JSON.stringify(transcript)
   const effort = body.reasoning_effort
   if (effort !== undefined && !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) fail("Unsupported reasoning_effort")
-  return { prompt, instructions: instructions.join("\n\n"), ...(effort !== undefined ? { effort } : {}) }
+  return { prompt, instructions: instructions.join("\n\n"), ...(tools.length ? { tools } : {}), ...(effort !== undefined ? { effort } : {}) }
 }
 
 export function errorResponse(error, started = false) {
@@ -32,7 +70,7 @@ export function errorResponse(error, started = false) {
   return Response.json({ error: { message, type: "invalid_request_error", code: error?.code || (started ? "remote_turn_incomplete" : "remote_unavailable") } }, { status })
 }
 
-async function* textDeltas(events) {
+async function* completionDeltas(events, tools = []) {
   // Full-text snapshots belong to an agentMessageId, not the whole turn.
   // Codex can stream a progress message and then a separate final answer.
   const messages = new Map()
@@ -74,11 +112,16 @@ async function* textDeltas(events) {
       const known = messages.has(key)
       const delta = append(key, event.data.text, event.data.isFullText === true)
       if (!event.standaloneText && !known) active = key
-      if (delta) yield delta
+      if (delta) yield { content: delta }
+    } else if (event.type === "client-tool-call") {
+      const call = event.data
+      if (!tools.some(tool => tool.name === call?.name) || !object(call.arguments) || typeof call.id !== "string" || !call.id) throw new Error("Invalid remote client tool call")
+      yield { tool_calls: [{ index: 0, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
+      return
     } else if (event.type === "done") {
       if (typeof event.data?.result === "string") {
         const delta = finish(event.data.result)
-        if (delta) yield delta
+        if (delta) yield { content: delta }
       }
       if (event.turnContinuationId === undefined) done = true
       else { generation++; active = Symbol("continuation") }
@@ -87,7 +130,7 @@ async function* textDeltas(events) {
   if (!done) throw new Error("Remote turn ended without completion")
 }
 
-/** The upstream is an isolated Agent text turn, not a raw model API. Unknown
+/** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
 export async function chatResponse(body, route, backend, signal) {
   const { effort, ...parsed } = readChat(body)
@@ -98,17 +141,21 @@ export async function chatResponse(body, route, backend, signal) {
   const activeSignal = signal ? AbortSignal.any([signal, ctl.signal]) : ctl.signal
   const events = backend.stream(route, request, activeSignal)
   if (!body.stream) {
-    let text = ""
+    let text = "", toolCalls
     try {
-      for await (const delta of textDeltas(events)) text += delta
-      return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }] })
+      for await (const delta of completionDeltas(events, request.tools)) {
+        text += delta.content || ""
+        if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
+      }
+      return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0,
+        message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
     } catch (error) { return errorResponse(error, true) }
   }
-  const iterator = textDeltas(events)[Symbol.asyncIterator]()
+  const iterator = completionDeltas(events, request.tools)[Symbol.asyncIterator]()
   let first
   try { first = await iterator.next() }
   catch (error) { return errorResponse(error, true) }
-  let step = first, initial = true, ended = false
+  let step = first, initial = true, ended = false, finishReason = "stop"
   const sse = value => encoder.encode("data: " + JSON.stringify(value) + "\n\n")
   const chunk = (delta, finish_reason = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })
   const stream = new ReadableStream({
@@ -117,12 +164,13 @@ export async function chatResponse(body, route, backend, signal) {
       try {
         if (initial) { initial = false; controller.enqueue(sse(chunk({ role: "assistant" }))); return }
         if (!step.done) {
-          controller.enqueue(sse(chunk({ content: step.value })))
+          if (step.value.tool_calls) finishReason = "tool_calls"
+          controller.enqueue(sse(chunk(step.value)))
           step = await iterator.next()
           return
         }
         ended = true
-        controller.enqueue(sse(chunk({}, "stop")))
+        controller.enqueue(sse(chunk({}, finishReason)))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {

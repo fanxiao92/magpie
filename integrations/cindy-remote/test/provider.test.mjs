@@ -44,7 +44,7 @@ test("native plugin asks for explicit keyless adoption and keeps only a profile/
   assert.equal("accessToken" in adopted, false)
   const models = await f.plugin.provider.models({}, { auth: f.auth })
   assert.equal(models[route.id].api.npm, "@ai-sdk/openai-compatible")
-  assert.equal(models[route.id].capabilities.toolcall, false)
+  assert.equal(models[route.id].capabilities.toolcall, true)
   assert.equal(models[route.id].reasoning, false)
   assert.equal(models[route.id].limit.context, 32000)
 });
@@ -95,11 +95,11 @@ test("streaming handles deltas, cumulative text, a final suffix and a single sto
   assert.equal(chunks.filter(c => c.choices[0].finish_reason === "stop").length, 1)
 });
 
-test("tools, images, tool history, structured output and invalid input fail before any model call", async t => {
+test("invalid tools, images, orphan tool results, structured output and invalid input fail before any model call", async t => {
   const f = fixture(t)
   await f.login()
   for (const body of [
-    { tools: [{ type: "function", function: { name: "read" } }] },
+    { tools: [{ type: "function", function: { name: "../read" } }] },
     { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://invalid/image" } }] }] },
     { messages: [{ role: "tool", content: "private result", tool_call_id: "call-1" }] },
     { messages: [{ role: "assistant", content: "prefill" }] },

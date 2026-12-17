@@ -45,7 +45,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
           }
           const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
           yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
-            prompt: request.prompt, instructions: request.instructions, ...thinking,
+            prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
             signal, applicationId: "magpie-cindy-remote" })
         } finally { connection.close() }
       },

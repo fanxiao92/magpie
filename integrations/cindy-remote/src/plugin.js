@@ -80,9 +80,9 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
         const rows = await catalog(backend, !!refresh, signal)
         return Object.fromEntries(rows.map(row => [row.id, { id: row.id, name: row.name,
           api: { id: row.id, npm: "@ai-sdk/openai-compatible", url: "https://cindy-remote.invalid/v1" },
-          limit: { context: row.context, output: row.output }, tool_call: false, reasoning: !!row.efforts?.length,
+          limit: { context: row.context, output: row.output }, tool_call: true, reasoning: !!row.efforts?.length,
           variants: Object.fromEntries([...(row.efforts || []), ...(row.canDisableThinking ? ["none"] : [])].map(effort => [effort, { reasoningEffort: effort }])),
-          capabilities: { toolcall: false }, tag: "Remote text",
+          capabilities: { toolcall: true }, tag: "Remote",
           temperature: false, attachment: false, modalities: { input: ["text"], output: ["text"] } }]))
       },
     },

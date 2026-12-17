@@ -20,7 +20,7 @@ async function fixture(model = route) {
 test("native variants expose real thinking controls and selected effort reaches the remote request", async () => {
   const f = await fixture()
   assert.equal(f.models[route.id].reasoning, true)
-  assert.equal(f.models[route.id].tool_call, false)
+  assert.equal(f.models[route.id].tool_call, true)
   assert.deepEqual(Object.keys(f.models[route.id].variants), route.efforts)
   for (const effort of ["high", "max", "ultra"]) {
     assert.equal((await f.ask({ reasoning_effort: effort })).status, 200)
