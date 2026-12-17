@@ -13,7 +13,7 @@ function fixture(options = {}) {
   const logs = [], waits = [], opens = [], operations = []
   let attempts = 0
   const diagnostic = createDiagnostics({ write: line => logs.push(JSON.parse(line.replace(/^\[cindy-remote\] /, ""))) })
-  const backend = { recovery: { maxAttempts: 3, wait: async ms => waits.push(ms) },
+  const backend = { recovery: { random: () => 0, wait: async ms => waits.push(ms) },
     async *stream(given, request, signal, diagnostics, recovery) {
       const attempt = ++attempts
       let runId, callId, cursor = 0, polls = 0
@@ -64,7 +64,7 @@ for (const stream of [false, true]) test(`an explicitly unsent send reconnects s
   const response = await f.ask(stream), text = await response.text()
   assert.equal(response.status, 200)
   assert.equal(f.attempts, 2)
-  assert.deepEqual(f.waits, [1000])
+  assert.deepEqual(f.waits, [5000])
   assert.match(text, /OK/)
   assert.equal(text.includes("remote_turn_incomplete"), false)
   if (stream) assert.equal(text.split("[DONE]").length - 1, 1)
@@ -122,15 +122,15 @@ test("an unsent poll does not authorize replay of a successfully sent turn", asy
   assert.equal(f.logs.at(-1).send_dispatched, true)
 })
 
-test("persistent proven-unsent congestion stops after three attempts", async () => {
+test("persistent proven-unsent congestion stops after four attempts", async () => {
   const f = fixture({ failures: 10 })
   const response = await f.ask(false), value = await response.json()
   assert.equal(response.status, 409)
   assert.equal(value.error.reason, "transport_busy")
-  assert.equal(f.attempts, 3)
-  assert.deepEqual(f.waits, [1000, 2000])
-  assert.equal(f.logs.filter(line => line.event === "retry").length, 2)
-  assert.equal(f.logs.at(-1).retry_count, 2)
+  assert.equal(f.attempts, 4)
+  assert.deepEqual(f.waits, [5000, 10000, 30000])
+  assert.equal(f.logs.filter(line => line.event === "retry").length, 3)
+  assert.equal(f.logs.at(-1).retry_count, 3)
   assert.equal(f.logs.at(-1).send_dispatched, false)
   assert.equal(f.logs.at(-1).failed_rpc_in_flight, false)
 })

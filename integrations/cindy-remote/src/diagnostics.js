@@ -85,10 +85,11 @@ export function createDiagnostics({ write = line => console.error(line), now = D
       meta.attempt = attempt; meta.max_attempts = max; meta.retry_count = attempt - 1
       meta.recovery_mode = ["initial", "reconnect", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
     },
-    retry(error, mode) {
+    retry(error, mode, delayMs) {
       if (finished) return
       if (!["reconnect", "group_switch", "transient_retry"].includes(mode)) return
-      emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1, recovery_mode: mode })
+      emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
+        recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
     },
     stage(value) {
       if (finished) return

@@ -18,7 +18,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
     const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
     const session = signal => receivedShares(account, null, { region, signal })
     return {
-      recovery: { maxAttempts: 3 },
+      recovery: {},
       metadata: { profile: bridge.profile, sourceDeviceId: bridge.sourceDeviceId, accountKey: bridge.accountKey },
       authorize: signal => bridge.getAccessToken({ signal }),
       async catalog(signal, diagnostics) {

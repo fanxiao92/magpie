@@ -12,7 +12,7 @@ function fixture(stream, extra = {}) {
   let attempts = 0
   const logs = [], waits = [], seen = []
   const diagnostic = createDiagnostics({ write: line => logs.push(JSON.parse(line.replace(/^\[cindy-remote\] /, ""))) })
-  const backend = { recovery: { maxAttempts: 3, wait: async ms => { waits.push(ms) } },
+  const backend = { recovery: { maxAttempts: 3, random: () => 0, wait: async ms => { waits.push(ms) } },
     async *stream(given, request, signal, d, recovery) {
       seen.push({ given, request, recovery }); attempts++
       yield* stream({ attempt: attempts, request, signal, diagnostic: d, recovery })
@@ -33,7 +33,7 @@ test("a connection failure before send retries without changing model or thinkin
   assert.equal(f.seen[0].request.effort, "max")
   assert.equal(f.seen[1].given.model, "native-model")
   assert.equal(f.seen[1].request.effort, "max")
-  assert.deepEqual(f.waits, [1000])
+  assert.deepEqual(f.waits, [5000])
   assert.equal(f.logs.find(r => r.event === "retry").recovery_mode, "reconnect")
 })
 
@@ -118,7 +118,7 @@ test("failed group attempts stop at the fixed budget and report actual recovery"
   const response = await f.ask(), text = await response.text()
   assert.equal(response.status, 409)
   assert.equal(f.attempts, 3)
-  assert.deepEqual(f.waits, [1000, 2000])
+  assert.deepEqual(f.waits, [5000, 10000])
   assert.equal(text.includes("No replay was attempted"), false)
   assert.equal(f.logs.at(-1).retry_count, 2)
   assert.equal(f.logs.at(-1).replayed, true)
@@ -198,8 +198,8 @@ test("a transport retry during handoff retains the owner's exclusions instead of
   assert.equal(opens[1].payload.json.groupSwitchToken, token)
 })
 
-test("a disabled recovery budget sends once and a larger budget is capped at three", async () => {
-  for (const [budget, expected] of [[1, 1], [100, 3]]) {
+test("a disabled recovery budget sends once and a larger budget is capped at four", async () => {
+  for (const [budget, expected] of [[1, 1], [100, 4]]) {
     const f = fixture(async function* () { throw Object.assign(new Error("private"), { code: "NOT_CONNECTED" }) },
       { recovery: { maxAttempts: budget, wait: async () => {} } })
     const response = await f.ask()

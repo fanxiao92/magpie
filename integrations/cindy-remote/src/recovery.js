@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { classifyFailure } from "./diagnostics.js"
 
+// Application recovery floors, not TCP retransmission timers. Positive jitter
+// spreads clients out without retrying earlier than the configured cool-down.
+const retryDelaysMs = [5000, 10000, 30000]
+const maxRecoveryAttempts = retryDelaysMs.length + 1
+
 // Cindy's controller uses this same bounded relay-key shape. The credential
 // comes only from the authenticated run's state, never from the HTTP body.
 export const validGroupSwitchToken = value => typeof value === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(value)
@@ -21,8 +26,8 @@ function modeFor(error, recovery, exposed, signal) {
   return undefined
 }
 
-export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts = 3, wait } = {}) {
-  const budget = Number.isInteger(maxAttempts) ? Math.max(1, Math.min(3, maxAttempts)) : 3
+export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts = maxRecoveryAttempts, wait, random = Math.random } = {}) {
+  const budget = Number.isInteger(maxAttempts) ? Math.max(1, Math.min(maxRecoveryAttempts, maxAttempts)) : maxRecoveryAttempts
   const sessionId = randomUUID()
   let nextToken, mode = "initial"
   for (let attempt = 1; attempt <= budget; attempt++) {
@@ -40,11 +45,12 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
     } catch (error) {
       const nextMode = attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
       if (!nextMode) throw error
-      diagnostics?.retry(error, nextMode)
+      const baseMs = retryDelaysMs[attempt - 1]
+      const ms = baseMs + Math.round(baseMs * 0.2 * random())
+      diagnostics?.retry(error, nextMode, ms)
       // A transport retry of a handoff keeps O's still-valid exclusions.
       nextToken = nextMode === "group_switch" ? recovery.nextGroupSwitchToken : recovery.groupSwitchToken
       mode = nextMode
-      const ms = attempt * 1000
       if (wait) await wait(ms, { signal })
       else await delay(ms, undefined, { signal })
       signal?.throwIfAborted()
