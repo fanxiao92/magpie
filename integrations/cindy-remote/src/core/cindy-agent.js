@@ -82,7 +82,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
-  let parked = false, expected = prior?.permissionId ? continuation.call : undefined;
+  let parked = false;
+  // Keep only indexes into the verified transcript, never the tool results.
+  const awaiting = prior?.awaiting ?? [];
+  if (prior?.permissionId) awaiting.push({ index: continuation.transcript.length - 1,
+    permissionId: prior.permissionId, requestId: prior.requestId });
   let answeredId = prior?.requestId;
   diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
@@ -182,15 +186,28 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             if (item.requestId === answeredId) throw diagnosticError("protocol_invalid");
             signal?.throwIfAborted();
             const toolCall = sent && clientToolCall(item.request, tools);
-            if (expected && (item.request.type === "interaction" || item.request.type === "http" &&
-                item.request.method === "POST" && item.request.path.split("?")[0] === "/mcp/pi_client")) {
-              if (item.request.type !== "http" || !toolCall || toolCall.name !== expected.name ||
-                  !isDeepStrictEqual(toolCall.arguments, expected.arguments)) throw diagnosticError("protocol_invalid");
+            if (awaiting.length && item.request.type === "interaction") {
+              const next = toolCall && pendingRequest(item.request);
+              if (!next || awaiting.length >= 16 || awaiting.some(entry =>
+                  entry.permissionId === next.permissionId || entry.requestId === item.requestId))
+                throw diagnosticError("protocol_invalid");
+              // Do not block another permission on the first HTTP callback.
+              // The supplier can wait for every permission before sending any.
+              diagnostics?.mark({ permission_queued: true });
+            }
+            if (awaiting.length && item.request.type === "http" && item.request.method === "POST" &&
+                item.request.path.split("?")[0] === "/mcp/pi_client") {
+              const matches = awaiting.filter(({ index }) => {
+                const call = continuation.transcript[index - 1].tool_calls[0];
+                return toolCall && toolCall.name === call.name && isDeepStrictEqual(toolCall.arguments, call.arguments);
+              });
+              if (matches.length !== 1) throw diagnosticError("protocol_invalid");
+              const [match] = matches;
               const { rpcId } = pendingRequest(item.request);
-              expected = undefined;
+              awaiting.splice(awaiting.indexOf(match), 1);
               answeredId = item.requestId;
               await invoke({ op: "reply", runId, requestId: item.requestId,
-                payload: { json: mcpResult(rpcId, continuation.result) } });
+                payload: { json: mcpResult(rpcId, continuation.transcript[match.index].text) } });
               diagnostics?.mark({ permission_result_delivered: true });
               continue;
             }
@@ -205,7 +222,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                   cursor === from + bytes.length && cursor >= pending.length) {
                 event.park = text => {
                   parked = continuation.park(toolCall, text, {
-                    runId, callId, cursor: cursor - pending.length, returned, requestId: item.requestId, ...target
+                    runId, callId, cursor: cursor - pending.length, returned, requestId: item.requestId, awaiting, ...target
                   });
                   diagnostics?.mark({ run_parked: parked });
                 };
@@ -240,13 +257,13 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (item.t === "event" && sent) {
             const event = item.event;
             diagnostics?.event(event?.type);
-            if (expected && ["text", "done"].includes(event?.type)) throw diagnosticError("protocol_invalid");
+            if (awaiting.length && event?.type === "done" && event.turnContinuationId === undefined) throw diagnosticError("protocol_invalid");
             if (event?.type === "error" && event.data?.willRetry !== true && event.data?.isTerminal !== false) {
               throw diagnosticError("remote_model_error", { code: event.data?.code, status: event.data?.status });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
             if (done) diagnostics?.mark({ terminal_seen: true });
-            yield event;
+            yield awaiting.length && event?.type === "text" ? { ...event, standaloneText: true } : event;
           } else if (item.t === "result" && item.callId === callId) {
             if (!item.ok) throw diagnosticError("remote_call_failed", item.error);
             returned = true;

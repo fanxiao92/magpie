@@ -23,13 +23,17 @@ function fixture(mode) {
       if (op.op==="reply" && (api.fail || (mode==="lost" && op.payload.json.type==="http"))) throw Object.assign(Error(),{code:"INVOKE_TIMEOUT"})
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0]
-        if (polls>=4) throw Error("unexpected poll")
+        if (polls>=5) throw Error("unexpected poll")
         if (!cursor && polls) return {runs:[{runId,missing:true,cursor:0}]}
-        if (mode && polls===2) {
-          assert.equal(cursor,resumeCursor)
+        if (mode && (polls===2 || (mode==="parallel" && polls===3))) {
+          if (polls===2) assert.equal(cursor,resumeCursor)
           const next = {...request}
           if(mode==="changed") next.body=Buffer.from(JSON.stringify({id:43,method:"tools/call",params:{name:"read",arguments:{path:"other"}}})).toString("base64")
-          const data=Buffer.from(JSON.stringify({t:"request",requestId:"00000000-0000-0000-0000-000000000002",request:next})+"\n")
+          const sibling = {t:"request",requestId:"00000000-0000-0000-0000-000000000003",request:{...permission,request:{
+            ...permission.request, requestId:"second",toolUseId:"second",input:{path:"another"}}}}
+          const frames = mode==="parallel" ? (polls===2 ? [sibling] : [{t:"request",requestId:"00000000-0000-0000-0000-000000000004",request:{...request,body:Buffer.from(JSON.stringify({id:45,method:"tools/call",params:{name:"read",arguments:{path:"another"}}})).toString("base64")}}]) : mode==="progress" ? [{t:"event",event:{type:"text",data:{text:"still working"}}}] : []
+          if (mode!=="parallel" || polls===3) frames.push({t:"request",requestId:"00000000-0000-0000-0000-000000000002",request:next})
+          const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
           polls++
           return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
         }
@@ -137,4 +141,24 @@ test("a changed client tool call cannot release the permission",async t=>{
   await f.ask()
   assert.equal(f.count("reply"),0)
   assert.equal(f.count("open"),2)
+})
+
+test("a sibling Pi permission can precede the expected HTTP call",async t=>{
+  const f=await start(t,"parallel")
+  const second=await f.ask()
+  const call=second.choices?.[0].message.tool_calls?.[0]
+  assert.equal(call?.function.arguments,JSON.stringify({path:"another"}))
+  assert.equal(f.count("reply"),1)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("close"),0)
+  f.body.messages.push(second.choices[0].message,{role:"tool",tool_call_id:call.id,content:"second answer"})
+  assert.equal((await f.ask()).choices[0].message.content,"finished")
+  const results=f.ops.filter(op=>op.payload?.json?.type==="http").map(op=>JSON.parse(Buffer.from(op.payload.json.body,"base64")).result.content[0].text)
+  assert.deepEqual(results,["second answer","local answer"])
+})
+test("nonterminal progress before the expected reply is valid",async t=>{
+  const f=await start(t,"progress")
+  const reply=await f.ask()
+  assert.match(reply.choices?.[0].message.content,/finished/)
+  assert.equal(f.count("reply"),2)
 })

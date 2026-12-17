@@ -25,3 +25,5 @@ The local result-read patch retries only the original run and buffered byte curs
 Local changes to cindy-agent.js also accept prevalidated capabilities and support bounded, single-use continuation of pending Pi MCP HTTP tool requests.
 
 The Pi client bridge can acknowledge a single matched permission handshake after client result delivery and answer the corresponding MCP call without re-executing it.
+
+The Pi bridge handles overlapping permission requests and progress text before callbacks.
