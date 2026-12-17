@@ -5,7 +5,7 @@
   "files": {
     "cindy-account.js": "2cb5c45f271d757880b986cb0ab5ddebc28217f1d292a63e5afd4a06d256644d",
     "cindy-shares.js": "03759499b483bbd76cdb8b0eb037940cbaec13853e870ba26730927a400910d0",
-    "cindy-agent.js": "9d9c383962c562232235acfb5e4b17033acdbea656f5b314e21cef4f78cbd81e",
+    "cindy-agent.js": "3f6372195e5860787ca0ec49bad382c69fd9ccda629bc3d0f146dda998a6836b",
     "cindy-session.js": "7f303a7bb09c7523b54a4a612e4750ccbbaa5aee4b8b10fc126bb806939c1a4a",
     "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",
@@ -15,7 +15,7 @@
   "localPatches": {
     "cindy-agent.js": {
       "originalSha256": "1e1784581e8549b3f2e22634a17c788cf8ffde74e8c7cad6c9a6ac10464d9fec",
-      "description": "Select and validate the supplier engine; use bounded 90s startup/60s poll transport budgets; forward explicit thinking controls. Expose request-declared application tools and return scoped MCP or permission requests as client tool boundaries without remote execution or approval. No request replay; client-only isolation remains. Attach closed-vocabulary request stages, RPC timing, completion flags, and typed failures for content-free diagnostics; preserve the failed operation during cleanup. Declare group-switch support, retain authenticated short-lived switch offers in memory, and reopen a fresh run with the same task id and group-issued exclusion credential when the outer bounded recovery policy permits. Each run sends once; no client tool replay. Track send attempts separately and clear dispatch only when that exact send fails with BACKPRESSURE and an explicit false inFlight transport receipt; later poll failures never clear a sent turn. Measure remote-run cleanup independently without replacing the failed operation; profiling contains elapsed time only. Resume only buffered poll reads of the original run/cursor through a bounded request-scoped read recovery budget; do not reopen or resend a sent task, repeat callbacks or replay client tools."
+      "description": "Select and validate the supplier engine; use bounded 90s startup/60s poll transport budgets; forward explicit thinking controls. Expose request-declared application tools and return scoped MCP or permission requests as client tool boundaries without remote execution or approval. No request replay; client-only isolation remains. Attach closed-vocabulary request stages, RPC timing, completion flags, and typed failures for content-free diagnostics; preserve the failed operation during cleanup. Declare group-switch support, retain authenticated short-lived switch offers in memory, and reopen a fresh run with the same task id and group-issued exclusion credential when the outer bounded recovery policy permits. Each run sends once; no client tool replay. Track send attempts separately and clear dispatch only when that exact send fails with BACKPRESSURE and an explicit false inFlight transport receipt; later poll failures never clear a sent turn. Measure remote-run cleanup independently without replacing the failed operation; profiling contains elapsed time only. Resume only buffered poll reads of the original run/cursor through a bounded request-scoped read recovery budget; do not reopen or resend a sent task, repeat callbacks or replay client tools. Accept backend-validated capabilities."
     },
     "cindy-shares.js": {
       "originalSha256": "6bbfe7979adde9fbed2de811731703fef5bdf40159881e9f4d686cdff5ca940a",

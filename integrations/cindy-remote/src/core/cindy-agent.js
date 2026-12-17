@@ -61,7 +61,7 @@ function clientToolCall(request, tools) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps }) {
   const runId = randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = randomUUID();
   diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
@@ -79,7 +79,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
   };
   diagnostics?.stage("capabilities");
-  const caps = parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
+  const caps = cachedCaps ?? parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
   if (!["pi", "codex", "claude-code"].includes(agentKind) || !caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
     throw diagnosticError("capability_unsupported");
   }

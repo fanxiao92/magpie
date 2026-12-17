@@ -10,6 +10,7 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
   const settings = { directory, share: options.share, shareRegion: options.shareRegion }
   const backends = new Map()
   const catalogs = new Map()
+  const now = deps.now || Date.now
   const keyOf = metadata => JSON.stringify([metadata?.profile, metadata?.sourceDeviceId, metadata?.accountKey])
   async function backendOf(auth) {
     if (auth?.type !== "api" || auth.key !== MARKER || !auth.metadata?.accountKey || !auth.metadata?.profile) {
@@ -20,15 +21,49 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
     try { return await backends.get(key) }
     catch (error) { backends.delete(key); throw error }
   }
-  async function catalog(backend, force, signal, diagnostics) {
+  async function catalog(backend, force, signal, diagnostics, wanted) {
+    signal?.throwIfAborted()
     let entry = catalogs.get(backend)
-    diagnostics?.mark({ catalog_cache_hit: !!entry && !force && Date.now() - entry.at <= 30_000 })
-    if (force || !entry || Date.now() - entry.at > 30_000) {
-      const rows = await backend.catalog(signal, diagnostics)
-      entry = { rows, at: Date.now() }
-      catalogs.set(backend, entry)
+    if (entry?.rows && entry.revision === backend.catalogRevision?.() && now() < entry.expires) {
+      if (wanted && !entry.rows.some(wanted)) force = true
+      if (!force) {
+        diagnostics?.mark({ catalog_cache_hit: true })
+        return entry.rows
+      }
     }
-    return entry.rows
+    diagnostics?.mark({ catalog_cache_hit: false })
+    // A forced discovery supersedes a normal one. Late completions may
+    // satisfy their original callers but cannot overwrite the newer entry.
+    if (!entry?.pending || (force && !entry.force)) {
+      const controller = new AbortController()
+      entry = { controller, force, waiters: 0 }
+      catalogs.set(backend, entry)
+      entry.pending = Promise.resolve().then(() => backend.catalog(controller.signal, diagnostics, force)).then(rows => {
+        entry.rows = rows
+        entry.expires = now() + 120_000
+        entry.revision = backend.catalogRevision?.()
+        return rows
+      }).finally(() => {
+        delete entry.pending
+        if (!entry.rows && catalogs.get(backend) === entry) catalogs.delete(backend)
+      })
+    }
+    entry.waiters++
+    let abort
+    try {
+      if (!signal) return await entry.pending
+      const cancelled = new Promise((_, reject) => {
+        abort = () => reject(signal.reason)
+        signal.addEventListener("abort", abort, { once: true })
+      })
+      return await Promise.race([entry.pending, cancelled])
+    } finally {
+      if (abort) signal.removeEventListener("abort", abort)
+      if (--entry.waiters === 0 && entry.pending) {
+        if (catalogs.get(backend) === entry) catalogs.delete(backend)
+        entry.controller.abort()
+      }
+    }
   }
   return {
     config: async config => {
@@ -73,7 +108,8 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
               const signal = init?.signal || (input instanceof Request ? input.signal : undefined)
               diagnostic.signal(signal)
               diagnostic.stage("catalog_lookup")
-              const route = (await catalog(backend, false, signal, diagnostic)).find(row => row.id === body.model || row.legacyId === body.model)
+              const wanted = row => row.id === body.model || row.legacyId === body.model
+              const route = (await catalog(backend, false, signal, diagnostic, wanted)).find(wanted)
               if (!route) throw Object.assign(diagnosticError("model_unavailable"), { status: 404 })
               return await chatResponse(body, route, backend, signal, diagnostic)
             } catch (error) { return errorResponse(error, false, diagnostic) }
