@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { createPlugin, PROVIDER } from "../src/plugin.js"
 import { readChat, chatResponse } from "../src/chat.js"
 
-const route = { id: "fixture-share/chatgpt/test", model: "chatgpt/test", shareId: "fixture-share", name: "Fixture text model", context: 32000, output: 1000 }
+const route = { id: "fixture-owner/pi/test", legacyId: "fixture-share/chatgpt/test", model: "chatgpt/test", shareId: "fixture-share", name: "Fixture text model", context: 32000, output: 1000 }
 const metadata = { profile: "fixture-profile", sourceDeviceId: "fixture-source", accountKey: "fixture-account" }
 function fixture(t, events) {
   let authorizations = 0, catalogs = 0, requests = 0, closed = 0, current
@@ -63,6 +63,21 @@ test("native plugin answers a nonstream Chat request with real text and no inven
   assert.deepEqual(f.current, { prompt: "hello", instructions: "be brief" })
   assert.equal(f.requests, 1)
 });
+
+test("only readable IDs are listed, while a known legacy share route still reaches the same authorized model", async t => {
+  const f = fixture(t)
+  await f.login()
+  const rows = await f.plugin.provider.models({}, { auth: f.auth })
+  assert.ok(rows[route.id])
+  assert.equal(rows[route.legacyId], undefined)
+  const response = await f.ask({ model: route.legacyId })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).choices[0].message.content, "中文🙂 OK")
+  assert.equal(f.requests, 1)
+  const denied = await f.ask({ model: "another-share/chatgpt/test" })
+  assert.equal(denied.status, 404)
+  assert.equal(f.requests, 1)
+})
 
 test("streaming handles deltas, cumulative text, a final suffix and a single stop", async t => {
   const f = fixture(t, async function* () {

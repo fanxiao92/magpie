@@ -1,7 +1,24 @@
 // The supplier publishes a separate model directory for each engine. Pi's
 // native directory can be much smaller than the picker shown by Cindy.
 const effortNames = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
-export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-code"]) {
+const readablePart = value => Array.from(String(value || "").normalize("NFKC").toLowerCase()
+  .replace(/[^\p{L}\p{N}._-]+/gu, "-").replace(/^[._-]+|[._-]+$/g, "")).slice(0, 64).join("")
+const ownerAlias = share => readablePart(share.owner?.displayName) || "shared"
+
+export function shareRouteAliases(shares) {
+  const counts = new Map(), used = new Set(), aliases = new Map()
+  for (const share of shares) counts.set(ownerAlias(share), (counts.get(ownerAlias(share)) || 0) + 1)
+  for (const share of shares) {
+    const owner = ownerAlias(share)
+    const alias = counts.get(owner) > 1 ? `${owner}/${readablePart(share.providerLabel) || "provider"}` : owner
+    if (used.has(alias)) throw new Error("Shared provider names collide; select one share in the Magpie plugin options")
+    used.add(alias)
+    aliases.set(share.shareId, alias)
+  }
+  return aliases
+}
+
+export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-code"], alias = ownerAlias(share)) {
   const provider = catalog.providers?.find(p => p.id === share.providerId)
   const seen = new Set(), rows = []
   for (const agentKind of ["pi", "codex", "claude-code"]) {
@@ -18,7 +35,8 @@ export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-co
       const output = model.maxOutput
       const efforts = [...new Set((Array.isArray(model.efforts) ? model.efforts : []).filter(e => effortNames.has(e)))]
       const canDisableThinking = model.thinkingToggle === true && model.reasoningRequired !== true
-      rows.push({ id: `${share.shareId}/${agentKind === "pi" ? model.id : `${agentKind}/${model.id}`}`,
+      rows.push({ id: `${alias}/${agentKind}/${agentKind === "pi" ? identity : model.id}`,
+        legacyId: `${share.shareId}/${agentKind === "pi" ? model.id : `${agentKind}/${model.id}`}`,
         model: model.id, shareId: share.shareId, agentKind,
         efforts, canDisableThinking,
         defaultEffort: efforts.includes(model.defaultEffort) || (canDisableThinking && model.defaultEffort === "none") ? model.defaultEffort : undefined,

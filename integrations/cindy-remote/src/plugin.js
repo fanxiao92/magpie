@@ -65,7 +65,7 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
               readChat(body)
               const backend = await backendOf(await getAuth())
               const signal = init?.signal || (input instanceof Request ? input.signal : undefined)
-              const route = (await catalog(backend, false, signal)).find(row => row.id === body.model)
+              const route = (await catalog(backend, false, signal)).find(row => row.id === body.model || row.legacyId === body.model)
               if (!route) return Response.json({ error: { message: "Model is not in the authorized Cindy catalog" } }, { status: 404 })
               return await chatResponse(body, route, backend, signal)
             } catch (error) { return errorResponse(error) }

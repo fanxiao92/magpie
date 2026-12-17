@@ -3,7 +3,7 @@ import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
 import { receivedShares, connectShare } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
-import { sharedModels, thinkingForModel } from "./catalog.js"
+import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL } from "./core/cindy-upstream/link.js"
 
 export async function createBackend(config, { directory, share, shareRegion }) {
@@ -22,12 +22,13 @@ export async function createBackend(config, { directory, share, shareRegion }) {
       async catalog(signal) {
         const current = await session(signal)
         const result = []
-        for (const row of current.shares.filter(matches)) {
+        const shares = current.shares.filter(matches), aliases = shareRouteAliases(shares)
+        for (const row of shares) {
           const connection = await connectShare(account, current, row, { signal })
           try {
             const caps = await connection.invoke(REMOTE_AGENT_CHANNEL, [{ op: "caps" }])
             const agents = (caps.agents || []).filter(a => a.available).map(a => a.kind)
-            result.push(...sharedModels(await connection.invoke("maker:provider:list", []), row, agents))
+            result.push(...sharedModels(await connection.invoke("maker:provider:list", []), row, agents, aliases.get(row.shareId)))
           } finally { connection.close() }
         }
         return result
@@ -38,7 +39,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         if (!row) throw new Error("This Cindy share is no longer authorized")
         const connection = await connectShare(account, current, row, { signal })
         try {
-          const selected = sharedModels(await connection.invoke("maker:provider:list", []), row).find(m => m.id === route.id && m.model === route.model && m.agentKind === route.agentKind)
+          const selected = sharedModels(await connection.invoke("maker:provider:list", []), row).find(m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind)
           if (!selected) {
             throw new Error("This model is no longer available in the authorized share")
           }

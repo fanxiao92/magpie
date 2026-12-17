@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { sharedModels, thinkingForModel } from "../src/catalog.js"
+import { sharedModels, shareRouteAliases, thinkingForModel } from "../src/catalog.js"
 import { askCindyShare } from "../src/core/cindy-agent.js"
 
 const share = { shareId: "fixture-share", providerId: "openai", providerLabel: "OpenAI group", owner: { displayName: "fixture-owner" } }
@@ -15,12 +15,41 @@ const catalog = { providers: [{ id: "openai", models: {
 test("merge engine catalogs, keep native routes and prefer Pi for duplicate ChatGPT models", () => {
   const rows = sharedModels(catalog, share)
   assert.deepEqual(rows.map(m => [m.agentKind, m.model]), [["pi", "chatgpt/gpt-current"], ["codex", "gpt-previous"], ["codex", "gpt-luna"], ["claude-code", "claude-chat"]])
-  assert.equal(rows[0].id, "fixture-share/chatgpt/gpt-current")
-  assert.equal(rows[1].id, "fixture-share/codex/gpt-previous")
+  assert.equal(rows[0].id, "fixture-owner/pi/gpt-current")
+  assert.equal(rows[1].id, "fixture-owner/codex/gpt-previous")
+  assert.equal(rows[0].legacyId, "fixture-share/chatgpt/gpt-current")
+  assert.equal(rows[1].legacyId, "fixture-share/codex/gpt-previous")
   assert.equal(rows[1].context, 272000)
   assert.equal(rows[1].output, 128000)
   assert.equal(sharedModels(catalog, { ...share, providerId: "unshared" }).length, 0)
   assert.deepEqual(sharedModels(catalog, share, ["codex"]).map(m => m.model), ["gpt-current", "gpt-previous", "gpt-luna"])
+})
+
+test("public model IDs use the owner and engine while private share identity remains available", () => {
+  const given = { ...share, shareId: "fixture-private-share-id", owner: { displayName: "Yan" } }
+  const rows = sharedModels(catalog, given)
+  assert.equal(rows[1].id, "yan/codex/gpt-previous")
+  assert.ok(rows.every(row => !row.id.includes(given.shareId)))
+  assert.ok(rows.every(row => row.shareId === given.shareId && row.legacyId.startsWith(given.shareId + "/")))
+  assert.deepEqual(sharedModels(catalog, { ...given, shareId: "replacement-private-id" }).map(row => row.id), rows.map(row => row.id))
+})
+
+test("multiple providers from one owner get distinct readable aliases independent of ordering", () => {
+  const first = { ...share, shareId: "first-share", owner: { displayName: "Yan" }, providerLabel: "OpenAI" }
+  const second = { ...first, shareId: "second-share", providerLabel: "Anthropic" }
+  const aliases = shareRouteAliases([first, second])
+  assert.equal(aliases.get(first.shareId), "yan/openai")
+  assert.equal(aliases.get(second.shareId), "yan/anthropic")
+  assert.equal(shareRouteAliases([second, first]).get(first.shareId), aliases.get(first.shareId))
+  assert.equal(sharedModels(catalog, first, undefined, aliases.get(first.shareId))[1].id, "yan/openai/codex/gpt-previous")
+  assert.throws(() => shareRouteAliases([first, { ...first, shareId: "duplicate-provider" }]), /names collide/)
+})
+
+test("owner aliases remove path separators and retain non-Latin names", () => {
+  const given = { ...share, owner: { displayName: "../Yan / Test\\Name" } }
+  assert.equal(shareRouteAliases([given]).get(given.shareId), "yan-test-name")
+  assert.equal(shareRouteAliases([{ ...share, owner: { displayName: "远程伙伴" } }]).get(share.shareId), "远程伙伴")
+  assert.equal(shareRouteAliases([{ ...share, owner: undefined }]).get(share.shareId), "shared")
 })
 
 test("a catalog row with missing limits is retained with conservative limits", () => {

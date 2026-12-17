@@ -11,7 +11,7 @@ if (base.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(b
 }
 const headers = { "content-type": "application/json", Authorization: `Bearer ${process.env.MAGPIE_GATEWAY_KEY || "magpie"}` }
 const models = await (await fetch(new URL("/v1/models", base), { headers })).json()
-const model = values.model || models.data?.find(m => m.id.startsWith("cindy-remote/") && m.id.endsWith("/chatgpt/gpt-6.2-sol"))?.id
+const model = values.model || models.data?.find(m => m.id.startsWith("cindy-remote/") && m.id.endsWith("/gpt-6.2-sol"))?.id
 if (!model) throw new Error("No matching authorized Cindy model is listed by the gateway")
 const selected = values.cases.split(",")
 if (selected.some(c => !["chat", "stream", "responses", "messages"].includes(c))) throw new Error("Unknown verification case")
