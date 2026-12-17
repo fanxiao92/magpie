@@ -47,7 +47,7 @@ Display names include the supplier's name. Use Magpie's gateway access controls 
 
 Magpie's Chat Completions, Responses and Anthropic Messages translators reach the same adapter. [Pi Magpie](../pi-magpie/README.md) supplies native Pi login, complete model discovery and Pi's local tool loop. After updating a running gateway, use `/magpie refresh` in Pi and select the yan model with `/model`. Pi must have its tools enabled (omit `--no-tools`); its own approval settings govern local execution.
 
-OpenAI function tools are advertised to the isolated supplier as the application's `pi_client` MCP tools. When the supplier requests one, either through a scoped permission request or an MCP call, the adapter returns an ordinary `tool_calls` completion and closes that remote run. The client executes the tool and sends the actual result in its next request. The gateway executes no file or shell operations itself and grants no supplier-side permission. Only tools declared in that request can be returned. Each response carries one tool action; the next request can produce another action or a final answer. Local paths retain the client's meaning.
+OpenAI function tools are advertised to the isolated supplier as the application's `pi_client` MCP tools. When the supplier requests one, either through a scoped permission request or an MCP call, the adapter returns an ordinary `tool_calls` completion and normally closes that remote run. The client executes the tool and sends the actual result in its next request. The gateway executes no file or shell operations itself and grants no supplier-side permission. Only tools declared in that request can be returned. Each response carries one tool action; the next request can produce another action or a final answer. Local paths retain the client's meaning.
 
 ## Authorization and state
 
@@ -160,6 +160,8 @@ The backend reuses one authenticated Device Link client per account and authoriz
 
 Independent relay clients carrying the same device identity are unsafe in parallel: a read-only two-connection probe reproduced the first connection timing out after the second opened. An isolated eight-way shared-client metadata probe completed 8/8 capability calls with one relay client and no model requests, and closing seven leases left the last request usable. This is transport verification, not an eight-model load-test claim.
 
-### Discovery
+### Discovery and short Pi continuations
 
 A backend coalesces discovery for the same share, host and provider. Capabilities and provider listing run concurrently on a cold miss. The normalized rows and capabilities expire after 120 seconds (64 entries per backend). Refresh bypasses the cache. Live share status is checked for each chat, including cache hits. A supplier model change may take up to two minutes to appear. No stale-on-error fallback.
+
+A Pi HTTP tools/call at a clean frame boundary can wait up to 15 seconds (four per backend) for its exact result. A one-use binding covers the share, host, route, thinking, instructions, tools, transcript, assistant text and call. A match replies once and continues polling the same run. No permission is granted. Permission interactions, other engines, unmatched histories and expired entries use separate runs. A failed reply is not replayed. Look for metadata_cache_hit, metadata_coalesced, run_parked and run_resumed in redacted diagnostics. A metadata hit alone does not imply run reuse.

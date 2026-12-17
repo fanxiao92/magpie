@@ -63,6 +63,8 @@ Use Magpie's existing loopback concurrency and trace APIs to locate admission ti
 
 The [explicit live verifier](../../integrations/cindy-remote/scripts/verify-live.mjs) calls a running loopback Magpie gateway. It tests models and selected Chat/SSE, Responses and Messages text requests, sends each once, and can write a credential-free receipt outside the fork. The fallback remains `pi --no-tools --provider yan --model chatgpt/gpt-6.2-sol`; no Magpie process is needed for it.
 
-### Discovery
+### Discovery and short Pi continuations
 
 A backend coalesces discovery for the same share, host and provider. Capabilities and provider listing run concurrently on a cold miss. The normalized rows and capabilities expire after 120 seconds (64 entries per backend). Refresh bypasses the cache. Live share status is checked for each chat, including cache hits. A supplier model change may take up to two minutes to appear. No stale-on-error fallback.
+
+A Pi HTTP tools/call at a clean frame boundary can wait up to 15 seconds (four per backend) for its exact result. A one-use binding covers the share, host, route, thinking, instructions, tools, transcript, assistant text and call. A match replies once and continues polling the same run. No permission is granted. Permission interactions, other engines, unmatched histories and expired entries use separate runs. A failed reply is not replayed. Look for metadata_cache_hit, metadata_coalesced, run_parked and run_resumed in redacted diagnostics. A metadata hit alone does not imply run reuse.

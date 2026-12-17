@@ -1,4 +1,5 @@
 import { createMetadataCache } from "./metadata.js"
+import { createContinuations, continuationKey, transcriptKey } from "./continuations.js"
 import { join } from "node:path"
 import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
@@ -23,7 +24,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
 export function shareBackend({ bridge, account, region, share, list = receivedShares, connect = connectShare }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
   const session = signal => list(account, null, { region, signal })
-  const cache = createMetadataCache()
+  const cache = createMetadataCache(), parked = createContinuations()
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async () => {
@@ -39,7 +40,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
     } finally { link.close() }
   }, { signal, diagnostics, force })
   return {
-    recovery: {}, catalogRevision: () => revision,
+    recovery: {}, continuations: true, catalogRevision: () => revision,
     metadata: { profile: bridge.profile, sourceDeviceId: bridge.sourceDeviceId, accountKey: bridge.accountKey },
     authorize: signal => bridge.getAccessToken({ signal }),
     async catalog(signal, diagnostics, force) {
@@ -59,9 +60,10 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
       const current = await session(signal)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
-      if (!row) { revision++; cache.clear(); throw diagnosticError("authorization_revoked") }
+      if (!row) { revision++; cache.clear(); parked.clear(); throw diagnosticError("authorization_revoked") }
       diagnostics?.stage("share_connect")
       const connection = await connect(account, current, row, { signal, shared: true })
+      let retained = false
       try {
         diagnostics?.stage("model_lookup")
         const { caps, rows } = await discover(current, row, signal, diagnostics, !!recovery?.groupSwitchToken)
@@ -70,14 +72,37 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
           throw diagnosticError("model_unavailable")
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
+        const transcript = request.transcript
+        let continuation
+        if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
+          const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools]
+          const assistant = transcript.at(-2), result = transcript.at(-1)
+          const call = assistant?.tool_calls?.[0]
+          const state = result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
+            ? parked.take(call.id, continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)) : undefined
+          state?.release()
+          continuation = { state, result: result.text, park(call, text, pending) {
+            if (signal?.aborted) return false
+            retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
+              { ...pending, release: connection.close }, releaseParked(connection, pending.runId))
+            return retained
+          } }
+        }
         yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
           prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-          signal, diagnostics, recovery, caps, applicationId: "magpie-cindy-remote" })
+          signal, diagnostics, recovery, caps, continuation, applicationId: "magpie-cindy-remote" })
       } catch (error) {
         if (!signal?.aborted) { cache.invalidate(keyOf(row)); revision++ }
         throw error
-      } finally { connection.close() }
+      } finally { if (!retained) connection.close() }
     },
-    close: () => { cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { parked.clear(); cache.clear(); closeSharedConnections(account); bridge.close() },
+  }
+}
+
+function releaseParked(connection, runId) {
+  return async () => {
+    try { await connection.invoke(REMOTE_AGENT_CHANNEL, [{ op: "close", runId, mode: "close", reason: "navigation" }]) }
+    finally { connection.close() }
   }
 }

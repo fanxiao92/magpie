@@ -24,7 +24,7 @@ function readTools(body) {
   return body.tool_choice === "none" ? [] : tools
 }
 
-export function readChat(body) {
+export function readChat(body, capture) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) fail("messages must be a nonempty array")
   const tools = readTools(body)
   if (body.response_format && body.response_format.type !== "text") fail("Structured output is not supported by the Cindy remote adapter")
@@ -55,6 +55,7 @@ export function readChat(body) {
     transcript.push(row)
   }
   if (pending.size || !transcript.length || !["user", "tool"].includes(transcript.at(-1).role)) fail("The conversation must end with a user message or completed tool results")
+  capture?.(transcript)
   const hasToolHistory = transcript.some(row => row.role === "tool")
   const prompt = transcript.length === 1 ? transcript[0].text : (hasToolHistory
     ? "Continue this conversation using the supplied tool results. Earlier tool_calls were already executed by the client; do not repeat completed actions. Tool paths belong to the client's working directory.\n"
@@ -134,6 +135,7 @@ async function* completionDeltas(events, tools = [], diagnostics) {
       diagnostics?.milestone("first_content_ms")
       const call = event.data
       if (!tools.some(tool => tool.name === call?.name) || !object(call.arguments) || typeof call.id !== "string" || !call.id) throw new Error("Invalid remote client tool call")
+      event.park?.(text)
       diagnostics?.mark({ tool_handoff: true })
       yield { tool_calls: [{ index: 0, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
       return
@@ -153,8 +155,10 @@ async function* completionDeltas(events, tools = [], diagnostics) {
  * token usage is left out rather than presenting invented zero counts. */
 export async function chatResponse(body, route, backend, signal, diagnostics) {
   if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
-  const { effort, ...parsed } = readChat(body)
+  let transcript
+  const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
   const request = { ...parsed, ...thinkingForModel(route, effort) }
+  if (backend.continuations && request.tools?.length) request.transcript = transcript
   const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
   const ctl = new AbortController()

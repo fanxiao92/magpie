@@ -61,8 +61,10 @@ function clientToolCall(request, tools) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps }) {
-  const runId = randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = randomUUID();
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation }) {
+  const prior = continuation?.state;
+  const runId = prior?.runId ?? randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  let parked = false;
   diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
   // A group can cold-start Codex on another member before replying. Keep a
@@ -89,7 +91,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       ...(validGroupSwitchToken(recovery.groupSwitchToken) ? { groupSwitchToken: recovery.groupSwitchToken } : {}) } : {}),
     options: { model, providerId, ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
       userPrompt: [instructions, ...(tools.length ? [
-        "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. A client tool request ends this inference; its actual result is supplied in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
+        "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. Use the actual client result when supplied by the bridge or in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
       ] : [])].filter(Boolean).join("\n\n"),
       localApplication: { mcpName: "pi_client", hostToolsOnly: true,
         storageKey: createHash("sha256").update(applicationId).digest("hex") } },
@@ -97,19 +99,33 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       extraDirs: [], writableDirs: [], platform: process.platform, shell: process.platform === "win32" ? "powershell" : "sh", isGitRepo: false },
     projectFiles: [], ancestorFiles: [], personal: { files: [], managedSkills: [] }, mcpServers: ["pi_client"],
   };
-  let opened = false, sent = false, done = false, returned = false, cursor = 0, receivedBytes = 0, pending = Buffer.alloc(0);
+  let opened = !!prior, sent = !!prior, done = false, returned = prior?.returned ?? false, cursor = prior?.cursor ?? 0, receivedBytes = 0, pending = Buffer.alloc(0);
   const abort = () => { if (opened) void invoke({ op: "call", runId, callId: randomUUID(), method: "abort", payload: { json: [] } }).catch(() => {}); };
-  signal?.throwIfAborted();
   signal?.addEventListener("abort", abort, { once: true });
   try {
-    diagnostics?.stage("opening");
-    onStage("opening");
-    // Mark before dispatch: even a timed-out open may have created a run.
-    opened = true;
-    diagnostics?.mark({ open_dispatched: true });
-    await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
-    diagnostics?.mark({ open_acknowledged: true });
-    diagnostics?.stage("waiting_start");
+    signal?.throwIfAborted();
+    if (prior) {
+      // Reply exactly once to a pending MCP request. A lost acknowledgement
+      // cannot authorize another model send or a second tool invocation.
+      if (recovery) { recovery.resumed = true; recovery.sendDispatched = true; }
+      diagnostics?.mark({ run_resumed: true });
+      diagnostics?.stage("sending");
+      const response = rpcResult(prior.rpcId, { content: [{ type: "text", text: continuation.result }] });
+      await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json: {
+        type: "http", status: 200, headers: [["content-type", "application/json"]],
+        body: Buffer.from(JSON.stringify(response)).toString("base64")
+      } } });
+      diagnostics?.stage("waiting_completion");
+    } else {
+      diagnostics?.stage("opening");
+      onStage("opening");
+      // Mark before dispatch: even a timed-out open may have created a run.
+      opened = true;
+      diagnostics?.mark({ open_dispatched: true });
+      await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
+      diagnostics?.mark({ open_acknowledged: true });
+      diagnostics?.stage("waiting_start");
+    }
     for (;;) {
       signal?.throwIfAborted();
       // Keep this read's run and cursor fixed across transient failures. Only
@@ -145,7 +161,20 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             const toolCall = sent && clientToolCall(item.request, tools);
             if (toolCall) {
               diagnostics?.mark({ tool_handoff: true });
-              yield { type: "client-tool-call", data: toolCall };
+              const event = { type: "client-tool-call", data: toolCall };
+              // Only the final, fully consumed HTTP frame may be parked. Never
+              // synthesize permission approval or discard a partial next frame.
+              if (continuation && item.request.type === "http" && !pending.length &&
+                  !run.done && !done && polled.runs.length === 1) {
+                const { id: rpcId } = JSON.parse(Buffer.from(item.request.body, "base64").toString("utf8"));
+                event.park = text => {
+                  parked = continuation.park(toolCall, text, {
+                    runId, callId, cursor, returned, requestId: item.requestId, rpcId
+                  });
+                  diagnostics?.mark({ run_parked: parked });
+                };
+              }
+              yield event;
               return;
             }
             await invoke({ op: "reply", runId, requestId: item.requestId,
@@ -198,7 +227,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     // Cleanup must not replace the last failed operation in the diagnostic.
     cleaning = true;
     signal?.removeEventListener("abort", abort);
-    if (opened) {
+    if (opened && !parked) {
       const began = performance.now();
       await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
       diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
