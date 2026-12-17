@@ -99,6 +99,32 @@ export function closeSharedConnections(account) {
   state.client.stop();
 }
 
+async function readySharedPeer(account, state, peer, signal) {
+  const { client } = state;
+  const check = () => {
+    signal?.throwIfAborted();
+    if (closedSharedAccounts.has(account) || sharedTransports.get(account) !== state) {
+      throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
+    }
+  };
+  check();
+  await waitForCaller(client.waitUntilOnline(15_000), signal);
+  check();
+  if (!client.isLinkReady(peer)) {
+    let opening = state.opening.get(peer);
+    if (!opening) {
+      state.peers.add(peer);
+      opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: "0.1.0",
+        capabilities: [SHARE_CAPABILITY] }, 20_000);
+      state.opening.set(peer, opening);
+      const clear = () => { if (state.opening.get(peer) === opening) state.opening.delete(peer); };
+      opening.then(clear, clear);
+    }
+    await waitForCaller(opening, signal);
+  }
+  check();
+}
+
 async function sharedConnection(account, session, share, signal) {
   if (closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
   let state = sharedTransports.get(account);
@@ -116,22 +142,7 @@ async function sharedConnection(account, session, share, signal) {
   }
   const { client } = state;
   const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
-  await waitForCaller(client.waitUntilOnline(15_000), signal);
-  signal?.throwIfAborted();
-  if (closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
-  if (!client.isLinkReady(peer)) {
-    let opening = state.opening.get(peer);
-    if (!opening) {
-      state.peers.add(peer);
-      opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: "0.1.0",
-        capabilities: [SHARE_CAPABILITY] }, 20_000);
-      state.opening.set(peer, opening);
-      const clear = () => { if (state.opening.get(peer) === opening) state.opening.delete(peer); };
-      opening.then(clear, clear);
-    }
-    await waitForCaller(opening, signal);
-  }
-  signal?.throwIfAborted();
+  await readySharedPeer(account, state, peer, signal);
   let released = false;
   return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
     if (released || closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
@@ -139,6 +150,12 @@ async function sharedConnection(account, session, share, signal) {
     const cleanup = channel === REMOTE_AGENT_CHANNEL && (operation?.op === "close" || (operation?.op === "call" && operation?.method === "abort"));
     if (!cleanup) signal?.throwIfAborted();
     return invokeShare(client, peer, channel, args, timeoutMs);
+  }, reconnect: async () => {
+    if (released) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
+    // Restore only this peer on the account's existing relay. Never stop or
+    // replace the client that sibling runs are still using.
+    await readySharedPeer(account, state, peer, signal);
+    if (released) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
   }, close: () => { released = true; } };
 }
 

@@ -212,7 +212,8 @@ for (const [kind, reason, stage, operation] of [["send_timeout", "timeout", "sen
   test(`${kind} distinguishes dispatched sends from completed model turns`, async () => {
     const remote = protocolFailure(kind)
     const f = fixture(async function* (_r, request, signal, diagnostic) {
-      yield* askCindyShare(remote.connection, { providerId: secret, model: "model", ...request, signal, diagnostics: diagnostic })
+      yield* askCindyShare(remote.connection, { providerId: secret, model: "model", ...request, signal, diagnostics: diagnostic,
+        pollRecovery: { wait: async () => {}, random: () => 0 } })
     })
     const response = await f.ask(), body = await response.text()
     assert.equal(JSON.parse(body).error.reason, reason)
@@ -230,7 +231,8 @@ for (const [kind, expected] of [["timeout", "timeout"], ["missing", "session_mis
   test(`remote protocol ${kind} records the failed operation before cleanup`, async () => {
     const remote = protocolFailure(kind)
     const f = fixture(async function* (_r, request, signal, diagnostic) {
-      yield* askCindyShare(remote.connection, { providerId: secret, model: "model", ...request, signal, diagnostics: diagnostic })
+      yield* askCindyShare(remote.connection, { providerId: secret, model: "model", ...request, signal, diagnostics: diagnostic,
+        pollRecovery: { wait: async () => {}, random: () => 0 } })
     })
     const response = await f.ask(), body = await response.text(), value = JSON.parse(body)
     assert.equal(value.error.reason, expected)

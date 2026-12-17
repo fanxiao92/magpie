@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError } from "../diagnostics.js";
-import { validGroupSwitchToken } from "../recovery.js";
+import { createPollRecovery, validGroupSwitchToken } from "../recovery.js";
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 
@@ -61,9 +61,10 @@ function clientToolCall(request, tools) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery }) {
   const runId = randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = randomUUID();
   diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
+  const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
   let cleaning = false;
@@ -111,7 +112,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     diagnostics?.stage("waiting_start");
     for (;;) {
       signal?.throwIfAborted();
-      const polled = parse(parseRemoteAgentPollResult, await invoke({ op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 }));
+      // Keep this read's run and cursor fixed across transient failures. Only
+      // processing a received response below may advance the consumed cursor.
+      const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
+      const polled = parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
+        connection.reconnect ? () => connection.reconnect() : undefined));
       for (const run of polled.runs) {
         if (run.runId !== runId) throw diagnosticError("protocol_invalid");
         if (run.missing) throw diagnosticError("session_missing");

@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "node:crypto"
 // All emitted strings except the generated id are closed vocabularies. Never
 // serialize an error, remote event, request, account selector, or tool payload.
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
-  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "completed", "unknown"])
+  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "completed", "unknown"])
 const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog"])
 const reasons = new Set(["timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
@@ -14,7 +14,7 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
-  "event_count", "received_bytes", "cursor", "cleanup_ms"])
+  "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
 const flags = new Set(["open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit"])
 const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const details = new WeakMap()
@@ -85,7 +85,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     beginAttempt(attempt, max, mode) {
       if (finished) return
       if (attempt > 1) {
-        state = { ...Object.fromEntries(["prompt_bytes", "instruction_bytes", "tool_count", "message_count"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
+        state = { ...Object.fromEntries(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "poll_resume_count", "poll_resume_successes"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
       }
@@ -97,6 +97,17 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       if (!["reconnect", "group_switch", "transient_retry"].includes(mode)) return
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
+    },
+    pollRetry(error, count, delayMs) {
+      if (finished || !Number.isInteger(count) || count < 1 || count > 3 || !Number.isSafeInteger(delayMs) || delayMs < 0) return
+      state.poll_resume_count = count
+      emit({ ...snapshot(), event: "poll_retry", ...classifyFailure(error, false), read_recovery: "same_run", poll_retry_delay_ms: delayMs })
+      return stage
+    },
+    pollResumed() {
+      if (finished) return
+      state.poll_resume_successes = (state.poll_resume_successes || 0) + 1
+      emit({ ...snapshot(), event: "poll_resumed", read_recovery: "same_run" })
     },
     stage(value) {
       if (finished) return

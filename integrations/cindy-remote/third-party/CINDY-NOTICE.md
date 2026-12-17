@@ -19,3 +19,5 @@ The local application adapter distinguishes attempted sends from explicitly unse
 Cleanup profiling measures only elapsed milliseconds; it does not change the remote close operation or error precedence.
 
 The local shares adapter adds opt-in account-scoped connection reuse. Concurrent requests share the relay and peer handshake, while run IDs, authorization, cancellation and cleanup remain request scoped. The backend owns final link shutdown.
+
+The local result-read patch retries only the original run and buffered byte cursor after transient poll failures. Its request-wide bounded budget, cancellation and content-free diagnostic events are owned by the outer adapter. A missing shared peer handshake is restored on the same client; no run, send, callback or tool action is replayed. The upstream transport bundle is unchanged.
