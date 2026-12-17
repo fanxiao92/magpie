@@ -18,6 +18,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
     const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
     const session = signal => receivedShares(account, null, { region, signal })
     return {
+      recovery: { maxAttempts: 3 },
       metadata: { profile: bridge.profile, sourceDeviceId: bridge.sourceDeviceId, accountKey: bridge.accountKey },
       authorize: signal => bridge.getAccessToken({ signal }),
       async catalog(signal, diagnostics) {
@@ -37,7 +38,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
         }
         return result
       },
-      async *stream(route, request, signal, diagnostics) {
+      async *stream(route, request, signal, diagnostics, recovery) {
         diagnostics?.stage("authorization")
         const current = await session(signal)
         diagnostics?.stage("share_lookup")
@@ -54,7 +55,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
           const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
           yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
             prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-            signal, diagnostics, applicationId: "magpie-cindy-remote" })
+            signal, diagnostics, recovery, applicationId: "magpie-cindy-remote" })
         } finally { connection.close() }
       },
       close: () => bridge.close(),

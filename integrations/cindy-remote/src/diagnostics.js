@@ -15,7 +15,7 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor"])
-const flags = new Set(["open_dispatched", "open_acknowledged", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff"])
+const flags = new Set(["open_dispatched", "open_acknowledged", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested"])
 const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const details = new WeakMap()
 
@@ -33,7 +33,7 @@ export function clientError(message, status, code) {
 }
 export const publicError = error => details.get(error)?.public === true
 
-function classify(error, aborted) {
+export function classifyFailure(error, aborted) {
   let reason = details.get(error)?.reason, source_code, upstream_status
   for (let value = error, depth = 0; value && depth < 4; value = value.cause, depth++) {
     const code = sourceCodes.has(value.code) ? value.code : undefined
@@ -58,19 +58,35 @@ function classify(error, aborted) {
 export function createDiagnostics({ write = line => console.error(line), now = Date.now, signal } = {}) {
   const diagnostic_id = "cr_" + randomUUID(), began = now()
   let stage = "accepted", stageAt = began, finished, activeSignal = signal
-  const history = [], rpc = [], state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }, meta = {}
+  const history = [], rpc = [], meta = {}
+  let state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }
   const snapshot = () => ({ schema: 1, diagnostic_id, stage, elapsed_ms: Math.max(0, now() - began),
     stage_elapsed_ms: Math.max(0, now() - stageAt), ...meta, ...state,
-    stages: history.slice(-16), operations: rpc.slice(-8), replayed: false })
+    stages: history.slice(-16), operations: rpc.slice(-8), replayed: (meta.retry_count || 0) > 0 })
   const emit = record => { try { write("[cindy-remote] " + JSON.stringify(record)) } catch { /* Logging cannot fail or replay a model request. */ } }
   const finish = (event, error, aborted = false) => {
     if (finished) return finished
-    finished = { ...snapshot(), event, ...(event === "failure" ? classify(error, aborted || activeSignal?.aborted) : {}) }
+    finished = { ...snapshot(), event, ...(event === "failure" ? classifyFailure(error, aborted || activeSignal?.aborted) : {}) }
     emit(finished)
     return finished
   }
   emit({ schema: 1, diagnostic_id, event: "start", stage, replayed: false })
   return {
+    beginAttempt(attempt, max, mode) {
+      if (finished) return
+      if (attempt > 1) {
+        state = { ...Object.fromEntries(["prompt_bytes", "instruction_bytes", "tool_count", "message_count"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
+          open_dispatched: false, send_dispatched: false, terminal_seen: false }
+        history.length = 0; rpc.length = 0
+      }
+      meta.attempt = attempt; meta.max_attempts = max; meta.retry_count = attempt - 1
+      meta.recovery_mode = ["initial", "reconnect", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
+    },
+    retry(error, mode) {
+      if (finished) return
+      if (!["reconnect", "group_switch", "transient_retry"].includes(mode)) return
+      emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1, recovery_mode: mode })
+    },
     stage(value) {
       if (finished) return
       const next = stages.has(value) ? value : "unknown"

@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError } from "../diagnostics.js";
+import { validGroupSwitchToken } from "../recovery.js";
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 
@@ -60,8 +61,9 @@ function clientToolCall(request, tools) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics }) {
-  const runId = randomUUID(), sessionId = randomUUID(), callId = randomUUID();
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery }) {
+  const runId = randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = randomUUID();
+  diagnostics?.mark({ group_switch_requested: validGroupSwitchToken(recovery?.groupSwitchToken) });
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
   let cleaning = false;
@@ -82,6 +84,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   }
   const payload = {
     sessionId, virtualWorkspace: true,
+    ...(recovery ? { acceptsGroupSwitch: true,
+      ...(validGroupSwitchToken(recovery.groupSwitchToken) ? { groupSwitchToken: recovery.groupSwitchToken } : {}) } : {}),
     options: { model, providerId, ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
       userPrompt: [instructions, ...(tools.length ? [
         "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. A client tool request ends this inference; its actual result is supplied in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
@@ -126,6 +130,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           pending = pending.subarray(newline + 1);
           const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
+          if (item.t === "state" && recovery && validGroupSwitchToken(item.state.providerGroupSwitch)) {
+            recovery.nextGroupSwitchToken = item.state.providerGroupSwitch;
+            diagnostics?.mark({ group_switch_offered: true });
+          }
           if (item.t === "start-failed") throw diagnosticError("remote_start_failed", item.error);
           if (item.t === "request") {
             signal?.throwIfAborted();
@@ -140,6 +148,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (item.t === "started" && !sent) {
             signal?.throwIfAborted();
             sent = true;
+            if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");
             diagnostics?.mark({ send_dispatched: true });
             onStage("sending");

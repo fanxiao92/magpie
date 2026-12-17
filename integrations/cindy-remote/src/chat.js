@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { thinkingForModel } from "./catalog.js"
-import { clientError, diagnosticError, publicError } from "./diagnostics.js"
+import { clientError, createDiagnostics, diagnosticError, publicError } from "./diagnostics.js"
+import { recoveryEvents } from "./recovery.js"
 
 const fail = message => { throw clientError(message, 400, "unsupported_request") }
 const encoder = new TextEncoder()
@@ -67,7 +68,7 @@ function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed"].includes(error?.code) ? error.code : undefined
   const message = publicError(error) ? error.message : started
-    ? "The Cindy remote turn did not complete. No replay was attempted."
+    ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"
   return { message: message + (record ? ` [diagnostic_id=${record.diagnostic_id} stage=${record.stage} reason=${record.reason}]` : ""),
     type: "invalid_request_error", code: knownCode || (started ? "remote_turn_incomplete" : "remote_unavailable"),
@@ -149,6 +150,7 @@ async function* completionDeltas(events, tools = [], diagnostics) {
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
 export async function chatResponse(body, route, backend, signal, diagnostics) {
+  if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
   const { effort, ...parsed } = readChat(body)
   const request = { ...parsed, ...thinkingForModel(route, effort) }
   const id = "chatcmpl-" + randomUUID(), created = Math.floor(Date.now() / 1000)
@@ -159,7 +161,8 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
   diagnostics?.route(route)
   diagnostics?.mark({ prompt_bytes: Buffer.byteLength(parsed.prompt), instruction_bytes: Buffer.byteLength(parsed.instructions),
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
-  const events = backend.stream(route, request, activeSignal, diagnostics)
+  const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
+    { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
   if (!body.stream) {
     let text = "", toolCalls
     try {

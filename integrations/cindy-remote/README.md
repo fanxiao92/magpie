@@ -64,7 +64,7 @@ This remote-agent adapter supplies text, client tools and the selected engine's 
 
 Thinking levels and their default come from the engine serving the model. A request's `reasoning_effort` is validated against that directory and forwarded as the remote session's `effort`, with thinking explicitly enabled. An omitted level uses the source's declared default. `none` is advertised and forwarded as `thinkingEnabled: false` only when the source explicitly allows disabling thinking and does not require it. The fresh authorized catalog is checked again before opening a remote run, so stale or unsupported choices fail instead of silently using another level. Pi exposes its native levels through `max`; a source's additional `ultra` level remains in Magpie's directory but is not aliased to Pi's `max`.
 
-Each accepted model request is sent once by the plugin. A failed or incomplete turn is reported, never replayed by this adapter; Magpie routing and client retry settings remain independent. Cancellation releases the remote run. Progress and final messages keep separate full-text snapshots and are joined with a blank line; a final snapshot for one message does not replace the entire turn. A continuation boundary is not a successful terminal completion. Text that changes an already streamed prefix within the same message is reported as an error, rather than silently presenting a different completion.
+Each isolated run sends once. The adapter can open up to three fresh attempts under the bounded recovery policy below; it keeps the exact model, engine and thinking level. Magpie routing and client retry settings remain independent. Cancellation releases the remote run. Progress and final messages keep separate full-text snapshots and are joined with a blank line; a final snapshot for one message does not replace the entire turn. A continuation boundary is not a successful terminal completion. Text that changes an already streamed prefix within the same message is reported as an error, rather than silently presenting a different completion.
 
 Opening an isolated engine allows 90 seconds and each transport long-poll allows 60 seconds, accommodating cold starts and another member of a supplier group. These are bounded waits, not retries; other protocol operations retain 30-second transport limits.
 
@@ -79,7 +79,7 @@ npm test --prefix integrations/cindy-remote
 bun test integrations/cindy-remote/test/provider.test.mjs
 ```
 
-The following is an explicit **live** check. It lists the gateway's authorized models and sends one real model request per selected API, without retrying failures:
+The following is an explicit **live** check. It lists the gateway's authorized models and sends one HTTP request per selected API. The verifier does not resubmit failed HTTP requests; the plugin may perform its bounded remote recovery:
 
 ```powershell
 node integrations/cindy-remote/scripts/verify-live.mjs --base-url http://127.0.0.1:3426
@@ -91,11 +91,11 @@ The extracted core originates from `pi-remote-providers` 0.1.2's Cindy modules. 
 
 ## Fault diagnostics
 
-Every Chat request has a generated `diagnostic_id` (`cr_...`). Errors keep the existing incomplete-turn response code but append `diagnostic_id`, `stage` and `reason` to the message, so clients that only display the message still expose the reference. JSON errors and mid-stream SSE errors also carry these three structured fields. No failure is replayed.
+Every Chat request has a generated `diagnostic_id` (`cr_...`). Errors keep the existing incomplete-turn response code but append `diagnostic_id`, `stage` and `reason` to the message, so clients that only display the message still expose the reference. JSON errors and mid-stream SSE errors also carry these three structured fields. Automatic recovery is bounded as described below; the message no longer claims no replay after a recovery was actually attempted.
 
-The plugin writes two bounded `[cindy-remote]` JSON records per accepted request: a start and one completion/failure. Magpie captures plugin stderr in its normal log. Search that log for the `cr_...` shown by Pi. A terminal record contains the current stage, recent stage transitions and RPC timings, elapsed time, safe reason/source codes, byte/count metrics, and whether open/send were dispatched or acknowledged and terminal completion was seen. Cleanup does not replace the failed operation. Repeated polls do not emit extra log lines.
+The plugin writes a start, one terminal completion/failure, and at most two bounded `retry` records per request. Magpie captures plugin stderr in its normal log. Search that log for the `cr_...` shown by Pi. A terminal record contains the current stage, recent stage transitions and RPC timings, elapsed time, safe reason/source codes, byte/count metrics, and whether open/send were dispatched or acknowledged and terminal completion was seen. Cleanup does not replace the failed operation. Repeated polls do not emit extra log lines.
 
-Stages include `validation`, `authorization`, `share_connect`, `model_lookup`, `capabilities`, `opening`, `waiting_start`, `sending`, and `waiting_completion`. Reasons distinguish `timeout`, `connection_lost`, `authentication_failed`, `authorization_revoked`, `payload_too_large`, `remote_start_failed`, `remote_model_error`, `session_missing`, `session_closed`, `protocol_invalid`, and `missing_completion`. An unrecognized failure stays `unknown`; arbitrary upstream codes/messages are not printed. A source HTTP status, when known, is diagnostic metadata rather than a change to the remote request's retry policy.
+Stages include `validation`, `authorization`, `share_connect`, `model_lookup`, `capabilities`, `opening`, `waiting_start`, `sending`, and `waiting_completion`. Reasons distinguish `timeout`, `connection_lost`, `authentication_failed`, `authorization_revoked`, `payload_too_large`, `remote_start_failed`, `remote_model_error`, `session_missing`, `session_closed`, `protocol_invalid`, and `missing_completion`. An unrecognized failure stays `unknown`; arbitrary upstream codes/messages are not printed. A known source HTTP status is retained as metadata. `attempt`, `max_attempts`, `retry_count` and `recovery_mode` show the bounded recovery; group-offer/request flags reveal whether a handoff credential was received and sent, without storing it.
 
 No prompts, answers, system instructions, tool schemas/arguments/results, raw error messages/stacks, credentials, URLs, account/share/device identifiers or profile paths enter these diagnostic records. Model identity is a short SHA-256 reference and engine name; the gateway's existing request log and the diagnostic id identify the selected route. This policy concerns the new diagnostic records, not separate logging configured elsewhere.
 
@@ -110,3 +110,18 @@ Select-String -Path integration-artifacts/magpie-autostart.stderr.log -SimpleMat
 ```
 
 其他启动方式应查看其对应的 Magpie stderr 日志。旧日志无法补回此前未保存的底层原因；新记录从插件重新加载后产生。本次只增加诊断，不代表已修复原始 409 故障。
+
+## 自动重试与 Cindy 组内恢复
+
+本地 cindy-remote 默认对每个请求最多尝试 **3 次**（初次加最多两次恢复），恢复前分别等待 1 秒、2 秒。**模型、引擎、思考档位和已完成的工具历史保持不变**；本功能不修改 Magpie 全局路由，不添加替代模型。
+
+- 发送前的连接丢失或超时：重建连接后再次尝试。
+- Cindy 组发来绑定当前任务的 `providerGroupSwitch` 凭证：先清理旧 run，再带回凭证开启新 run，由组所在电脑按现有授权、模型能力和失败成员排除规则重新分配。任务 ID 保持一致，run ID 更新；分享受邀者不枚举真实成员或绕过组设置。
+- 已明确终止的模型错误，且带有明确的 429／5xx 状态：在没有输出时允许有界重试。未知终态错误没有组凭证时仍返回错误，避免把上下文等请求问题一再重发。
+- 已输出任何文字、交出工具调用、收到完成边界，或用户取消：不会重放该请求。发送之后超时且没有换机凭证，执行状态不确定，同样停止自动恢复。
+
+SSE 和 JSON 使用相同保守边界；已经有局部回答时不把另一次生成拼在其后。客户端实际执行过的工具结果只作为原对话历史，不重新执行工具。旧版供应端未提供换机凭证、组关闭自动切换、没有备用成员或不能授权换机时，不承诺切到另一台。重连本身不代表已经更换物理机器。
+
+`retry` 日志包含同一个 `diagnostic_id`、失败尝试的阶段／原因、下一次尝试号以及 `recovery_mode`（`reconnect`、`group_switch`、`transient_retry`）。终态记录报告实际尝试次数；`group_switch_offered`／`group_switch_requested` 只记录布尔值。换机凭证、会话标识、真实电脑身份和请求内容不会写入日志。
+
+这是 cindy-remote 自身的恢复，保持现有 409 错误码，不把所有 409 都改为可重试。每个请求结束后丢弃换机凭证，不将它写入磁盘、客户端报错或其他请求。
