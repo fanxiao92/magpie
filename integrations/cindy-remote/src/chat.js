@@ -67,7 +67,7 @@ export function readChat(body, capture) {
 
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
-  const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable"].includes(error?.code) ? error.code : undefined
+  const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable", "context_length_exceeded"].includes(error?.code) ? error.code : undefined
   const message = publicError(error) ? error.message : started
     ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"
@@ -81,7 +81,20 @@ export function errorResponse(error, started = false, diagnostics) {
   return Response.json({ error: errorBody(error, started, diagnostics) }, { status })
 }
 
-async function* completionDeltas(events, tools = [], diagnostics) {
+// One gateway response can span several inferences. Pi needs the last
+// prompt (including cache hits), not the sum billed across the run.
+function measuredUsage(usage) {
+  const receipt = Array.isArray(usage?.receipts) ? usage.receipts.at(-1) : usage
+  if (!object(receipt)) return
+  const { inputTokens, outputTokens, cacheReadTokens = 0, cacheCreateTokens = receipt.cacheCreationTokens ?? 0 } = receipt
+  if (![inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens].every(n => Number.isSafeInteger(n) && n >= 0)) return
+  const prompt = inputTokens + cacheReadTokens + cacheCreateTokens
+  if (!prompt || !Number.isSafeInteger(prompt + outputTokens)) return
+  return { prompt_tokens: prompt, completion_tokens: outputTokens, total_tokens: prompt + outputTokens,
+    prompt_tokens_details: { cached_tokens: cacheReadTokens } }
+}
+
+async function* completionDeltas(events, tools = [], diagnostics, result) {
   // Full-text snapshots belong to an agentMessageId, not the whole turn.
   // Codex can stream a progress message and then a separate final answer.
   const messages = new Map()
@@ -116,7 +129,9 @@ async function* completionDeltas(events, tools = [], diagnostics) {
     return append(active, value, true)
   }
   for await (const event of events) {
-    if (event.type === "text" && typeof event.data?.text === "string") {
+    if (event.type === "account_usage") {
+      result.usage = measuredUsage(event.data?.usage)
+    } else if (event.type === "text" && typeof event.data?.text === "string") {
       const id = event.data.agentMessageId
       let key = typeof id === "string" && id ? `${generation}:${id}` : active
       if (event.standaloneText && key === active) key = Symbol("standalone")
@@ -169,19 +184,20 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
   const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
     { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
+  const result = {}
   if (!body.stream) {
     let text = "", toolCalls
     try {
-      for await (const delta of completionDeltas(events, request.tools, diagnostics)) {
+      for await (const delta of completionDeltas(events, request.tools, diagnostics, result)) {
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
       diagnostics?.complete()
-      return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0,
+      return Response.json({ ...base, ...result, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
-  const iterator = completionDeltas(events, request.tools, diagnostics)[Symbol.asyncIterator]()
+  const iterator = completionDeltas(events, request.tools, diagnostics, result)[Symbol.asyncIterator]()
   let first
   try { first = await iterator.next() }
   catch (error) { return errorResponse(error, true, diagnostics) }
@@ -201,7 +217,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
         }
         ended = true
         diagnostics?.complete()
-        controller.enqueue(sse(chunk({}, finishReason)))
+        controller.enqueue(sse({ ...chunk({}, finishReason), ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {

@@ -29,3 +29,5 @@ The Pi client bridge can acknowledge a single matched permission handshake after
 The Pi bridge handles overlapping permission requests and progress text before callbacks.
 
 The agent adapter additionally checks the requested Pi context window before inference. Expansion tiers follow the desktop budget picker in Cindy 0.1.188 (16adc2ce).
+
+The agent maps explicit context overflow to a sanitized client error.

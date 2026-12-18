@@ -277,6 +277,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             diagnostics?.event(event?.type);
             if (awaiting.length && event?.type === "done" && event.turnContinuationId === undefined) throw diagnosticError("protocol_invalid");
             if (event?.type === "error" && event.data?.willRetry !== true && event.data?.isTerminal !== false) {
+              const { code, message } = event.data;
+              if (["context_length_exceeded", "context_window_exceeded", "context_overflow"].includes(String(code).toLowerCase()) ||
+                  (typeof message === "string" && /\b(?:context_length_exceeded|context window exceeded|maximum context length (?:is|exceeded)|exceeds the context window)\b/i.test(message))) {
+                throw clientError("Context window exceeded", 400, "context_length_exceeded");
+              }
               throw diagnosticError("remote_model_error", { code: event.data?.code, status: event.data?.status });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
