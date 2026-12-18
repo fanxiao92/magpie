@@ -45,7 +45,28 @@ export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-co
         output: Number.isFinite(output) && output > 0 ? output : 4096 })
     }
   }
-  return rows
+  const reserved = new Set(rows.flatMap(row => [row.id, row.legacyId]))
+  const tiers = []
+  for (const row of rows) {
+    if (row.agentKind !== "pi") continue
+    const native = provider.models.pi.find(m => m?.id === row.model)
+    const base = native.contextWindow, max = native.contextWindowMax
+    if (native.contextWindowOverride != null || !Number.isSafeInteger(base) || base <= 0 ||
+        !Number.isSafeInteger(max) || max <= base) continue
+    // Cindy buildContextWindowBudgetOptions: only the expansion branch.
+    const half = Math.round(max / 2)
+    const mid = half >= Math.round(base * 1.5) ? half : max >= base * 2 ? Math.round((base + max) / 2) : 0
+    for (const budget of [mid, max]) {
+      if (budget < 200000 || budget <= base) continue
+      const suffix = "-ctx-" + budget
+      const id = row.id + suffix, legacyId = row.legacyId + suffix
+      if (reserved.has(id) || reserved.has(legacyId)) continue
+      reserved.add(id); reserved.add(legacyId)
+      tiers.push({ ...row, id, legacyId, context: budget, contextWindowBudget: budget,
+        name: row.name + " · " + (budget / 1000) + "K (requested)" })
+    }
+  }
+  return [...rows, ...tiers]
 }
 
 export function thinkingForModel(model, requested = model.defaultEffort) {

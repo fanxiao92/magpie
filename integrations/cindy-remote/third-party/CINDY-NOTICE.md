@@ -27,3 +27,5 @@ Local changes to cindy-agent.js also accept prevalidated capabilities and suppor
 The Pi client bridge can acknowledge a single matched permission handshake after client result delivery and answer the corresponding MCP call without re-executing it.
 
 The Pi bridge handles overlapping permission requests and progress text before callbacks.
+
+The agent adapter additionally checks the requested Pi context window before inference. Expansion tiers follow the desktop budget picker in Cindy 0.1.188 (16adc2ce).

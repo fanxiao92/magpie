@@ -3,8 +3,8 @@ import { randomUUID, createHash } from "node:crypto"
 // All emitted strings except the generated id are closed vocabularies. Never
 // serialize an error, remote event, request, account selector, or tool payload.
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
-  "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "completed", "unknown"])
-const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog"])
+  "context_check", "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "completed", "unknown"])
+const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
 const reasons = new Set(["timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
   "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
@@ -13,7 +13,7 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN",
   "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
-const numbers = new Set(["prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
+const numbers = new Set(["requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
 const flags = new Set(["open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
@@ -50,7 +50,7 @@ export function classifyFailure(error, aborted) {
     else if (status === 401 || ["UNAUTHORIZED", "TOKEN_EXPIRED"].includes(code)) reason = "authentication_failed"
     else if (status === 403 || code === "FORBIDDEN") reason = "authorization_revoked"
     else if (status === 429 || code === "RATE_LIMITED") reason = "rate_limited"
-    else if (["unsupported_request", "invalid_json", "unsupported_reasoning_effort"].includes(value.code)) reason = "request_invalid"
+    else if (["unsupported_request", "invalid_json", "unsupported_reasoning_effort", "context_budget_unavailable"].includes(value.code)) reason = "request_invalid"
     else if (value.code === "not_signed_in") reason = "authentication_failed"
     else if (value.code === "remote_text_prefix_changed") reason = "text_prefix_changed"
   }

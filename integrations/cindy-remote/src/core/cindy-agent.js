@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
-import { diagnosticError } from "../diagnostics.js";
+import { diagnosticError, clientError } from "../diagnostics.js";
 import { createPollRecovery, validGroupSwitchToken } from "../recovery.js";
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
@@ -79,9 +79,10 @@ function pendingRequest(request) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  let budgetCall;
   let parked = false;
   // Keep only indexes into the verified transcript, never the tool results.
   const awaiting = prior?.awaiting ?? [];
@@ -113,7 +114,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     sessionId, virtualWorkspace: true,
     ...(recovery ? { acceptsGroupSwitch: true,
       ...(validGroupSwitchToken(recovery.groupSwitchToken) ? { groupSwitchToken: recovery.groupSwitchToken } : {}) } : {}),
-    options: { model, providerId, ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
+    options: { model, providerId, ...(contextWindowBudget ? { contextWindowBudget } : {}), ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
       userPrompt: [instructions, ...(tools.length ? [
         "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. Use the actual client result when supplied by the bridge or in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
       ] : [])].filter(Boolean).join("\n\n"),
@@ -232,8 +233,25 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             }
             await invoke({ op: "reply", runId, requestId: item.requestId,
               payload: { json: clientOnlyReply(item.request, [model], tools) } });
-          } else if (item.t === "started" && !sent) {
+          } else if (!sent && ((item.t === "started" && !budgetCall) ||
+              (budgetCall && item.t === "result" && item.callId === budgetCall))) {
             signal?.throwIfAborted();
+            if (contextWindowBudget && !budgetCall) {
+              budgetCall = randomUUID();
+              diagnostics?.stage("context_check");
+              diagnostics?.mark({ requested_context: contextWindowBudget });
+              await invoke({ op: "call", runId, callId: budgetCall, method: "getContextUsage", payload: { json: [] } });
+              continue;
+            }
+            if (budgetCall) {
+              const actual = item.ok && Number.isSafeInteger(item.value?.maxTokens) && item.value.maxTokens > 0
+                ? item.value.maxTokens : 0;
+              diagnostics?.mark({ verified_context: actual });
+              if (actual < contextWindowBudget) {
+                throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
+                  (actual || "no verified window") + ". No inference sent. Use /magpie context default.", 422, "context_budget_unavailable");
+              }
+            }
             sent = true;
             if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");

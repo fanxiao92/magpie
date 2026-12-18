@@ -67,7 +67,7 @@ export function readChat(body, capture) {
 
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
-  const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed"].includes(error?.code) ? error.code : undefined
+  const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable"].includes(error?.code) ? error.code : undefined
   const message = publicError(error) ? error.message : started
     ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"

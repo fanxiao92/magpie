@@ -88,7 +88,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
             return retained
           } }
         }
-        yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind,
+        yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
           prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
           signal, diagnostics, recovery, caps, continuation, applicationId: "magpie-cindy-remote" })
       } catch (error) {
