@@ -3114,6 +3114,7 @@ func matesLast(left []candidate, c candidate) {
 // before it (#248), and a reply that isn't streamed is held whole to read
 // for one.
 type holdWriter struct {
+	rebuildWaitUntil time.Time
 	w       http.ResponseWriter
 	hold    bool
 	header  http.Header
@@ -3951,6 +3952,16 @@ func (h *holdWriter) keepAlive() {
 		return
 	}
 	if !a.sent {
+		// A keepalive commits HTTP headers. Give the local Cindy plugin a
+		// bounded chance to supply its context hint before the first one.
+		if h.status == 0 && a.proto == provider.Chat && h.notes.Get(providerHeader) == "cindy-remote" {
+			if h.rebuildWaitUntil.IsZero() {
+				h.rebuildWaitUntil = time.Now().Add(15 * time.Second)
+			}
+			if time.Now().Before(h.rebuildWaitUntil) {
+				return
+			}
+		}
 		if !a.cacheReportUntil.IsZero() {
 			if time.Now().Before(a.cacheReportUntil) {
 				return
