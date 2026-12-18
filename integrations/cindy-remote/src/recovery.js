@@ -22,39 +22,49 @@ function untilCancelled(operation, signal) {
   })
 }
 
-// Poll reads a buffered byte cursor. Retrying that read does not repeat open,
-// send, callback replies or client tool execution, even after partial output.
-// One budget belongs to the logical request and survives outer run attempts.
-export function createPollRecovery({ signal, diagnostics, wait, random = Math.random } = {}) {
+// Polls use the same buffered cursor. A Pi tool result uses the same
+// request ID and prepared payload. Neither operation may open a new run.
+// Separate budgets span all attempts of this logical HTTP request.
+function retryOnLink({ signal, diagnostics, wait, random = Math.random }, kind) {
+  const result = kind === "tool_result"
   let used = 0
-  return {
-    async read(operation, reconnect) {
-      let resuming = false
-      for (;;) {
+  return async (operation, reconnect) => {
+    let resuming = false
+    for (;;) {
+      signal?.throwIfAborted()
+      try {
+        if (resuming && reconnect) await untilCancelled(reconnect, signal)
+        const value = await untilCancelled(operation, signal)
         signal?.throwIfAborted()
-        try {
-          if (resuming && reconnect) await untilCancelled(reconnect, signal)
-          const result = await untilCancelled(operation, signal)
-          signal?.throwIfAborted()
-          if (resuming) diagnostics?.pollResumed()
-          return result
-        } catch (error) {
-          signal?.throwIfAborted()
-          const failure = classifyFailure(error, false)
-          if (!["timeout", "connection_lost", "transport_busy"].includes(failure.reason)
-            || [401, 403].includes(failure.upstream_status) || used >= retryDelaysMs.length) throw error
-          const baseMs = retryDelaysMs[used++]
-          const ms = baseMs + Math.round(baseMs * 0.2 * random())
-          const prior = diagnostics?.pollRetry(error, used, ms)
-          diagnostics?.stage("poll_resume_wait")
-          try {
-            await untilCancelled(() => wait ? wait(ms, { signal }) : delay(ms, undefined, { signal }), signal)
-          } finally { if (prior) diagnostics?.stage(prior) }
-          resuming = true
+        if (resuming) {
+          if (result) diagnostics?.replyResumed()
+          else diagnostics?.pollResumed()
         }
+        return value
+      } catch (error) {
+        signal?.throwIfAborted()
+        const failure = classifyFailure(error, false)
+        // A timeout alone is not evidence of a broken result link. Never
+        // redeliver after a supplier error, cancellation or loss of access.
+        const recoverable = result
+          ? reconnect && !failure.upstream_status && ["connection_lost", "transport_busy"].includes(failure.reason)
+          : ![401, 403].includes(failure.upstream_status) && ["timeout", "connection_lost", "transport_busy"].includes(failure.reason)
+        if (!recoverable || used >= retryDelaysMs.length) throw error
+        const baseMs = retryDelaysMs[used++]
+        const ms = baseMs + Math.round(baseMs * 0.2 * random())
+        const prior = result ? diagnostics?.replyRetry(error, used, ms) : diagnostics?.pollRetry(error, used, ms)
+        diagnostics?.stage(result ? "reply_resume_wait" : "poll_resume_wait")
+        try {
+          await untilCancelled(() => wait ? wait(ms, { signal }) : delay(ms, undefined, { signal }), signal)
+        } finally { if (prior) diagnostics?.stage(prior) }
+        resuming = true
       }
-    },
+    }
   }
+}
+
+export function createPollRecovery(options = {}) {
+  return { read:retryOnLink(options, "poll") }
 }
 
 function modeFor(error, recovery, exposed, signal) {
@@ -76,11 +86,12 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
   const budget = Number.isInteger(maxAttempts) ? Math.max(1, Math.min(maxRecoveryAttempts, maxAttempts)) : maxRecoveryAttempts
   const sessionId = randomUUID()
   const pollRecovery = createPollRecovery({ signal, diagnostics, wait, random })
+  const deliverResult = retryOnLink({ signal, diagnostics, wait, random }, "tool_result")
   let nextToken, mode = "initial"
   for (let attempt = 1; attempt <= budget; attempt++) {
     signal?.throwIfAborted()
     diagnostics?.beginAttempt(attempt, budget, mode)
-    const recovery = { sessionId, sendDispatched: false, pollRecovery, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
+    const recovery = { sessionId, sendDispatched: false, pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
     let exposed = false
     try {
       for await (const event of stream(recovery)) {

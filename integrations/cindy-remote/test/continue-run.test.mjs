@@ -16,11 +16,12 @@ function fixture(mode, tool = "read") {
   const api = {ops,share, get checks(){return checks}}
   const backend = shareBackend({bridge:{close(){}}, account:{}, region:"cn",
     list:async()=>{ checks++; return {shares:[share]} },
-    connect:async()=>({close(){}, async invoke(channel,[op]) {
+    connect:async()=>({close(){}, reconnect:async()=>api.reconnect?.(), async invoke(channel,[op]) {
       ops.push(op || {op:channel})
       if (!op) return {providers:[{id:"p",models:{pi:[{id:"test"}]}}]}
       if (op.op==="caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op==="call") send=op
+      if (op.op==="reply") api.onReply?.(op)
       if (op.op==="reply" && (api.fail || (mode==="lost" && op.payload.json.type==="http"))) throw Object.assign(Error(),{code:"INVOKE_TIMEOUT"})
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0]
@@ -68,9 +69,9 @@ async function start(t,mode,tool = "read") {
   const messages=[{role:"user",content:"test"}]
   const body={model:route.id,messages,tools:[{type:"function",function:{name:tool,parameters:{type:"object"}}}]}
   const logs = []
-  const ask = async () => {
+  const ask = async signal => {
     const diag = createDiagnostics({ write: line => logs.push(JSON.parse(line.slice("[cindy-remote] ".length))) })
-    return (await chatResponse(body, route, f.backend, undefined, diag)).json()
+    return (await chatResponse(body, route, f.backend, signal, diag)).json()
   }
   const first=await ask()
   const message=first.choices[0].message
@@ -232,3 +233,136 @@ for (const reason of ["revoked", "missing", "done"]) {
     assert.equal(f.ops.filter(op => op.op === "poll" && op.runs[0].hold).length, reason === "revoked" ? 0 : 1)
   })
 }
+
+for (const mode of ["permission", undefined]) {
+  for (const delivered of [false, true]) {
+    test("a dropped result " + (delivered ? "ACK" : "frame") + " resumes the same " +
+      (mode ? "permission-bound" : "HTTP") + " tool callback",async t=>{
+      const f=await start(t,mode)
+      const accepted = new Set(), payloads = [], waits = []
+      let effects=0, reconnects=0
+      f.backend.recovery.wait=async ms=>waits.push(ms)
+      f.backend.recovery.random=()=>0
+      f.original.reconnect=async()=>{reconnects++}
+      f.original.onReply=op=>{
+        if (op.payload.json?.type==="interaction") return
+        payloads.push(op)
+        const key=op.runId+"/"+op.requestId
+        if ((delivered || payloads.length>1) && !accepted.has(key)) { accepted.add(key); effects++ }
+        if (payloads.length===1) throw Object.assign(Error("sensitive"),{code:"NOT_CONNECTED",inFlight:true})
+      }
+      assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+      assert.equal(f.count("open"),1)
+      assert.equal(f.count("call"),1)
+      assert.equal(f.count("reply"),mode ? 3 : 2)
+      assert.equal(f.count("close"),1)
+      assert.equal(reconnects,1)
+      assert.deepEqual(waits,[5000])
+      assert.equal(effects,1)
+      assert.equal(payloads.length,2)
+      assert.equal(payloads[0],payloads[1])
+      const log = f.logs.find(row=>row.event==="reply_retry")
+      assert.equal(log.source_code,"NOT_CONNECTED")
+      assert.equal(log.failed_rpc_in_flight,true)
+      assert.equal(f.logs.at(-1).reply_resume_successes,1)
+      assert.equal(f.logs.at(-1).replayed,false)
+      assert.equal(f.logs.at(-1).poll_resume_count,undefined)
+      assert.ok(!/local answer|sensitive|00000000-0000/.test(JSON.stringify(f.logs)))
+    })
+  }
+}
+
+test("a staged tool result reuses a single upload across reconnect and a lost ACK",async t=>{
+  const f=await start(t,"permission")
+  f.body.messages.at(-1).content="large".repeat(30000)
+  f.backend.recovery.wait=async()=>{}
+  const results=[]
+  f.original.onReply=op=>{
+    if (op.payload.json?.type==="interaction") return
+    results.push(op)
+    if (results.length===1) throw Object.assign(Error(),{code:"DEVICE_OFFLINE"})
+  }
+  assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+  assert.equal(f.count("upload"),1)
+  assert.equal(results.length,2)
+  assert.equal(results[0].payload,results[1].payload)
+  assert.ok(results[0].payload.uploadId)
+  assert.equal(f.count("call"),1)
+})
+
+test("a result cannot be redelivered after authorization is revoked or the run expires",async t=>{
+  for(const error of [{code:"NOT_CONNECTED",status:403},{code:"UNAUTHORIZED"},{code:"BAD_REQUEST"},{code:"INVOKE_TIMEOUT"}]) {
+    const f=await start(t,"permission")
+    const waits=[]
+    f.backend.recovery.wait=async ms=>waits.push(ms)
+    f.original.onReply=op=>{
+      if (op.payload.json.type==="http") throw Object.assign(Error(),error)
+    }
+    assert.ok((await f.ask()).error)
+    assert.equal(f.count("reply"),2)
+    assert.equal(f.count("call"),1)
+    assert.deepEqual(waits,[])
+  }
+})
+
+test("a lost permission acknowledgement is not a result and never repeats the grant",async t=>{
+  const f=await start(t,"permission")
+  f.backend.recovery.wait=async()=>{}
+  f.original.onReply=()=>{throw Object.assign(Error(),{code:"NOT_CONNECTED"})}
+  assert.ok((await f.ask()).error)
+  assert.equal(f.count("reply"),1)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("call"),1)
+})
+
+test("a disconnected result has a bounded budget even when reconnect itself fails",async t=>{
+  const f=await start(t)
+  const waits=[]
+  let reconnects=0
+  f.backend.recovery.wait=async ms=>waits.push(ms)
+  f.backend.recovery.random=()=>0
+  const lost=()=>{throw Object.assign(Error(),{code:"NOT_CONNECTED"})}
+  f.original.onReply=lost
+  f.original.reconnect=()=>{reconnects++;lost()}
+  assert.ok((await f.ask()).error)
+  assert.deepEqual(waits,[5000,10000,30000])
+  assert.equal(reconnects,3)
+  assert.equal(f.count("call"),1)
+  assert.equal(f.count("reply"),1)
+  assert.equal(f.logs.at(-1).reply_resume_count,3)
+  assert.equal(f.logs.at(-1).reason,"connection_lost")
+})
+
+for (const phase of ["wait","reconnect"]) {
+  test("cancelling a result during "+phase+" stops delivery and cleans up once",async t=>{
+    const f=await start(t,"permission"), ctl=new AbortController()
+    const cancel=()=>{ctl.abort();return new Promise(()=>{})}
+    f.backend.recovery.wait=phase==="wait" ? cancel : async()=>{}
+    f.original.reconnect=cancel
+    f.original.onReply=op=>{
+      if(op.payload.json.type==="http") throw Object.assign(Error(),{code:"NOT_CONNECTED"})
+    }
+    assert.ok((await f.ask(ctl.signal)).error)
+    assert.equal(f.count("reply"),2)
+    assert.deepEqual(f.ops.filter(op=>op.op==="call").map(op=>op.method),["send","abort"])
+    assert.equal(f.count("close"),1)
+    assert.equal(f.logs.at(-1).reason,"cancelled")
+  })
+}
+
+test("repeated result failures stop after three waits with no new model request",async t=>{
+  const f=await start(t)
+  const waits=[]
+  f.backend.recovery.wait=async ms=>waits.push(ms)
+  f.backend.recovery.random=()=>1
+  f.original.onReply=()=>{throw Object.assign(Error(),{code:"BACKPRESSURE",inFlight:false})}
+  assert.ok((await f.ask()).error)
+  assert.deepEqual(waits,[6000,12000,36000])
+  assert.equal(f.count("reply"),4)
+  assert.equal(f.count("call"),1)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("close"),1)
+  assert.equal(f.logs.at(-1).reply_resume_count,3)
+  assert.equal(f.logs.at(-1).retry_count,0)
+  assert.equal(f.logs.at(-1).reason,"transport_busy")
+})

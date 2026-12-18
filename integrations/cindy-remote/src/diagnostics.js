@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "node:crypto"
 // All emitted strings except the generated id are closed vocabularies. Never
 // serialize an error, remote event, request, account selector, or tool payload.
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
-  "context_check", "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "completed", "unknown"])
+  "context_check", "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "reply_resume_wait", "completed", "unknown"])
 const operations = new Set(["caps", "upload", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
 const reasons = new Set(["context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
@@ -101,7 +101,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     beginAttempt(attempt, max, mode) {
       if (finished) return
       if (attempt > 1) {
-        state = { ...Object.fromEntries(["pi_summary", "summary_kind", "summary_effort", "summary_target_tokens", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "poll_resume_count", "poll_resume_successes"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
+        state = { ...Object.fromEntries(["pi_summary", "summary_kind", "summary_effort", "summary_target_tokens", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "poll_resume_count", "poll_resume_successes", "reply_resume_count", "reply_resume_successes"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
       }
@@ -113,6 +113,17 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       if (!["reconnect", "group_switch", "transient_retry"].includes(mode)) return
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
+    },
+    replyRetry(error, count, delayMs) {
+      if (finished || !Number.isInteger(count) || count < 1 || count > 3 || !Number.isSafeInteger(delayMs) || delayMs < 0) return
+      state.reply_resume_count = count
+      emit({ ...snapshot(), event: "reply_retry", ...classifyFailure(error, false), reply_retry_delay_ms: delayMs })
+      return stage
+    },
+    replyResumed() {
+      if (finished) return
+      state.reply_resume_successes = (state.reply_resume_successes || 0) + 1
+      emit({ ...snapshot(), event: "reply_resumed" })
     },
     pollRetry(error, count, delayMs) {
       if (finished || !Number.isInteger(count) || count < 1 || count > 3 || !Number.isSafeInteger(delayMs) || delayMs < 0) return

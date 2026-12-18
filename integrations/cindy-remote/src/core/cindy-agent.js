@@ -134,6 +134,15 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     }
     return dispatch(operation);
   };
+  // Cindy v1 consumes a pending request ID once. Match runClient.deliverReply:
+  // even if only the ACK was lost, reuse the identical upload reference or
+  // inline payload on the original peer. Never retry approval, open or send.
+  const replyToTool = async (requestId, rpcId, result) => {
+    const payload = await preparePayload(mcpResult(rpcId, result), caps, dispatch, signal, diagnostics);
+    const operation = { op: "reply", runId, requestId, payload };
+    if (agentKind !== "pi" || !connection.reconnect || !recovery?.deliverResult) return dispatch(operation);
+    return recovery.deliverResult(() => dispatch(operation), () => connection.reconnect());
+  };
   const parse = (parser, value) => {
     try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
   };
@@ -163,17 +172,16 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   try {
     signal?.throwIfAborted();
     if (prior) {
-      // Reply exactly once to a pending MCP request. A lost acknowledgement
-      // cannot authorize another model send or a second tool invocation.
+      // A continuation can never trigger another model send or tool invocation.
       if (recovery) { recovery.resumed = true; recovery.sendDispatched = true; }
       diagnostics?.mark({ run_resumed: true });
       diagnostics?.stage("sending");
       // Only acknowledge the original pi_client handshake after receiving
       // the bound client's result. This never enables supplier tools.
-      const json = prior.permissionId
-        ? { type: "interaction", result: { kind: "permission", requestId: prior.permissionId, behavior: "allow" } }
-        : mcpResult(prior.rpcId, continuation.result);
-      await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json } });
+      if (prior.permissionId) {
+        const json = { type: "interaction", result: { kind: "permission", requestId: prior.permissionId, behavior: "allow" } };
+        await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json } });
+      } else await replyToTool(prior.requestId, prior.rpcId, continuation.result);
       diagnostics?.stage("waiting_completion");
     } else {
       diagnostics?.stage("opening");
@@ -258,8 +266,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               const { rpcId } = pendingRequest(item.request);
               awaiting.splice(awaiting.indexOf(match), 1);
               answeredId = item.requestId;
-              await invoke({ op: "reply", runId, requestId: item.requestId,
-                payload: { json: mcpResult(rpcId, continuation.transcript[match.index].text) } });
+              await replyToTool(item.requestId, rpcId, continuation.transcript[match.index].text);
               diagnostics?.mark({ permission_result_delivered: true });
               continue;
             }
