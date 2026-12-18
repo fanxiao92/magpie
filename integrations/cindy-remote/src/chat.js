@@ -1,3 +1,4 @@
+import { observeContext, remoteContext } from "./remote-context.js"
 import { randomUUID } from "node:crypto"
 import { thinkingForModel } from "./catalog.js"
 import { clientError, createDiagnostics, diagnosticError, publicError } from "./diagnostics.js"
@@ -91,7 +92,7 @@ function measuredUsage(usage) {
     prompt_tokens_details: { cached_tokens: cacheReadTokens } }
 }
 
-async function* completionDeltas(events, tools = [], diagnostics, result) {
+async function* completionDeltas(events, tools = [], diagnostics, result, request) {
   // Full-text snapshots belong to an agentMessageId, not the whole turn.
   // Codex can stream a progress message and then a separate final answer.
   const messages = new Map()
@@ -126,8 +127,12 @@ async function* completionDeltas(events, tools = [], diagnostics, result) {
     return append(active, value, true)
   }
   for await (const event of events) {
+    const ctx = request.remoteContext
+    observeContext(ctx, event, diagnostics)
     if (event.type === "account_usage") {
+      if (event.turnScope === "background") continue
       result.usage = measuredUsage(event.data?.usage)
+      if (ctx && result.usage) ctx.tokens = result.usage.total_tokens
     } else if (event.type === "text" && typeof event.data?.text === "string") {
       const id = event.data.agentMessageId
       let key = typeof id === "string" && id ? `${generation}:${id}` : active
@@ -170,6 +175,10 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   let transcript
   const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
   const request = { ...parsed, ...thinkingForModel(route, effort) }
+  if (route.agentKind === "pi") {
+    request.remoteContext = remoteContext()
+    request.messageCount = transcript.length
+  }
   if (sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
   if (request.sessionKey || (backend.continuations && request.tools?.length)) request.transcript = transcript
   const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)
@@ -182,23 +191,29 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
   const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
     { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
-  const hint = () => request.rebuildTokens ? { cindy_rebuild_tokens: request.rebuildTokens } : {}
+  const hint = () => {
+    const ctx = request.remoteContext
+    if (ctx) diagnostics?.mark({remote_epoch:ctx.epoch, remote_context_tokens:ctx.tokens, remote_window:ctx.window})
+    return { ...(ctx ? {cindy_context:ctx} : {}),
+      ...(request.rebuildTokens ? {cindy_rebuild_tokens:request.rebuildTokens} : {}) }
+  }
   const headers = () => request.rebuildTokens ? { "X-Cindy-Rebuild-Tokens": String(request.rebuildTokens) } : {}
   const result = {}
   if (!body.stream) {
     let text = "", toolCalls
     try {
-      for await (const delta of completionDeltas(events, request.tools, diagnostics, result)) {
+      for await (const delta of completionDeltas(events, request.tools, diagnostics, result, request)) {
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
       if (!toolCalls) request.saveSession?.(text)
+      const metadata = hint()
       diagnostics?.complete()
-      return Response.json({ ...base, ...hint(), ...result, object: "chat.completion", choices: [{ index: 0,
+      return Response.json({ ...base, ...metadata, ...result, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] }, { headers: headers() })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
-  const iterator = completionDeltas(events, request.tools, diagnostics, result)[Symbol.asyncIterator]()
+  const iterator = completionDeltas(events, request.tools, diagnostics, result, request)[Symbol.asyncIterator]()
   let first
   try { first = await iterator.next() }
   catch (error) { return errorResponse(error, true, diagnostics) }
@@ -220,8 +235,9 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
         }
         ended = true
         if (finishReason === "stop") request.saveSession?.(answer)
+        const metadata = hint()
         diagnostics?.complete()
-        controller.enqueue(sse({ ...chunk({}, finishReason), ...hint(), ...result }))
+        controller.enqueue(sse({ ...chunk({}, finishReason), ...metadata, ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {

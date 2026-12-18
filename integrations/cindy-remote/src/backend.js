@@ -1,3 +1,4 @@
+import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
 import { checkRebuild } from "./rebuild.js"
 import { createMetadataCache } from "./metadata.js"
@@ -86,7 +87,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
           continuation = { state, transcript, result: result.text, park(call, text, pending) {
             if (signal?.aborted) return false
             retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
-              { ...pending, release: connection.close }, releaseParked(connection, pending.runId))
+              { ...pending, context: remoteContext(request.remoteContext), release: connection.close }, releaseParked(connection, pending.runId))
             return retained
           } }
         }
@@ -95,6 +96,9 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
         diagnostics?.mark({ session_scoped: !!key })
         const binding = sessions.take(key, transcript)
         let history = binding ? {task:binding.task, resume:binding.nativeId} : {}
+        if (route.agentKind === "pi") {
+          request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
+        }
         const run = prompt => askCindyShare(connection, { providerId: row.providerId, model: route.model,
           agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
           prompt, instructions: request.instructions, tools: request.tools, ...thinking,
@@ -112,17 +116,19 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
             if (signal?.aborted || recovery.sendDispatched || recovery.resumed || error.status === 422) throw error
             diagnostics?.mark({history_fallback:true})
             history = {}
+            request.remoteContext = remoteContext()
             delete recovery.nextGroupSwitchToken
             await rebuild()
             yield* run(request.prompt)
           }
         } else {
-          if (!continuation?.state) await rebuild()
+          if (!continuation?.state && ((transcript?.length ?? request.messageCount) > 1 ||
+              Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") > selected.context)) await rebuild()
           yield* run(request.prompt)
         }
         if (key && history.completed && !signal?.aborted) {
           request.saveSession = text => {
-            const cached = sessions.save(key, transcript, text, history.completed)
+            const cached = sessions.save(key, transcript, text, {...history.completed, context:remoteContext(request.remoteContext)})
             diagnostics?.mark({history_cached:cached})
             if (cached) request.rebuildTokens = undefined
           }

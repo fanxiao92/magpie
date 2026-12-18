@@ -22,6 +22,7 @@ async function fixture(t, mismatch = false) {
       if (op.op === "call" && op.method === "send") {
         sends.push(op.payload.json[0].content[0].text)
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
+          ...(sends.length===1 ? [{t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:245000,postTokens:34000}}}] : []),
           {t:"event",event:{type:"done",data:{result:"answer-" + sends.length}}})
       }
       if (op.op === "poll") {
@@ -41,6 +42,7 @@ async function fixture(t, mismatch = false) {
     const res = await chatResponse({model:route.id,messages},route,backend,undefined,undefined,session)
     const data = await res.json()
     assert.equal(res.status,200,data.error?.message)
+    assert.equal(data.cindy_context.epoch, sends.length===1 || opens.at(-1).options.resumeSessionId ? 1 : 0)
     return data.choices[0].message
   }
   const first = await ask("stable-id")

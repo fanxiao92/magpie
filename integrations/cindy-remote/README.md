@@ -185,3 +185,5 @@ Each backend retains at most 64 bindings for 30 minutes: native and task identif
 Successful chat responses also expose X-Cindy-Rebuild-Tokens when available; clients can fall back to the body after an early stream keepalive.
 
 Rebuild renders normalized chat records as JSON metadata and verbatim text with a collision-checked separator. Preserve complete tool pairs and Pi summaries. If the selected window is insufficient, request native client compaction without dropping older messages or replaying tools.
+
+Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_boundary advances a native-history epoch, preserved across tool handoffs and verified restores. Authoritative status can lower the context watermark; a later foreground inference supersedes it. Background summary receipts never replace foreground usage. No summary text is cached. Native restores and parked replies skip rebuild estimates. On fresh Astra history reconstruction, the estimate checks capacity only; overflow requests Pi's own compaction. /magpie usage distinguishes remote boundaries from local compactions.
