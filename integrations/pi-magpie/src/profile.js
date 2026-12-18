@@ -3,11 +3,12 @@ import { randomUUID, createHash } from "node:crypto"
 // Observe the native SDK's fetch and event iterator. Do not parse, buffer,
 // rewrite or log HTTP bodies, answers, tools, credentials or arbitrary errors.
 export function profileStream(run, options = {}, { write, model, messageCount = 0, toolCount = 0,
-  turnStartedAt, now = () => performance.now(), wallNow = Date.now } = {}) {
+  turnStartedAt, sessionSource, now = () => performance.now(), wallNow = Date.now } = {}) {
   const began = now(), started_at_ms = wallNow(), profile_id = "pm_" + randomUUID()
   const base = { schema: 1, profile_id, started_at_ms,
     model_ref: createHash("sha256").update(model).digest("hex").slice(0, 16),
     message_count: messageCount, tool_count: toolCount }
+  if (["options", "header", "turn", "missing", "invalid"].includes(sessionSource)) base.session_source = sessionSource
   if (Number.isFinite(turnStartedAt) && turnStartedAt <= began) base.pi_prepare_ms = Math.round(began - turnStartedAt)
   const elapsed = () => Math.max(0, Math.round(now() - began))
   const emit = record => { try { const pending = write(record); pending?.catch?.(() => {}) } catch { /* Logging cannot fail inference. */ } }
@@ -22,6 +23,7 @@ export function profileStream(run, options = {}, { write, model, messageCount = 
   const fetch = options.fetch || globalThis.fetch
   const wrapped = { ...options, async fetch(input, init) {
     const span = { start_ms: elapsed() }; requests++
+    try { span.session_header = new Headers(init?.headers ?? input?.headers).has("x-magpie-session") } catch { /* Native fetch validates headers. */ }
     if (http.length < 8) http.push(span)
     if (typeof init?.body === "string") span.request_bytes = Buffer.byteLength(init.body)
     try {

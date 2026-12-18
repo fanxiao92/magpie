@@ -5,17 +5,23 @@ import { profileStream } from "./profile.js"
 
 // Keep the Pi conversation identity independent of cache retention. Never
 // synthesize a shared key for callers without a usable session ID.
-function withSession(model, options) {
-  const id = options?.sessionId
-  if (typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(id)) return options
-  for (const headers of [options.headers, model.headers]) {
-    if (Object.keys(headers ?? {}).some(name => name.toLowerCase() === "x-magpie-session")) return options
+function withSession(model, context, options, getTurnSessionId) {
+  for (const headers of [options?.headers, model.headers]) {
+    if (Object.keys(headers ?? {}).some(name => name.toLowerCase() === "x-magpie-session")) return { options, source: "header" }
   }
-  return { ...options, headers: { ...options.headers, "X-Magpie-Session": id } }
+  // Compactions, branch summaries and background calls must not borrow a
+  // foreground identity. Only an active tool turn can use SessionManager.
+  const fromTurn = options?.sessionId === undefined && context.tools?.length > 0
+  const id = fromTurn ? getTurnSessionId?.(model.id) : options?.sessionId
+  if (typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(id)) {
+    return { options, source: id === undefined ? "missing" : "invalid" }
+  }
+  return { options: { ...options, headers: { ...options?.headers, "X-Magpie-Session": id } },
+    source: fromTurn ? "turn" : "options" }
 }
 
 export function createMagpieProvider({ connection = {}, initialCache, readCredential, saveConnection = async () => {},
-  saveCache = async () => {}, fetch, streams, normalizeContext, getCurrentSystemPrompt, now = Date.now, profileLog, getTurnStartedAt }) {
+  saveCache = async () => {}, fetch, streams, normalizeContext, getCurrentSystemPrompt, now = Date.now, profileLog, getTurnStartedAt, getTurnSessionId }) {
   let configuredURL = gatewayURL(connection.baseUrl || DEFAULT_URL)
   let models = [], skipped = [], checkedAt = 0, scope, lastError = "", discoveryNote = "", catalogSource = "public"
   const keyOf = credential => credential?.type === "api_key" ? credential.key : undefined
@@ -60,10 +66,12 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
   }
   function stream(method, model, context, options) {
     const start = given => streams[method](model, contextFor(model, context), given)
-    const run = given => model.id.startsWith("cindy-remote/") ? withRemoteContext(start, withSession(model, given)) : start(given)
-    return profileLog && model.id.startsWith("cindy-remote/")
-      ? profileStream(run, options, { write: profileLog, model: model.id, messageCount: context.messages?.length || 0,
-        toolCount: context.tools?.length || 0, turnStartedAt: getTurnStartedAt?.() }) : run(options)
+    if (!model.id.startsWith("cindy-remote/")) return start(options)
+    const scoped = withSession(model, context, options, getTurnSessionId)
+    const run = given => withRemoteContext(start, given)
+    return profileLog
+      ? profileStream(run, scoped.options, { write: profileLog, model: model.id, messageCount: context.messages?.length || 0,
+        toolCount: context.tools?.length || 0, turnStartedAt: getTurnStartedAt?.(), sessionSource: scoped.source }) : run(scoped.options)
   }
   const provider = {
     id: "magpie", name: "Magpie · 全部网关模型", baseUrl: configuredURL,

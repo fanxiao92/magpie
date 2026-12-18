@@ -26,6 +26,26 @@ test("only Cindy Remote receives a valid explicit Pi session on either stream pa
   }
 })
 
+test("only a tool request missing an explicit identity uses the active Pi turn, and profile hides the id", () => {
+  const capture = (_, __, options) => ({ headers: options.headers })
+  const logs = []
+  const model = { id: "cindy-remote/yan/pi/gpt-6.3-astra" }
+  let current = "private-turn-id"
+  const { provider } = createMagpieProvider({ streams: { streamSimple: capture }, profileLog: row => logs.push(row),
+    getTurnSessionId: id => id === model.id ? current : undefined })
+  const call = (options, tools = [{}], target = model) => provider.streamSimple(target, { messages: [], tools }, options).headers
+  assert.equal(call(undefined)["X-Magpie-Session"], current)
+  assert.equal(logs.at(-1).session_source, "turn")
+  assert.equal(call({ sessionId: "different" })["X-Magpie-Session"], "different")
+  assert.equal(call({ sessionId: "bad\r\n" }), undefined)
+  assert.equal(call({}, []), undefined)
+  assert.equal(call({}, [{}], { id: "cindy-remote/other" }), undefined)
+  current = undefined
+  assert.equal(call({}), undefined)
+  assert.equal(logs.at(-1).session_source, "missing")
+  assert.doesNotMatch(JSON.stringify(logs), /private-turn-id|different/)
+})
+
 const source = () => ({ data: [
   { id: "supplier/sol", display_name: "Supplier · Sol", context_window: 500000, max_output_tokens: 128000, reasoning: false, tool_call: false, modalities: { input: ["text"], output: ["text"] } },
   { id: "supplier/astra", display_name: "Supplier · Astra", context_window: 272000, max_output_tokens: 128000, reasoning: true, supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "xhigh" }], tool_call: true, modalities: { input: ["text", "image"], output: ["text"] }, pricing: { prompt: "0.000002", completion: "0.00001" } },
