@@ -9,7 +9,7 @@ import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-acco
 import { receivedShares, connectShare, closeSharedConnections } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
 import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
-import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps } from "./core/cindy-upstream/link.js"
+import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult } from "./core/cindy-upstream/link.js"
 import { diagnosticError } from "./diagnostics.js"
 
 export async function createBackend(config, { directory, share, shareRegion }) {
@@ -30,6 +30,22 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
   const cache = createMetadataCache(), parked = createContinuations(), sessions = createHistory()
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
+  // Keep only a share key, never the completed HTTP request or its transcript.
+  const holdFor = key => async ({ runId, cursor }, signal) => {
+    const current = await session(signal)
+    const row = current.shares.find(item => matches(item) && keyOf(item) === key)
+    if (!row) return false
+    const lease = await connect(account, current, row, { shared: true, signal })
+    try {
+      signal.throwIfAborted()
+      // Poll is a read by byte offset, not an acknowledgement. The client
+      // must still consume the entire buffered tail when the tool returns.
+      const result = await lease.invoke(REMOTE_AGENT_CHANNEL,
+        [{ op: "poll", runs: [{ runId, cursor, hold: true }], waitMs: 0, maxBytes: 64 * 1024 }], 10_000)
+      const run = parseRemoteAgentPollResult(result).runs.find(item => item.runId === runId)
+      return !run?.missing && !run?.done
+    } finally { lease.close() }
+  }
   const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async () => {
     // This short-lived lease belongs to discovery, not its first waiter.
     const link = await connect(account, current, row, { shared: true })
@@ -87,7 +103,8 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
           continuation = { state, transcript, result: result.text, park(call, text, pending) {
             if (signal?.aborted) return false
             retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
-              { ...pending, context: remoteContext(request.remoteContext), release: connection.close }, releaseParked(connection, pending.runId))
+              { ...pending, context: remoteContext(request.remoteContext), release: connection.close }, releaseParked(connection, pending.runId),
+              /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined)
             return retained
           } }
         }

@@ -5,7 +5,7 @@ import { createContinuations, continuationKey, transcriptKey } from "../src/cont
 function fixture() {
   let time = 0
   const jobs = [], closed = []
-  const store = createContinuations({ now: () => time,
+  const store = createContinuations({ now: () => time, capacity: 4,
     schedule(fn, delay) {
       const job = { fn, delay, unref() { this.detached = true } }
       jobs.push(job)

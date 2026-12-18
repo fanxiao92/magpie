@@ -6,24 +6,44 @@ export const continuationKey = (scope, prefixHash, call, text) =>
 
 // Each backend owns its pending tool replies. A successful take transfers
 // cleanup responsibility to the new request before it can perform any I/O.
-export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout } = {}) {
-  const replyTimeoutMs = 90_000
+export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout,
+  capacity = 24 } = {}) {
   const parked = new Map()
   function remove(id, entry, dispose) {
     if (parked.get(id) !== entry) return
     parked.delete(id)
     cancel(entry.timer)
+    if (entry.pulse) cancel(entry.pulse)
+    entry.controller?.abort()
     if (!dispose) return entry.state
     try { Promise.resolve(entry.cleanup(entry.state)).catch(() => {}) } catch {}
   }
   return {
-    park(id, fingerprint, state, cleanup) {
+    park(id, fingerprint, state, cleanup, hold) {
       if (!id || !fingerprint || !state || typeof cleanup !== "function" || parked.has(id)) return false
+      const replyTimeoutMs = hold ? 600_000 : 90_000
       const entry = { fingerprint, state, cleanup, expires: now() + replyTimeoutMs }
       entry.timer = schedule(() => remove(id, entry, true), replyTimeoutMs)
       entry.timer.unref?.()
       parked.set(id, entry)
-      if (parked.size > 4) remove(...parked.entries().next().value, true)
+      if (parked.size > capacity) remove(...parked.entries().next().value, true)
+      if (hold) {
+        entry.controller = new AbortController()
+        // The host drops unread runs after three minutes. A failed heartbeat
+        // is not proof of a lost run; never reply, reopen or move the cursor.
+        const arm = () => {
+          if (parked.get(id) !== entry || now() + 60_000 >= entry.expires) return
+          entry.pulse = schedule(async () => {
+            if (parked.get(id) !== entry || now() >= entry.expires) return
+            try {
+              if (await hold(state, entry.controller.signal) === false) return remove(id, entry, true)
+            } catch {}
+            arm()
+          }, 60_000)
+          entry.pulse.unref?.()
+        }
+        arm()
+      }
       return true
     },
     take(id, fingerprint) {
