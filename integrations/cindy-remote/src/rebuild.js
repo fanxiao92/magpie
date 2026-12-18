@@ -14,8 +14,12 @@ export async function checkRebuild(route, request, continuation, diagnostics) {
   // Keep the canonical transcript for prefix checks, handoffs and retries.
   // Only replace the outgoing prompt if the complete branch fits unchanged.
   if (!continuation?.state && estimate > limit && request.transcript?.some(row => row.role === "tool")) {
-    const prompt = renderBranch(request.transcript, request.prompt)
-    const packed = count(prompt) + instructions
+    let prompt = renderBranch(request.transcript, request.prompt)
+    let packed = count(prompt) + instructions
+    if (packed > limit) {
+      prompt = renderBranch(request.transcript, request.prompt, { matchSpans: true })
+      packed = count(prompt) + instructions
+    }
     if (packed <= limit) {
       diagnostics?.mark({ rebuild_saved_tokens:estimate - packed, prompt_bytes:Buffer.byteLength(prompt) })
       request.prompt = prompt

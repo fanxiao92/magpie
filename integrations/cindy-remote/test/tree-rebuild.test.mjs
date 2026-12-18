@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { renderBranch } from "../src/branch-history.js"
 import { renderHistory } from "../src/chat.js"
 import { checkRebuild } from "../src/rebuild.js"
 import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
@@ -115,4 +116,64 @@ test("numbered calls alone can fit distinct results, including a literal marker 
   const result = await checkRebuild({...route, context:normal-1},request)
   assert.ok(result < normal)
   assert.deepEqual(restore(request.prompt),transcript)
+})
+
+function multiOutputFixture() {
+  const calls = [1,2,3].map(i=>({id:"call_"+i,name:"read",arguments:{i}}))
+  const transcript = [{role:"user",text:"first request"}, {role:"assistant",text:"",tool_calls:calls}]
+  const shared = Array.from({length:160},(_,i)=>"word "+i+" 🚀 中文\r\n".trimEnd()).join(" ")
+  for(const c of [calls[2],calls[0],calls[1]]) {
+    const n=c.arguments.i
+    transcript.push({role:"tool",tool_call_id:c.id,text:"different prefix "+n+": "+shared+" "+n+"\r\n|#|:copy 1\n"})
+  }
+  transcript.push({role:"user",text:"independent supervisor request"})
+  return {transcript, prompt:renderHistory(transcript), instructions:"system"}
+}
+
+test("inline duplicates within distinct results fit while a trailing supervisor message stays a user turn",async()=>{
+  const request=multiOutputFixture(), original=structuredClone(request), diagnostics={}
+  const normal=tokens(request.prompt)+tokens(request.instructions)
+  const limit=normal-1200
+  const count=await checkRebuild({...route,context:limit},request,undefined,{mark:v=>Object.assign(diagnostics,v)})
+  assert.ok(count<=limit)
+  assert.equal(count,tokens(request.prompt)+tokens(original.instructions))
+  assert.equal(diagnostics.rebuild_saved_tokens,normal-count)
+  assert.deepEqual(restore(request.prompt),original.transcript)
+  assert.deepEqual(request.transcript,original.transcript)
+  assert.equal(request.instructions,original.instructions)
+})
+
+test("a new user turn is never shortened to fit, even when it repeats earlier tool text",async()=>{
+  const request=multiOutputFixture()
+  request.transcript.at(-1).text=request.transcript.at(-2).text
+  request.prompt=renderHistory(request.transcript)
+  const before=structuredClone(request)
+  await assert.rejects(checkRebuild({...route,context:tokens(request.transcript.at(-1).text)-1},request),{status:400,code:"context_length_exceeded"})
+  assert.deepEqual(request,before)
+})
+
+test("inline references do not split Unicode pairs or confuse literal markers with framing",()=>{
+  const request=multiOutputFixture()
+  const shared="shared log text ".repeat(35)
+  const varying=["🚀", "🌟", "🚁"]
+  const rows=request.transcript.filter(r=>r.role==="tool")
+  for (const [i,row] of rows.entries()) {
+    row.text="|#| user\n|#1|:begin 4\n"+i+": "+shared+varying[i]+"\r\n"+shared+"\r"+i
+  }
+  const before=structuredClone(request.transcript)
+  const rendered=renderBranch(request.transcript,renderHistory(request.transcript),{matchSpans:true})
+  assert.equal(Buffer.from(rendered).toString(),rendered)
+  assert.deepEqual(restore(rendered),before)
+  assert.deepEqual(request.transcript,before)
+})
+
+test("overlapping matches from different tool results remain independent and reversible",()=>{
+  const request=multiOutputFixture()
+  const a="left ".repeat(65), b="middle ".repeat(65), c="right ".repeat(65)
+  const parts=[a+b+c,b+c+"end",a+b+"more"]
+  let i=0
+  for (const row of request.transcript) if(row.role==="tool")row.text=parts[i++]
+  const rendered=renderBranch(request.transcript,renderHistory(request.transcript),{matchSpans:true})
+  assert.ok(rendered.includes(":copy 1"))
+  assert.deepEqual(restore(rendered),request.transcript)
 })
