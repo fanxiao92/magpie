@@ -101,9 +101,13 @@ function pendingRequest(request) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history }) {
   const prior = continuation?.state;
-  const runId = prior?.runId ?? randomUUID(), sessionId = recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  let nativeId = prior?.nativeId;
+  const remember = value => {
+    if (typeof value === "string" && value.trim() && value.length <= 4096) nativeId = value;
+  };
   let budgetCall;
   let parked = false;
   // Keep only indexes into the verified transcript, never the tool results.
@@ -142,7 +146,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     sessionId, virtualWorkspace: true,
     ...(recovery ? { acceptsGroupSwitch: true,
       ...(validGroupSwitchToken(recovery.groupSwitchToken) ? { groupSwitchToken: recovery.groupSwitchToken } : {}) } : {}),
-    options: { model, providerId, ...(contextWindowBudget ? { contextWindowBudget } : {}), ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
+    options: { model, providerId, ...(history?.resume ? { resumeSessionId: history.resume } : {}), ...(contextWindowBudget ? { contextWindowBudget } : {}), ...(effort ? { effort } : {}), ...(typeof thinkingEnabled === "boolean" ? { thinkingEnabled } : {}), makerMemoryEnabled: false, ghostRosterSnapshot: "", permissionMode: "default",
       userPrompt: [instructions, ...(tools.length ? [
         "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. Use the actual client result when supplied by the bridge or in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
       ] : [])].filter(Boolean).join("\n\n"),
@@ -205,6 +209,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           pending = pending.subarray(newline + 1);
           const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
+          if (item.t === "started") {
+            if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
+            remember(item.handle?.id);
+          }
+          if (item.t === "state") remember(item.state?.id);
           if (item.t === "state" && recovery && validGroupSwitchToken(item.state.providerGroupSwitch)) {
             recovery.nextGroupSwitchToken = item.state.providerGroupSwitch;
             diagnostics?.mark({ group_switch_offered: true });
@@ -251,7 +260,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                   cursor === from + bytes.length && cursor >= pending.length) {
                 event.park = text => {
                   parked = continuation.park(toolCall, text, {
-                    runId, callId, cursor: cursor - pending.length, returned, requestId: item.requestId, awaiting, ...target
+                    runId, callId, nativeId, nativeTask: sessionId, cursor: cursor - pending.length, returned, requestId: item.requestId, awaiting, ...target
                   });
                   diagnostics?.mark({ run_parked: parked });
                 };
@@ -279,6 +288,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                 throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
                   (actual || "no verified window") + ". No inference sent. Use /magpie context default.", 422, "context_budget_unavailable");
               }
+            }
+            if (history?.resume) {
+              recovery.resumed = true;
+              diagnostics?.mark({ history_resumed: true });
             }
             const sendPayload = await preparePayload([
                 { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
@@ -333,6 +346,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     }
   } finally {
     // Cleanup must not replace the last failed operation in the diagnostic.
+    if (history && done && returned && nativeId) history.completed = { nativeId, task: sessionId };
     cleaning = true;
     signal?.removeEventListener("abort", abort);
     if (opened && !parked) {

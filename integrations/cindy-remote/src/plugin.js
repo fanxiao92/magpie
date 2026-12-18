@@ -111,7 +111,10 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
               const wanted = row => row.id === body.model || row.legacyId === body.model
               const route = (await catalog(backend, false, signal, diagnostic, wanted)).find(wanted)
               if (!route) throw Object.assign(diagnosticError("model_unavailable"), { status: 404 })
-              return await chatResponse(body, route, backend, signal, diagnostic)
+              const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+              const session = headers.get("x-magpie-session")
+              const sessionKey = session && session.length <= 256 ? [session, headers.get("x-magpie-subagent")] : undefined
+              return await chatResponse(body, route, backend, signal, diagnostic, sessionKey)
             } catch (error) { return errorResponse(error, false, diagnostic) }
           },
         }

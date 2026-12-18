@@ -1,3 +1,4 @@
+import { createHistory } from "./session-history.js"
 import { checkRebuild } from "./rebuild.js"
 import { createMetadataCache } from "./metadata.js"
 import { createContinuations, continuationKey, transcriptKey } from "./continuations.js"
@@ -25,7 +26,7 @@ export async function createBackend(config, { directory, share, shareRegion }) {
 export function shareBackend({ bridge, account, region, share, list = receivedShares, connect = connectShare }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
   const session = signal => list(account, null, { region, signal })
-  const cache = createMetadataCache(), parked = createContinuations()
+  const cache = createMetadataCache(), parked = createContinuations(), sessions = createHistory()
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async () => {
@@ -61,7 +62,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
       const current = await session(signal)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
-      if (!row) { revision++; cache.clear(); parked.clear(); throw diagnosticError("authorization_revoked") }
+      if (!row) { revision++; cache.clear(); parked.clear(); sessions.clear(); throw diagnosticError("authorization_revoked") }
       diagnostics?.stage("share_connect")
       const connection = await connect(account, current, row, { signal, shared: true })
       let retained = false
@@ -76,7 +77,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
         const transcript = request.transcript
         let continuation
         if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
-          const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools]
+          const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
           const assistant = transcript.at(-2), result = transcript.at(-1)
           const call = assistant?.tool_calls?.[0]
           const state = result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
@@ -89,16 +90,49 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
             return retained
           } }
         }
-        request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
-        yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
-          prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-          signal, diagnostics, recovery, caps, continuation, applicationId: "magpie-cindy-remote" })
+        const key = request.sessionKey && continuation && transcriptKey([request.sessionKey, keyOf(row),
+          route.legacyId, selected.contextWindowBudget, thinking, request.instructions, request.tools])
+        diagnostics?.mark({ session_scoped: !!key })
+        const binding = sessions.take(key, transcript)
+        let history = binding ? {task:binding.task, resume:binding.nativeId} : {}
+        const run = prompt => askCindyShare(connection, { providerId: row.providerId, model: route.model,
+          agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
+          prompt, instructions: request.instructions, tools: request.tools, ...thinking,
+          signal, diagnostics, recovery, caps, continuation, history, applicationId: "magpie-cindy-remote" })
+        const rebuild = async () => {
+          request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
+        }
+        request.rebuildTokens = undefined
+        request.saveSession = undefined
+        if (binding) {
+          try {
+            yield* run(transcript.at(-1).text)
+          } catch (error) {
+            // No second paid operation, even if the send receipt was lost.
+            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || error.status === 422) throw error
+            diagnostics?.mark({history_fallback:true})
+            history = {}
+            delete recovery.nextGroupSwitchToken
+            await rebuild()
+            yield* run(request.prompt)
+          }
+        } else {
+          if (!continuation?.state) await rebuild()
+          yield* run(request.prompt)
+        }
+        if (key && history.completed && !signal?.aborted) {
+          request.saveSession = text => {
+            const cached = sessions.save(key, transcript, text, history.completed)
+            diagnostics?.mark({history_cached:cached})
+            if (cached) request.rebuildTokens = undefined
+          }
+        }
       } catch (error) {
         if (!signal?.aborted) { cache.invalidate(keyOf(row)); revision++ }
         throw error
       } finally { if (!retained) connection.close() }
     },
-    close: () => { parked.clear(); cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { parked.clear(); sessions.clear(); cache.clear(); closeSharedConnections(account); bridge.close() },
   }
 }
 

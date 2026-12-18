@@ -1,0 +1,93 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { createHistory } from "../src/session-history.js"
+import { shareBackend } from "../src/backend.js"
+import { chatResponse } from "../src/chat.js"
+
+async function fixture(t, mismatch = false) {
+  const opens = [], sends = [], runs = new Map()
+  const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
+  const backend = shareBackend({
+    bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
+    connect:async()=>({close(){}, async invoke(channel,[op]) {
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow:272000}]}}]}
+      if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
+        localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
+      if (op.op === "open") {
+        const payload = op.payload.json
+        opens.push(payload)
+        const id = (!mismatch && payload.options.resumeSessionId) || "native-" + opens.length
+        runs.set(op.runId, [{t:"started",handle:{id}}])
+      }
+      if (op.op === "call" && op.method === "send") {
+        sends.push(op.payload.json[0].content[0].text)
+        runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
+          {t:"event",event:{type:"done",data:{result:"answer-" + sends.length}}})
+      }
+      if (op.op === "poll") {
+        const {runId,cursor} = op.runs[0]
+        const frames = runs.get(runId).splice(0)
+        assert.ok(frames.length, "unexpected poll without pending events")
+        const data = Buffer.from(frames.map(frame => JSON.stringify(frame)+"\n").join(""))
+        return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+      }
+      return {}
+    }})
+  })
+  t.after(()=>backend.close())
+  const [route] = await backend.catalog()
+  const messages = [{role:"user",content:"first input"}]
+  async function ask(session) {
+    const res = await chatResponse({model:route.id,messages},route,backend,undefined,undefined,session)
+    const data = await res.json()
+    assert.equal(res.status,200,data.error?.message)
+    return data.choices[0].message
+  }
+  const first = await ask("stable-id")
+  assert.equal(first.content,"answer-1")
+  messages.push(first,{role:"user",content:"second input"})
+  return {ask,opens,sends,messages}
+}
+
+test("a completed native Pi session reopens with the same task identity and only the new user input",async t=>{
+  const {ask,opens,sends} = await fixture(t)
+  assert.equal((await ask("stable-id")).content,"answer-2")
+  assert.equal(opens.length,2)
+  assert.ok(opens[0].sessionId)
+  assert.equal(opens[1].sessionId,opens[0].sessionId)
+  assert.equal(opens[1].options.resumeSessionId,"native-1")
+  assert.deepEqual(sends,["first input","second input"])
+})
+
+for (const mismatch of [false,true]) {
+  test(mismatch ? "a changed native handle rebuilds before sending once" : "identical history from another client session never claims a native handle",async t=>{
+    const {ask,opens,sends} = await fixture(t,mismatch)
+    assert.equal((await ask(mismatch ? "stable-id" : "other-id")).content,"answer-2")
+    if (mismatch) assert.equal(opens[1].options.resumeSessionId,"native-1")
+    else {
+      assert.equal(opens[1].options.resumeSessionId,undefined)
+      assert.notEqual(opens[1].sessionId,opens[0].sessionId)
+    }
+    assert.equal(sends.length,2)
+    for (const part of ["first input","answer-1","second input"]) assert.ok(sends[1].includes(part),part)
+  })
+}
+
+test("edited history wins over the previous binding",async t=>{
+  const {ask,opens,messages,sends}=await fixture(t)
+  messages[0].content="edited"
+  await ask("stable-id")
+  assert.equal(opens[1].options.resumeSessionId,undefined)
+  assert.ok(sends[1].includes("edited") && !sends[1].includes("first input"))
+})
+
+test("the single-use binding stores only identifiers, digest and expiration metadata", () => {
+  const store = createHistory()
+  const prefix = [{role:"user", text:"private input"}, {role:"tool", text:"private output"}]
+  const next = [...prefix,{role:"assistant",text:"private reply"},{role:"user",text:"next"}]
+  store.save("key",prefix,"private reply",{task:"t",nativeId:"n",extra:prefix})
+  const binding = store.take("key",next)
+  assert.deepEqual(Object.keys(binding).sort(),["digest","expires","nativeId","task","timer"])
+  assert.match(binding.digest,/^[a-f0-9]{64}$/)
+  assert.equal(store.take("key",next), undefined)
+})

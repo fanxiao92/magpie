@@ -56,10 +56,7 @@ export function readChat(body, capture) {
   }
   if (pending.size || !transcript.length || !["user", "tool"].includes(transcript.at(-1).role)) fail("The conversation must end with a user message or completed tool results")
   capture?.(transcript)
-  const hasToolHistory = transcript.some(row => row.role === "tool")
-  const prompt = transcript.length === 1 ? transcript[0].text : (hasToolHistory
-    ? "Continue this conversation using the supplied tool results. Earlier tool_calls were already executed by the client; do not repeat completed actions. Tool paths belong to the client's working directory.\n"
-    : "Continue this conversation. Reply to the last user message:\n") + JSON.stringify(transcript)
+  const prompt = renderHistory(transcript)
   const effort = body.reasoning_effort
   if (effort !== undefined && !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) fail("Unsupported reasoning_effort")
   return { prompt, instructions: instructions.join("\n\n"), ...(tools.length ? { tools } : {}), ...(effort !== undefined ? { effort } : {}) }
@@ -168,12 +165,13 @@ async function* completionDeltas(events, tools = [], diagnostics, result) {
 
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
-export async function chatResponse(body, route, backend, signal, diagnostics) {
+export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey) {
   if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
   let transcript
   const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
   const request = { ...parsed, ...thinkingForModel(route, effort) }
-  if (backend.continuations && request.tools?.length) request.transcript = transcript
+  if (sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
+  if (request.sessionKey || (backend.continuations && request.tools?.length)) request.transcript = transcript
   const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
   const ctl = new AbortController()
@@ -193,6 +191,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
+      if (!toolCalls) request.saveSession?.(text)
       diagnostics?.complete()
       return Response.json({ ...base, ...hint(), ...result, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
@@ -203,6 +202,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
   try { first = await iterator.next() }
   catch (error) { return errorResponse(error, true, diagnostics) }
   let step = first, initial = true, ended = false, finishReason = "stop"
+  let answer = ""
   const sse = value => encoder.encode("data: " + JSON.stringify(value) + "\n\n")
   const chunk = (delta, finish_reason = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })
   const stream = new ReadableStream({
@@ -211,12 +211,14 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
       try {
         if (initial) { initial = false; controller.enqueue(sse(chunk({ role: "assistant" }))); return }
         if (!step.done) {
+          if (request.sessionKey && step.value.content) answer += step.value.content
           if (step.value.tool_calls) finishReason = "tool_calls"
           controller.enqueue(sse(chunk(step.value)))
           step = await iterator.next()
           return
         }
         ended = true
+        if (finishReason === "stop") request.saveSession?.(answer)
         diagnostics?.complete()
         controller.enqueue(sse({ ...chunk({}, finishReason), ...hint(), ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
@@ -230,4 +232,11 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
     async cancel() { ended = true; diagnostics?.cancel(); ctl.abort(); await iterator.return?.() },
   })
   return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" } })
+}
+
+export function renderHistory(transcript) {
+  const hasToolHistory = transcript.some(row => row.role === "tool")
+  return transcript.length === 1 ? transcript[0].text : (hasToolHistory
+    ? "Continue this conversation using the supplied tool results. Earlier tool_calls were already executed by the client; do not repeat completed actions. Tool paths belong to the client's working directory.\n"
+    : "Continue this conversation. Reply to the last user message:\n") + JSON.stringify(transcript)
 }

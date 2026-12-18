@@ -35,3 +35,5 @@ The agent maps explicit context overflow to a sanitized client error.
 Normalize native errorStatus, usage limits and structured context errors without forwarding remote messages.
 
 Open, send and reply payloads above 64 KiB use lossless gzip uploads following Cindy runClient.ts. The operation references the upload only after all chunks are acknowledged.
+
+Native session recovery validates handles and preserves task identity across tool handoffs.
