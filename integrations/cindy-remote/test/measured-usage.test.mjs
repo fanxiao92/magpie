@@ -9,13 +9,15 @@ const previous = { inputTokens: 3143, outputTokens: 23 }
 async function reply(stream, tool, receipt) {
   const body = { model: "test", messages: [{ role: "user", content: "test" }], stream,
     tools: [{ type: "function", function: { name: "read" } }] }
-  const backend = { async *stream() {
+  const backend = { async *stream(route, request) {
+    request.rebuildTokens = 3456
     yield { type: "account_usage", data: { usage: previous } }
     yield { type: "account_usage", data: { usage: { receipts: [previous, receipt], inputTokens: 99999 } } }
     if (tool) yield { type: "client-tool-call", data: { id: "call", name: "read", arguments: {} } }
     else yield { type: "done", data: { result: "ok" } }
   } }
   const res = await chatResponse(body, {}, backend)
+  assert.equal(res.headers.get("X-Cindy-Rebuild-Tokens"), "3456")
   if (!stream) return res.json()
   const chunks = (await res.text()).split("\n").filter(x => x.startsWith("data: {")).map(x => JSON.parse(x.slice(6)))
   assert.ok(chunks.slice(0,-1).every(c => !c.usage))

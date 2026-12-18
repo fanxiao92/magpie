@@ -183,6 +183,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
     { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
   const hint = () => request.rebuildTokens ? { cindy_rebuild_tokens: request.rebuildTokens } : {}
+  const headers = () => request.rebuildTokens ? { "X-Cindy-Rebuild-Tokens": String(request.rebuildTokens) } : {}
   const result = {}
   if (!body.stream) {
     let text = "", toolCalls
@@ -194,7 +195,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
       if (!toolCalls) request.saveSession?.(text)
       diagnostics?.complete()
       return Response.json({ ...base, ...hint(), ...result, object: "chat.completion", choices: [{ index: 0,
-        message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
+        message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] }, { headers: headers() })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
   const iterator = completionDeltas(events, request.tools, diagnostics, result)[Symbol.asyncIterator]()
@@ -231,7 +232,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     },
     async cancel() { ended = true; diagnostics?.cancel(); ctl.abort(); await iterator.return?.() },
   })
-  return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" } })
+  return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", ...headers() } })
 }
 
 export function renderHistory(transcript) {
