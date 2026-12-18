@@ -3,13 +3,13 @@ import assert from "node:assert/strict"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
 
-function fixture(mode) {
+function fixture(mode, tool = "read") {
   const ops = [], share = { shareId: "share", status: "active", providerId: "p", hostDeviceId: "host", owner: {displayName:"yan"} }
   const requestId = "00000000-0000-0000-0000-000000000001"
   const request = { type:"http", method:"POST", path:"/mcp/pi_client", headers:[],
-    body: Buffer.from(JSON.stringify({id:42,method:"tools/call",params:{name:"read",arguments:{path:"demo"}}})).toString("base64") }
+    body: Buffer.from(JSON.stringify({id:42,method:"tools/call",params:{name:tool,arguments:{path:"demo"}}})).toString("base64") }
   const permission = {type:"interaction",request:{kind:"permission",requestId:"inner-id",toolUseId:"inner-id",
-    toolName:"mcp__pi_client__read",input:{path:"demo"}}}
+    toolName:"mcp__pi_client__" + tool,input:{path:"demo"}}}
   if(mode==="invalid") permission.request.toolUseId="other"
   let polls = 0, send, checks = 0, resumeCursor
   const api = {ops,share, get checks(){return checks}}
@@ -23,6 +23,11 @@ function fixture(mode) {
       if (op.op==="reply" && (api.fail || (mode==="lost" && op.payload.json.type==="http"))) throw Object.assign(Error(),{code:"INVOKE_TIMEOUT"})
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0]
+        if (op.runs[0].hold) {
+          if (api.holdResult) return api.holdResult(runId, cursor)
+          // Simulate an unread tail. Hold reads must not consume these bytes.
+          return {runs:[{runId,from:cursor,cursor:cursor+3,data:Buffer.from("abc").toString("base64")}]}
+        }
         if (polls>=5) throw Error("unexpected poll")
         if (!cursor && polls) return {runs:[{runId,missing:true,cursor:0}]}
         if (mode && (polls===2 || (mode==="parallel" && polls===3))) {
@@ -55,12 +60,12 @@ function fixture(mode) {
   return Object.assign(api,{backend,count:name=>ops.filter(o=>o.op===name).length})
 }
 
-async function start(t,mode) {
-  const f=fixture(mode)
+async function start(t,mode,tool = "read") {
+  const f=fixture(mode,tool)
   t.after(()=>f.backend.close())
   const [route]=await f.backend.catalog()
   const messages=[{role:"user",content:"test"}]
-  const body={model:route.id,messages,tools:[{type:"function",function:{name:"read",parameters:{type:"object"}}}]}
+  const body={model:route.id,messages,tools:[{type:"function",function:{name:tool,parameters:{type:"object"}}}]}
   const ask=async()=> (await chatResponse(body,route,f.backend)).json()
   const first=await ask()
   const message=first.choices[0].message
@@ -162,3 +167,58 @@ test("nonterminal progress before the expected reply is valid",async t=>{
   assert.match(reply.choices?.[0].message.content,/finished/)
   assert.equal(f.count("reply"),2)
 })
+
+for (const [tool, mode, waitMs] of [
+  ["bash", undefined, 649_938], ["bash", "permission", 708_532],
+  ["batch", undefined, 660_000], ["codemode", "permission", 900_000],
+]) {
+  test(tool + " returns its result to the original run after " + waitMs + "ms", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const f = await start(t, mode, tool)
+    const original = f.ops.find(op => op.op === "open").runId
+    for (let elapsed = 0; elapsed < waitMs; elapsed += 60_000) {
+      t.mock.timers.tick(Math.min(60_000, waitMs - elapsed))
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.equal(f.count("close"), 0)
+    assert.equal(f.count("reply"), 0)
+    const holds = f.ops.filter(op => op.op === "poll" && op.runs[0].hold)
+    assert.equal(holds.length, Math.floor(waitMs / 60_000))
+    const cursor = holds[0].runs[0].cursor
+    assert.ok(cursor > 0)
+    for (const op of holds) {
+      assert.equal(op.waitMs, 0)
+      assert.deepEqual(op.runs, [{runId:original, cursor, hold:true}])
+    }
+    assert.equal((await f.ask()).choices[0].message.content, "finished")
+    assert.equal(f.count("open"), 1)
+    assert.equal(f.count("call"), 1)
+    assert.equal(f.count("close"), 1)
+    const replies = f.ops.filter(op => op.op === "reply")
+    assert.equal(replies.length, mode ? 2 : 1)
+    assert.ok(replies.every(op => op.runId === original))
+    const payload = replies.at(-1).payload.json
+    assert.equal(JSON.parse(Buffer.from(payload.body, "base64")).result.content[0].text, "local answer")
+    const reads = f.ops.filter(op => op.op === "poll" && !op.runs[0].hold)
+    assert.equal(reads[2].runs[0].cursor, cursor)
+  })
+}
+
+for (const reason of ["revoked", "missing", "done"]) {
+  test("long tool releases once on " + reason + " without acknowledging a pending permission", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const f = await start(t, "permission", "bash")
+    if (reason === "revoked") f.share.status = "paused"
+    else f.original.holdResult = (runId, cursor) => ({runs:[{runId, cursor, [reason]:true}]})
+    t.mock.timers.tick(60_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.count("close"), 1)
+    t.mock.timers.tick(1_200_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.count("close"), 1)
+    assert.equal(f.count("reply"), 0)
+    assert.equal(f.count("call"), 1)
+    assert.equal(f.count("open"), 1)
+    assert.equal(f.ops.filter(op => op.op === "poll" && op.runs[0].hold).length, reason === "revoked" ? 0 : 1)
+  })
+}

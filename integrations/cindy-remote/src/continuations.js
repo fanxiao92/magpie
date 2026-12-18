@@ -4,6 +4,10 @@ export const transcriptKey = transcript => createHash("sha256").update(JSON.stri
 export const continuationKey = (scope, prefixHash, call, text) =>
   transcriptKey([scope, prefixHash, call.id, call.name, call.arguments, text])
 
+const longReplyMs = 20 * 60_000
+const shortReplyMs = 90_000
+const holdIntervalMs = 60_000
+
 // Each backend owns its pending tool replies. A successful take transfers
 // cleanup responsibility to the new request before it can perform any I/O.
 export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout,
@@ -21,7 +25,7 @@ export function createContinuations({ now = () => performance.now(), schedule = 
   return {
     park(id, fingerprint, state, cleanup, hold) {
       if (!id || !fingerprint || !state || typeof cleanup !== "function" || parked.has(id)) return false
-      const replyTimeoutMs = hold ? 600_000 : 90_000
+      const replyTimeoutMs = hold ? longReplyMs : shortReplyMs
       const entry = { fingerprint, state, cleanup, expires: now() + replyTimeoutMs }
       entry.timer = schedule(() => remove(id, entry, true), replyTimeoutMs)
       entry.timer.unref?.()
@@ -31,15 +35,24 @@ export function createContinuations({ now = () => performance.now(), schedule = 
         entry.controller = new AbortController()
         // The host drops unread runs after three minutes. A failed heartbeat
         // is not proof of a lost run; never reply, reopen or move the cursor.
-        const arm = () => {
-          if (parked.get(id) !== entry || now() + 60_000 >= entry.expires) return
+        let retryAvailable = true
+        const arm = (delay = holdIntervalMs) => {
+          if (parked.get(id) !== entry || now() + delay >= entry.expires) return
           entry.pulse = schedule(async () => {
             if (parked.get(id) !== entry || now() >= entry.expires) return
             try {
               if (await hold(state, entry.controller.signal) === false) return remove(id, entry, true)
-            } catch {}
+              retryAvailable = true
+            } catch {
+              // Leave room for another read before the host expires the run.
+              // Only one early retry per outage, never overlapping a hold.
+              if (retryAvailable) {
+                retryAvailable = false
+                return arm(15_000)
+              }
+            }
             arm()
-          }, 60_000)
+          }, delay)
           entry.pulse.unref?.()
         }
         arm()

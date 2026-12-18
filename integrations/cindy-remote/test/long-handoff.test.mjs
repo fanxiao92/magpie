@@ -22,7 +22,7 @@ function fixture() {
     }
     time = end
   }
-  return { park, store, advance, closed }
+  return { park, store, advance, closed, stall(ms) { time += ms } }
 }
 
 test("a long Bash survives 353s, including one transient heartbeat failure, without consuming the tail", async () => {
@@ -35,7 +35,7 @@ test("a long Bash survives 353s, including one transient heartbeat failure, with
   await advance(353_000)
   assert.deepEqual(store.take("bash", "exact"), { id: "bash", cursor: 18 })
   await advance(600_000)
-  assert.deepEqual(offsets, [18,18,18,18,18])
+  assert.deepEqual(offsets, [18,18,18,18,18,18])
   assert.deepEqual(closed, [])
 })
 
@@ -48,7 +48,10 @@ test("a lost run is dropped immediately, other parked tools retain bounded deadl
   assert.deepEqual(closed, ["gone"])
   await advance(30_000)
   assert.deepEqual(closed, ["gone", "short"])
-  await advance(510_000)
+  await advance(1_109_999)
+  assert.deepEqual(closed, ["gone", "short"])
+  await advance(1)
+  assert.deepEqual(closed, ["gone", "short", "long"])
   store.clear()
   assert.deepEqual(closed, ["gone", "short", "long"])
 })
@@ -73,4 +76,52 @@ test("24 simultaneous tool waits fit without eviction and the next evicts the ol
   assert.deepEqual(closed, [])
   park(25)
   assert.deepEqual(closed, [1])
+})
+
+for (const waitMs of [600_000, 649_938, 708_532, 1_199_999]) {
+  test("a matching long tool resumes exactly once after " + waitMs + "ms", async () => {
+    const { park, store, advance, closed } = fixture()
+    const cursors = []
+    park("long", state => { cursors.push(state.cursor); return true })
+    await advance(waitMs)
+    assert.deepEqual(store.take("long", "exact"), { id: "long", cursor: 18 })
+    assert.equal(store.take("long", "exact"), undefined)
+    const before = cursors.length
+    assert.equal(before, Math.floor(waitMs / 60_000))
+    assert.ok(cursors.every(cursor => cursor === 18))
+    await advance(1_200_000)
+    assert.equal(cursors.length, before)
+    assert.deepEqual(closed, [])
+  })
+}
+
+test("the twenty-minute limit holds even if expiry callbacks are delayed", () => {
+  const { park, store, stall, closed } = fixture()
+  park("long", () => true)
+  stall(1_200_000)
+  assert.equal(store.take("long", "exact"), undefined)
+  store.clear()
+  assert.deepEqual(closed, ["long"])
+})
+
+test("a transient hold failure gets one early read per outage and cannot extend the deadline", async () => {
+  const { park, store, advance, closed } = fixture()
+  let attempts = 0
+  park("long", () => {
+    attempts++
+    if (attempts !== 3) throw Error("connection lost")
+  })
+  await advance(60_000)
+  assert.equal(attempts, 1)
+  await advance(15_000)
+  assert.equal(attempts, 2)
+  await advance(59_999)
+  assert.equal(attempts, 2)
+  await advance(1)
+  assert.equal(attempts, 3)
+  await advance(75_000)
+  assert.equal(attempts, 5)
+  await advance(990_000)
+  assert.deepEqual(closed, ["long"])
+  assert.equal(store.take("long", "exact"), undefined)
 })
