@@ -210,6 +210,8 @@ If the regular Astra rebuild exceeds the selected input window, the gateway trie
 
 Cindy Remote recognizes Pi's standalone two-message summarization request by its exact system instruction, with no tools. It keeps that request out of the foreground native session map. Pi 1.10 may need both a history checkpoint and a checkpoint for the start of an unfinished turn. A remote compaction boundary reports usage and does not supply the local checkpoint text. Both Pi steps remain available.
 
+If Pi's own summary input exceeds the Astra window, the bridge also checks the serialized conversation inside the summary. It can abbreviate tool labels and reuse exact tool output from that same text. Prior checkpoints, custom instructions and the requested summary format remain intact. The bridge counts the full candidate including instructions before sending it once. If it still does not fit, it returns a local context error. Choose a larger window for that summary. Lowering the output target cannot make the input smaller.
+
 Optional plugin settings can be merged into the existing package options alongside the current profile and share.
 
 - **summaryEffort** defaults to **medium**. Choose **inherit** to use the foreground setting, or a ceiling from minimal, low, medium, high, xhigh, max and ultra. The bridge picks the highest supported level at or below the ceiling and the requested level. If no such level exists it keeps the original. Disabled reasoning stays disabled.

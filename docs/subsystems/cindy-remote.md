@@ -102,6 +102,8 @@ For an over-limit Astra rebuild with tool history, [branch rendering](../../inte
 
 ### Pi checkpoint generation
 
+The standalone Pi summarizer sends one serialized conversation with no structured tool records. On Astra overflow, [rebuild](../../integrations/cindy-remote/src/rebuild.js) also checks the initial, update and unfinished-turn forms recognized by [summary policy](../../integrations/cindy-remote/src/summary.js). Only the transcript region can use shorter tool labels and exact references to tool output. The previous checkpoint and instruction suffix remain byte-for-byte intact. The bridge counts prompt and instructions again and rejects a remaining overflow before opening a run. A summary never claims the foreground handle or inherits branch continuation instructions.
+
 [Summary policy](../../integrations/cindy-remote/src/summary.js) scopes the [optional summary settings](../../integrations/cindy-remote/README.md#pi-summary-settings) to Pi's exact standalone summarization request. It lowers effort only within the advertised choices, assigns a smaller output target to split-turn prefixes, and keeps both requests separate from resumable foreground history. The complete response and actual usage survive even when the model exceeds its target. A remote context watermark cannot replace Pi's local checkpoint. [Summary tests](../../integrations/cindy-remote/test/summary.test.mjs) cover routing, configuration, normal turns, measurement, JSON and SSE.
 
 ### Streaming read cadence

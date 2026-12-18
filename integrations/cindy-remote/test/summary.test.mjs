@@ -1,6 +1,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createPlugin } from "../src/plugin.js"
+import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
+import { checkRebuild } from "../src/rebuild.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 
 const system = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
@@ -109,4 +111,111 @@ test("summary classification survives retry without accepting arbitrary strings 
   assert.equal(row.summary_target_tokens,700)
   assert.equal(row.summary_output_tokens,undefined)
   assert.equal(row.summary_over_target,undefined)
+})
+
+const count = text => countTokens(text, { disallowedSpecial:new Set() })
+const size = req => count(req.instructions) + count(req.prompt)
+const normalEnd = "\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary."
+const updateEnd = "\n</conversation>\n\n<previous-summary>\nkeep this previous checkpoint\n</previous-summary>\n\n" +
+  "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags."
+const partialEnd = "\n\n# Instructions\nThe messages above are earlier context from an ongoing conversation. Later messages are stored separately."
+const focus = "\n\nAdditional focus: keep outstanding work and approval limits"
+const latest = "[User]: Keep my new request. Do not submit. |#|:copy 1\n\n[Assistant]: pending"
+const shared = Array.from({length:85},(_,i) => "中文 🙂 output " + i + " <|endoftext|>\r\n").join("")
+function conversation(log = shared) {
+  return ["[User]: first", '[Assistant tool calls]: bash(command="read only")',
+    "[Tool result]: first label\n" + log + "unique A", '[Assistant tool calls]: bash(command="read also")',
+    "[Tool result]: second label\n" + log + "unique B", latest].join("\n\n")
+}
+
+function restoreSummary(prompt, start, end) {
+  assert.ok(prompt.startsWith(start) && prompt.endsWith(end))
+  const body = prompt.slice(start.length, -end.length)
+  const [legend, ...parts] = body.split("\n")
+  assert.doesNotMatch(legend, /continue this conversation/i)
+  const refs = new Map()
+  const restored = parts.join("\n")
+    .replace(/(\|#\d*\|):begin (\d+)\n([\s\S]*?)\1:end \2\n/g, (_, tag, id, value) => {
+      refs.set(tag + id, value)
+      return value
+    })
+    .replace(/(\|#\d*\|):copy (\d+)\n/g, (match, tag, id) => refs.get(tag + id) ?? match)
+  return legend.startsWith("[C]: means") ? restored.replaceAll("[C]: ", "[Assistant tool calls]: ").replaceAll("[T]: ", "[Tool result]: ") : restored
+}
+
+for (const [kind,start,tail] of [
+  ["initial","<conversation>\n",normalEnd], ["update","<conversation>\n",updateEnd], ["turn prefix","# Conversation\n",partialEnd]
+]) test("over-limit Pi " + kind + " keeps all serialized records and the instruction suffix",async()=>{
+  const original = conversation(), end = tail + focus
+  const {request} = await ask({text:start + original + end})
+  assert.equal(request.transcript,undefined)
+  assert.equal(request.sessionKey,undefined)
+  const before = structuredClone(request), marks = {}
+  const route = {...model,context:size(request)-586}
+  const result = await checkRebuild(route,request,undefined,{mark:v=>Object.assign(marks,v)})
+  assert.ok(result <= route.context)
+  assert.equal(result,size(request))
+  assert.equal(request.instructions,before.instructions)
+  assert.equal(restoreSummary(request.prompt,start,end),original)
+  assert.ok(request.prompt.includes(latest))
+  assert.equal(marks.rebuild_saved_tokens,size(before)-result)
+  assert.equal(marks.prompt_bytes,Buffer.byteLength(request.prompt))
+  const once = structuredClone(request)
+  assert.equal(await checkRebuild(route,request),result)
+  assert.deepEqual(request,once)
+})
+
+test("many distinct Pi tool records can fit from shorter labels without omitting any result",async()=>{
+  const original = Array.from({length:190},(_,i) => '[Assistant tool calls]: read(n=' + i + ')\n\n[Tool result]: unique ' + i).join("\n\n")
+  const start = "<conversation>\n"
+  const {request} = await ask({text:start+original+normalEnd})
+  const route = {...model,context:size(request)-586}
+  assert.ok(await checkRebuild(route,request) <= route.context)
+  assert.equal(restoreSummary(request.prompt,start,normalEnd),original)
+})
+
+test("in-window, unrecognized, parked and irreducible prompts are never rewritten",async()=>{
+  const text = "<conversation>\n"+conversation()+normalEnd
+  const {request} = await ask({text}), before = structuredClone(request)
+  await checkRebuild({...model,context:size(request)},request)
+  await checkRebuild({...model,context:1},request,{state:{}})
+  assert.deepEqual(request,before)
+  for (const [input,limit] of [[request,1],[(await ask({text,instructions:"ordinary"})).request,0],
+      [(await ask({text:text.replace(normalEnd,"\n</conversation>\n\nunknown")})).request,0],
+      [(await ask({text:text.replace(normalEnd,"")})).request,0],
+      [(await ask({text:"<conversation>\n[User]: "+shared+shared+normalEnd})).request,0]]) {
+    const original = structuredClone(input)
+    await assert.rejects(checkRebuild({...model,context:limit||size(input)-10},input),
+      {code:"context_length_exceeded",status:400})
+    assert.deepEqual(input,original)
+  }
+})
+
+test("collision with a literal short label still permits exact inline copies", async () => {
+  const start = "<conversation>\n"
+  const body = ["[User]: [C]: keep literal [T]: and |#|:copy 1",
+    "[Tool result]: left: "+shared.replaceAll("\r\n"," ")+" X",
+    "[Tool result]: right: "+shared.replaceAll("\r\n"," ")+" Y",
+    latest].join("\n\n")
+  const suffix = updateEnd + focus + "\n\n[Tool result]: " + shared
+  const {request} = await ask({text:start+body+suffix})
+  const route = {...model,context:size(request)-586}
+  assert.ok(await checkRebuild(route, request) <= route.context)
+  assert.equal(restoreSummary(request.prompt,start,suffix),body)
+})
+
+test("a 272586 token checkpoint fits a 272000 token route with no lost records",async()=>{
+  const start = "<conversation>\n"
+  const records = Array.from({length:300},(_,i) => "[Assistant tool calls]: read(n=" + i +
+    ")\n\n[Tool result]: unique " + i + " item".repeat(870) + " end " + i).join("\n\n")
+  const body = records + "\n\n" + latest
+  const {request} = await ask({text:start+body+normalEnd})
+  const original = body + " more".repeat(272586-size(request))
+  request.prompt = start+original+normalEnd
+  assert.equal(size(request),272586)
+  const route = {...model,context:272000}
+  const result = await checkRebuild(route,request)
+  assert.ok(result <= route.context)
+  assert.equal(result,size(request))
+  assert.equal(restoreSummary(request.prompt,start,normalEnd),original)
 })

@@ -128,3 +128,39 @@ test("/tree on the same session sends only the selected branch once, then resume
   assert.equal(sends.length,3)
   assert.equal(sends[2],"next step")
 })
+
+test("Pi summary overflow uses one fresh send or rejects before opening, without displacing the foreground session",async t=>{
+  const {backend,route,opens,sends,ask} = await fixture(t,false,3100)
+  const system = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
+  async function summarize(output) {
+    const messages = [{role:"system",content:system},{role:"user",content:"<conversation>\n[User]: first\n\n" +
+      "[Assistant tool calls]: read(n=1)\n\n[Tool result]: " + output +
+      "\n\n[Assistant tool calls]: read(n=2)\n\n[Tool result]: " + output +
+      "\n\n[User]: do not commit\n</conversation>\n\nThe messages above are a conversation to summarize."}]
+    const records = [], diagnostics = createDiagnostics({write:line=>records.push(line)})
+    const res = await chatResponse({model:route.id,messages},route,backend,undefined,diagnostics,"stable-id")
+    const data = await res.json()
+    assert.ok(!JSON.stringify(records).includes("do not commit"))
+    return {res,data,marks:diagnostics.complete()}
+  }
+  const fit = await summarize(" 12345".repeat(900))
+  assert.equal(fit.res.status,200,fit.data.error?.message)
+  assert.equal(fit.marks.pi_summary,true)
+  assert.equal(fit.marks.session_scoped,false)
+  assert.ok(fit.marks.rebuild_saved_tokens > 0)
+  assert.equal(opens[1].options.resumeSessionId,undefined)
+  assert.match(sends[1],/\[User\]: do not commit/)
+  assert.doesNotMatch(sends[1],/Continue this conversation/)
+  const failed = await summarize(" 12345".repeat(3500))
+  assert.equal(failed.res.status,400)
+  assert.equal(failed.data.error.code,"context_length_exceeded")
+  assert.match(failed.data.error.message,/summary input/i)
+  assert.doesNotMatch(failed.data.error.message,/Compact the conversation/)
+  assert.equal(opens.length,2)
+  assert.equal(sends.length,2)
+  await ask("stable-id")
+  assert.equal(opens[2].options.resumeSessionId,"native-1")
+  assert.equal(sends[2],"second input")
+})
