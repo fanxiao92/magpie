@@ -1,3 +1,4 @@
+import { withRemoteContext } from "./remote-context.js"
 import { gatewayURL, DEFAULT_URL, fetchCatalog } from "./catalog.js"
 import { credentialScope } from "./storage.js"
 import { profileStream } from "./profile.js"
@@ -59,7 +60,7 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
   }
   function stream(method, model, context, options) {
     const start = given => streams[method](model, contextFor(model, context), given)
-    const run = given => model.id.startsWith("cindy-remote/") ? start(withSession(model, given)) : start(given)
+    const run = given => model.id.startsWith("cindy-remote/") ? withRemoteContext(start, withSession(model, given)) : start(given)
     return profileLog && model.id.startsWith("cindy-remote/")
       ? profileStream(run, options, { write: profileLog, model: model.id, messageCount: context.messages?.length || 0,
         toolCount: context.tools?.length || 0, turnStartedAt: getTurnStartedAt?.() }) : run(options)

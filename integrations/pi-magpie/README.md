@@ -24,8 +24,12 @@ pi
 ## 日常管理
 
 - `/magpie status`：网关地址、登录状态、模型数、支持工具的模型数，以及连接失败原因。
+- `/magpie usage`：查看当前分支最近一次 Cindy Remote 回报的上下文占用、窗口和远端压缩状态。Pi 本地压缩另行标记，切换模型后不沿用旧状态。
 - `/magpie models`：显示当前模型和文本模式标记；Pi 自带 `/model` 是可搜索的模型选择器。
 - `/magpie refresh`：重新发现模型，加入新模型、移除网关已不提供的模型。
+- `/magpie context`：从网关发布的同一 Cindy Remote 路由中选择本会话窗口，保留思考档位。以 Astra 为例，可直接输入 `/magpie context 436k`、`/magpie context 872k` 或 `/magpie context default`（恢复默认 272K）。其他模型以实际目录为准。
+
+长窗口可能增加费用。Pi 显示的是申请的预算，选择档位本身不发起推理。网关在新远端回合中核验窗口；若无法确认或额度不足，停止该次请求。请用 `/magpie context default` 切回默认后继续。若看不到新档位，先用 `/magpie refresh` 更新目录。
 - `/login magpie`：重新连接、换地址或更换网关 key。
 - `/logout magpie`：使用 Pi 原生退出流程，模型将不再作为已认证模型提供。
 
@@ -61,8 +65,12 @@ npm test --prefix integrations/pi-magpie
 
 ## Cindy Remote 耗时日志
 
+仅对 `cindy-remote/` 模型，插件将 Pi 提供的会话 ID 作为 `X-Magpie-Session` 发给网关，便于网关区分不同对话。显式设置的同名请求头优先；没有有效 ID 时不生成共享默认值。会话标识不代表授权或保证远端上下文可复用。
+
 默认将 Cindy Remote 请求的开始／完成和本机工具耗时写到 Pi agent 目录的 `magpie-profile.jsonl`。其他 Magpie 供应商的请求保持原生路径；设置 `PI_MAGPIE_PROFILE=0` 可关闭日志。更新 package 后在已运行的 Pi 执行 `/reload`。
 
 记录包含 Pi 本轮准备时间 `pi_prepare_ms`、原生 SDK 耗时、HTTP 发起和响应头时间、首个内容时间、受限的字节／数量统计，以及工具类别和耗时。HTTP 请求／响应和 SDK 事件原样交给原生实现，不另写流式解析器，也不添加模型请求或重试。
 
 新版 Cindy 适配器在成功响应 ID 中包含生成的 `cr_...` 诊断编号，Pi 日志据此关联 Magpie 的 `response_id` 与远端日志。仅记录合法的这种诊断编号；不记录对话、答案、工具参数／结果、HTTP 地址／头、账号、会话身份或凭据。日志写入失败不影响生成。首包缺失时字段缺席，不能当成零；HTTP 等待包含网关排队和远端处理，不能直接当作网络耗时。
+
+Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前远端上下文总占用。Pi 直接将其用作 `usage.totalTokens`，即使压缩后变小也不再添加输出量。原始总量单独保留在 `measuredTotalTokens`，输入、输出、缓存和费用分项不变。远端缺少占用值时沿用实际用量，不采用旧版重建估算。插件不拦截输入、主动调用本地压缩或修改 Pi 的压缩阈值。
