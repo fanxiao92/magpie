@@ -60,7 +60,7 @@ export function createPollRecovery({ signal, diagnostics, wait, random = Math.ra
 function modeFor(error, recovery, exposed, signal) {
   if (signal?.aborted || exposed) return undefined
   const failure = classifyFailure(error, false)
-  if (["cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
+  if (["context_length_exceeded", "cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
     "model_unavailable", "capability_unsupported", "protocol_invalid", "text_prefix_changed"].includes(failure.reason)) return undefined
   // O issues this only for a machine-scoped failure with another authorized
   // member. Reopening keeps the task id so O can exclude failed members.

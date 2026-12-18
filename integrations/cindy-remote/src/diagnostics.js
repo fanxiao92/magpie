@@ -7,7 +7,7 @@ const stages = new Set(["accepted", "validation", "authorization", "catalog_look
 const operations = new Set(["caps", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
 const reasons = new Set(["context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
-  "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
+  "usage_limit", "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
   "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
 const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN",

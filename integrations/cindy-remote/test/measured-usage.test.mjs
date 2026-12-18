@@ -36,22 +36,30 @@ test("invalid last receipt cannot reuse earlier usage", async () => {
 })
 
 import { askCindyShare } from "../src/core/cindy-agent.js"
-for (const [message,status] of [["maximum context length is 272000",400],["unknown failure",409]]) {
-  test("sanitized remote failure "+status,async()=>{
-    let sent=false
+for (const [message,status,fields={},attempts=1] of [
+  ["maximum context length is 272000",400],["unknown failure",409],
+  ["structured overflow",400,{reason:"context_length_exceeded"}],
+  ["temporary",409,{errorStatus:503,status:400},2],
+  ["quota",409,{errorStatus:429,usageLimit:true}],
+]) {
+  test("sanitized remote failure "+message,async()=>{
+    let sent=false, opens=0
     const connection={async invoke(_, [op]) {
+      if(op.op==="open"){ opens++; sent=false }
       if(op.op!=="poll") return {}
       const {runId,cursor}=op.runs[0]
-      const frame=sent ? {t:"event",event:{type:"error",data:{message:message+" secret"}}} : {t:"started",handle:{}}
+      const frame=sent ? {t:"event",event:{type:"error",data:{...fields,message:message+" secret"}}} : {t:"started",handle:{}}
       sent=true
       const data=Buffer.from(JSON.stringify(frame)+"\n")
       return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
     }}
     const res=await chatResponse({model:"test",messages:[{role:"user",content:"test"}]}, {}, {
+      recovery:{maxAttempts:2,wait:async()=>{}},
       stream:()=>askCindyShare(connection,{model:"chatgpt/test",providerId:"p",prompt:"hello",
         caps:{agents:[{kind:"pi",available:true}],localApplication:true,virtualWorkspace:true}})
     })
     const {error}=await res.json()
+    assert.equal(opens,attempts)
     assert.equal(res.status,status)
     assert.equal(error.code,status===400?"context_length_exceeded":"remote_turn_incomplete")
     assert.doesNotMatch(error.message,/secret/)
