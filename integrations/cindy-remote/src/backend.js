@@ -89,7 +89,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
             return retained
           } }
         }
-        await checkRebuild(selected, request, continuation, diagnostics)
+        request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
         yield* askCindyShare(connection, { providerId: row.providerId, model: route.model, agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
           prompt: request.prompt, instructions: request.instructions, tools: request.tools, ...thinking,
           signal, diagnostics, recovery, caps, continuation, applicationId: "magpie-cindy-remote" })

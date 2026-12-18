@@ -176,4 +176,4 @@ On each new long-window run the plugin passes contextWindowBudget in open.option
 
 Open, send and reply payloads above 64 KiB use lossless gzip uploads following Cindy runClient.ts. The operation references the upload only after all chunks are acknowledged.
 
-Fresh Pi GPT-6.3-Astra runs preflight serialized history and instructions with o200k_base. Estimates exceeding the selected window return context_length_exceeded for native compaction. Resumed runs skip this check. Estimates are never reported as usage.
+Fresh Pi GPT-6.3-Astra runs preflight serialized history and instructions with o200k_base. Estimates exceeding the selected window return context_length_exceeded for native compaction. Resumed runs report the estimate but skip rejection. Successful responses carry cindy_rebuild_tokens in JSON and final SSE frames for the serialized input and instructions. Estimates are never reported as usage.

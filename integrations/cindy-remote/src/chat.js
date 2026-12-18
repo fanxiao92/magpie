@@ -184,6 +184,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
   const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
     { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
+  const hint = () => request.rebuildTokens ? { cindy_rebuild_tokens: request.rebuildTokens } : {}
   const result = {}
   if (!body.stream) {
     let text = "", toolCalls
@@ -193,7 +194,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
       diagnostics?.complete()
-      return Response.json({ ...base, ...result, object: "chat.completion", choices: [{ index: 0,
+      return Response.json({ ...base, ...hint(), ...result, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
@@ -217,7 +218,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics) {
         }
         ended = true
         diagnostics?.complete()
-        controller.enqueue(sse({ ...chunk({}, finishReason), ...result }))
+        controller.enqueue(sse({ ...chunk({}, finishReason), ...hint(), ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {
