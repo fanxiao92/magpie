@@ -74,3 +74,5 @@ npm test --prefix integrations/pi-magpie
 新版 Cindy 适配器在成功响应 ID 中包含生成的 `cr_...` 诊断编号，Pi 日志据此关联 Magpie 的 `response_id` 与远端日志。仅记录合法的这种诊断编号；不记录对话、答案、工具参数／结果、HTTP 地址／头、账号、会话身份或凭据。日志写入失败不影响生成。首包缺失时字段缺席，不能当成零；HTTP 等待包含网关排队和远端处理，不能直接当作网络耗时。
 
 Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前远端上下文总占用。Pi 直接将其用作 `usage.totalTokens`，即使压缩后变小也不再添加输出量。原始总量单独保留在 `measuredTotalTokens`，输入、输出、缓存和费用分项不变。远端缺少占用值时沿用实际用量，不采用旧版重建估算。插件不拦截输入、主动调用本地压缩或修改 Pi 的压缩阈值。
+
+In the Pi 1.10 interactive terminal the extension temporarily wraps the assistant renderer and bug-report suggestion for identified, empty Cindy Remote context overflow 400 messages. Native recovery still owns cancellation, compaction, retry and failure reporting. No session data is changed. If recovery never starts, the error is reported at settlement. Other clients and disabled compaction keep normal errors.
