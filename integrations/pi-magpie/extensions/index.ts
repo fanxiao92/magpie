@@ -3,6 +3,7 @@ import { normalizeContext, getCurrentSystemPrompt, openAICompletionsApi } from "
 import { join } from "node:path"
 import { appendFile } from "node:fs/promises"
 import { createMagpieProvider } from "../src/provider.js"
+import { selectContext } from "../src/context.js"
 import { readJSON, writeJSON } from "../src/storage.js"
 
 export default async function magpieExtension(pi: ExtensionAPI) {
@@ -42,9 +43,12 @@ export default async function magpieExtension(pi: ExtensionAPI) {
     try { await api.refresh() } catch (error: any) { process.stderr.write(`[magpie] ${error.message}\n`) }
   }
   pi.registerProvider(api.provider)
-  pi.registerCommand("magpie", { description: "Magpie：status | models | refresh（登录用 /login magpie）", handler: async (args, ctx) => {
+  pi.registerCommand("magpie", { description: "Magpie：status | models | refresh | context [default|436k|872k]", handler: async (args, ctx) => {
     const action = args.trim() || "status"
-    if (action === "refresh") {
+    if (/^context(?:\s|$)/.test(action)) {
+      if (!api.status().authenticated) { ctx.ui.notify("请先 /login magpie", "warning"); return }
+      await selectContext(pi, ctx, api.provider.getModels(), action.slice("context".length))
+    } else if (action === "refresh") {
       if (!api.status().authenticated) { ctx.ui.notify("请先 /login magpie", "warning"); return }
       await api.refresh({ force: true, signal: ctx.signal })
       pi.registerProvider(api.provider)
