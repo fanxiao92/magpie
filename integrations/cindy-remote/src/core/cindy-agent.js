@@ -189,7 +189,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     for (;;) {
       signal?.throwIfAborted();
       const pollAt = performance.now();
-      let hasText = false, control = false;
+      let hasText = false, control = false, hasState = false;
       // Keep this read's run and cursor fixed across transient failures. Only
       // processing a received response below may advance the consumed cursor.
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
@@ -215,8 +215,14 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           pending = pending.subarray(newline + 1);
           const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
-          if (item.t === "event" && item.event?.type === "text") hasText = true;
-          else if (item.t !== "event" || !["status", "thinking"].includes(item.event?.type)) control = true;
+          // The host may append a handle snapshot after every text event.
+          // Passive snapshots do not interrupt a text burst. A stop or
+          // switch hint is still a control boundary, even mixed with text.
+          if (item.t === "state") {
+            hasState = true;
+            if (item.state.turnRunning === false || item.state.providerGroupSwitch !== undefined) control = true;
+          } else if (item.t === "event" && item.event?.type === "text") hasText = true;
+          else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
           if (item.t === "started") {
             if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
             remember(item.handle?.id);
@@ -273,6 +279,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                   diagnostics?.mark({ run_parked: parked });
                 };
               }
+              diagnostics?.pollBatch?.(batchBytes, 0, "tools", hasState);
               yield event;
               return;
             }
@@ -345,21 +352,36 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             diagnostics?.mark({ send_result_seen: true });
           } else if (item.t === "closed") {
             if (!done) throw diagnosticError("session_closed", item.error);
+            diagnostics?.pollBatch?.(batchBytes, 0, "terminal", hasState);
             return;
           }
         }
         if (done && returned) {
-          diagnostics?.pollBatch?.(batchBytes, 0);
+          diagnostics?.pollBatch?.(batchBytes, 0, "terminal", hasState);
           return;
         }
         if (run.done && !done) throw diagnosticError("missing_completion");
       }
       // Coalesce small text fragments already streaming from an independent
       // producer. Never delay startup, callbacks, backlog drains or idle reads.
-      textBatches = hasText && !control && !tools?.length && batchBytes > 0 &&
-        batchBytes < 32768 && !pending.length && !done ? textBatches + 1 : 0;
-      const delay = textBatches >= 8 ? Math.max(0, Math.floor(200 - (performance.now() - pollAt))) : 0;
-      diagnostics?.pollBatch?.(batchBytes, delay);
+      let reason;
+      if (tools.length) reason = "tools";
+      else if (control || done) reason = "control";
+      else if (!batchBytes) reason = "idle";
+      else if (pending.length) reason = "partial";
+      else if (batchBytes >= 32768) reason = "backlog";
+      else if (!hasText) reason = "metadata";
+      // A standalone snapshot has no text to batch. Read again immediately
+      // and keep the streak until a gap or control boundary.
+      if (!reason) textBatches++;
+      else if (reason !== "metadata") textBatches = 0;
+      let delay = 0;
+      if (!reason && textBatches < 8) reason = "warmup";
+      if (!reason) {
+        delay = Math.max(0, Math.floor(200 - (performance.now() - pollAt)));
+        reason = delay ? "batched" : "slow";
+      }
+      diagnostics?.pollBatch?.(batchBytes, delay, reason, hasState);
       if (delay) await sleep(delay, undefined, { signal });
 
     }

@@ -18,6 +18,7 @@ const numbers = new Set(["summary_target_tokens", "summary_output_tokens", "remo
 const flags = new Set(["summary_over_target", "pi_summary", "remote_compacted", "remote_auto", "history_resumed", "history_fallback", "history_cached", "session_scoped", "open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const summaryEfforts = new Set(["none", "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+const pollReasons = new Set(["warmup", "batched", "slow", "metadata", "control", "tools", "idle", "partial", "backlog", "terminal"])
 const details = new WeakMap()
 
 export function diagnosticError(reason, cause) {
@@ -79,6 +80,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   let state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }
   const snapshot = () => ({ schema: 1, diagnostic_id, started_at_ms, stage, elapsed_ms: elapsed(),
     stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones,
+    ...(state.poll_batch_reasons ? { poll_batch_reasons: { ...state.poll_batch_reasons } } : {}),
     stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },
     rpc_totals: Object.fromEntries(Object.entries(rpcTotals).map(([key, value]) => [key, { ...value }])),
     stages: history.slice(-16), operations: rpc.slice(-8), replayed: (meta.retry_count || 0) > 0 })
@@ -147,11 +149,15 @@ export function createDiagnostics({ write = line => console.error(line), now = (
         else if (key === "summary_effort" && summaryEfforts.has(value)) state[key] = value
       }
     },
-    pollBatch(bytes, delay) {
+    pollBatch(bytes, delay, reason, hasState) {
       if (finished) return
       const key = bytes ? "data_polls" : "empty_polls"
       state[key] = (state[key] || 0) + 1
-      if (delay) state.poll_batch_wait_ms = (state.poll_batch_wait_ms || 0) + delay
+      if (hasState) state.poll_state_batches = (state.poll_state_batches || 0) + 1
+      const counts = state.poll_batch_reasons ||= {}
+      const outcome = pollReasons.has(reason) ? reason : "other"
+      counts[outcome] = (counts[outcome] || 0) + 1
+      if (Number.isSafeInteger(delay) && delay > 0) state.poll_batch_wait_ms = (state.poll_batch_wait_ms || 0) + delay
     },
     event(type) {
       if (finished) return

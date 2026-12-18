@@ -95,3 +95,7 @@ Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_b
 ### Pi checkpoint generation
 
 [Summary policy](../../integrations/cindy-remote/src/summary.js) scopes the [optional summary settings](../../integrations/cindy-remote/README.md#pi-summary-settings) to Pi's exact standalone summarization request. It lowers effort only within the advertised choices, assigns a smaller output target to split-turn prefixes, and keeps both requests separate from resumable foreground history. The complete response and actual usage survive even when the model exceeds its target. A remote context watermark cannot replace Pi's local checkpoint. [Summary tests](../../integrations/cindy-remote/test/summary.test.mjs) cover routing, configuration, normal turns, measurement, JSON and SSE.
+
+### Streaming read cadence
+
+The [remote event reader](../../integrations/cindy-remote/src/core/cindy-agent.js) can coalesce sustained tool-free text across passive handle snapshots. Stop, switch and callback frames take priority. The scheduler only waits after delivering complete text, honors cancellation and never advances the read cursor on a timer. [Poll tests](../../integrations/cindy-remote/test/poll-resume.test.mjs) cover interleaving, partial frames, tool callbacks, cancellation and same-run recovery. See [polling diagnostics](../../integrations/cindy-remote/README.md#polling-diagnostics) for the bounded counters.

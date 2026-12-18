@@ -254,3 +254,94 @@ Do NOT continue the conversation. Do NOT respond to any questions in the convers
     assert.equal(seen.effort, "max")
   }
 })
+
+test("benign state snapshots interleaved with text still batch at the original cursor", async () => {
+  const f = fixture({healthy:true, onPoll(index, op, {append,response}) {
+    if (index >= 1 && index <= 9) {
+      if (index !== 5) append({t:"event",event:{type:"text",data:{text:privateText,isFullText:true}}})
+      append({t:"state",state:{id:"private-native-id",turnRunning:true}})
+      return response(op)
+    }
+  }})
+  const response = await f.ask(false)
+  assert.equal((await response.json()).choices[0].message.content, privateText + "完成")
+  const row = f.logs.at(-1)
+  assert.equal(row.text_events,8)
+  assert.equal(row.poll_state_batches,9)
+  assert.ok(row.poll_batch_wait_ms > 0)
+  assert.equal(row.poll_batch_reasons.warmup,7)
+  assert.equal(row.poll_batch_reasons.metadata,1)
+  assert.equal(row.poll_batch_reasons.batched,1)
+  assert.equal(row.poll_batch_reasons.terminal,1)
+  assert.equal(Object.values(row.poll_batch_reasons).reduce((a,b) => a+b),row.poll_count)
+  assert.doesNotMatch(JSON.stringify(row),/private-native-id|private-answer/)
+  assert.equal(f.operations.filter(op => op.method === "send").length,1)
+})
+
+for (const kind of ["tools","control","backlog","partial","idle"]) {
+  test("no added poll wait for " + kind + " after a burst", async () => {
+    const f = fixture({healthy:true,tool:kind === "tools",onPoll(index,op,{append,response}) {
+      if (index < 1 || index > 8) return
+      if (index === 8 && kind === "idle") return response(op)
+      append({t:"event",event:{type:"text",data:{text:privateText,isFullText:true}}})
+      if (index === 8) {
+        if (kind === "control") append({t:"state",state:{turnRunning:false}})
+        if (kind === "backlog") append({t:"state",state:{id:"x".repeat(32768)}})
+        if (kind === "partial") {
+          // Only part of the next line is available. The next poll completes it.
+          const start = response(op).runs[0].cursor
+          append({t:"state",state:{turnRunning:true}})
+          return response(op,{end:start+5})
+        }
+      }
+      return response(op)
+    }})
+    const response = await f.ask(false)
+    assert.equal(response.status,200)
+    const row = f.logs.at(-1)
+    assert.equal(row.poll_batch_wait_ms,undefined)
+    assert.ok(row.poll_batch_reasons[kind] >= 1)
+    assert.equal(row.poll_batch_reasons.batched,undefined)
+    assert.equal(f.attempts,1)
+  })
+}
+
+test("only fixed poll outcomes and numeric counts enter diagnostics", () => {
+  const diag = createDiagnostics({write:()=>{}})
+  diag.pollBatch(12,0,"private-prompt")
+  diag.pollBatch(8,0,"__proto__")
+  diag.pollBatch(8,0,"constructor")
+  const row=diag.complete()
+  assert.doesNotMatch(JSON.stringify(row),/private-prompt|__proto__|constructor/)
+  assert.equal(row.poll_batch_reasons.other,3)
+})
+
+test("a failed read snapshot keeps the original batch counts after resumption", () => {
+  const lines = []
+  const diag = createDiagnostics({write:line => lines.push(JSON.parse(line.slice("[cindy-remote] ".length)))})
+  diag.pollBatch(80,0,"warmup",true)
+  diag.pollRetry(timeout(),1,5000)
+  diag.pollBatch(100,12,"batched",true)
+  const final = diag.complete()
+  assert.deepEqual(lines.find(x => x.event === "poll_retry").poll_batch_reasons,{warmup:1})
+  assert.deepEqual(final.poll_batch_reasons,{warmup:1,batched:1})
+  assert.equal(final.poll_state_batches,2)
+  assert.equal(final.poll_batch_wait_ms,12)
+})
+
+test("cancelling during a coalescing wait prevents another read or model send",async () => {
+  const ctl = new AbortController()
+  const f = fixture({healthy:true, signal:ctl.signal, onPoll(index,op,{append,response}) {
+    if (index < 1 || index > 8) return
+    if (index === 8) setTimeout(() => ctl.abort(),5)
+    append({t:"event",event:{type:"text",data:{text:privateText,isFullText:true}}},
+      {t:"state",state:{turnRunning:true}})
+    return response(op)
+  }})
+  const response = await f.ask(false)
+  assert.notEqual(response.status,200)
+  assert.equal(f.logs.at(-1).reason,"cancelled")
+  assert.equal(f.operations.filter(op => op.op === "poll").length,9)
+  assert.equal(f.operations.filter(op => op.method === "send").length,1)
+  assert.equal(f.operations.filter(op => op.op === "close").length,1)
+})
