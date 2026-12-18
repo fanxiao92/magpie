@@ -237,3 +237,20 @@ test("sustained text coalesces after startup without losing events or replaying 
   assert.ok(log.poll_batch_wait_ms > 0 && log.poll_batch_wait_ms <= 200)
   assert.equal(f.attempts, 1)
 })
+
+test("only Pi standalone summaries get concise guidance, retaining the requested effort", async () => {
+  const system = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
+  for (const match of [true, false]) {
+    let seen
+    const backend = { async *stream(_, request) {
+      seen = request
+      yield { type: "text", data: { text: "ok" } }
+    } }
+    const messages = [{role:"system",content:match ? system : "ordinary"}, {role:"user",content:system}]
+    await chatResponse({ ...body, messages }, route, backend)
+    assert.equal(seen.instructions.includes("1500-3000"), match)
+    assert.equal(seen.effort, "max")
+  }
+})

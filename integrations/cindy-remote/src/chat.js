@@ -25,6 +25,12 @@ function readTools(body) {
   return body.tool_choice === "none" ? [] : tools
 }
 
+// Match Pi's standalone summarizer only, never text in a user transcript.
+const summarySystem = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
+const conciseSummary = "Keep the required structure and custom instructions. Aim for 1500-3000 tokens unless more are essential. Merge duplicates and superseded progress; omit raw logs and repeated tool output. Preserve exact critical identifiers, decisions, constraints, outstanding requests, verification results and completed side effects that must not be repeated."
+
 export function readChat(body, capture) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) fail("messages must be a nonempty array")
   const tools = readTools(body)
@@ -175,6 +181,11 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   let transcript
   const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
   const request = { ...parsed, ...thinkingForModel(route, effort) }
+  if (route.agentKind === "pi" && !parsed.tools && body.messages.length === 2 &&
+      parsed.instructions.trim() === summarySystem && body.messages[1].role === "user") {
+    diagnostics?.mark({ pi_summary: true })
+    request.instructions += "\n\n" + conciseSummary
+  }
   if (route.agentKind === "pi") {
     request.remoteContext = remoteContext()
     request.messageCount = transcript.length
