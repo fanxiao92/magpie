@@ -2,6 +2,17 @@ import { gatewayURL, DEFAULT_URL, fetchCatalog } from "./catalog.js"
 import { credentialScope } from "./storage.js"
 import { profileStream } from "./profile.js"
 
+// Keep the Pi conversation identity independent of cache retention. Never
+// synthesize a shared key for callers without a usable session ID.
+function withSession(model, options) {
+  const id = options?.sessionId
+  if (typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(id)) return options
+  for (const headers of [options.headers, model.headers]) {
+    if (Object.keys(headers ?? {}).some(name => name.toLowerCase() === "x-magpie-session")) return options
+  }
+  return { ...options, headers: { ...options.headers, "X-Magpie-Session": id } }
+}
+
 export function createMagpieProvider({ connection = {}, initialCache, readCredential, saveConnection = async () => {},
   saveCache = async () => {}, fetch, streams, normalizeContext, getCurrentSystemPrompt, now = Date.now, profileLog, getTurnStartedAt }) {
   let configuredURL = gatewayURL(connection.baseUrl || DEFAULT_URL)
@@ -47,7 +58,8 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
     return normalizeContext({ systemPrompt: getCurrentSystemPrompt(context.messages) + "\nThis model is in text mode. Local tool execution is unavailable for this request.", tools: [], messages })
   }
   function stream(method, model, context, options) {
-    const run = given => streams[method](model, contextFor(model, context), given)
+    const start = given => streams[method](model, contextFor(model, context), given)
+    const run = given => model.id.startsWith("cindy-remote/") ? start(withSession(model, given)) : start(given)
     return profileLog && model.id.startsWith("cindy-remote/")
       ? profileStream(run, options, { write: profileLog, model: model.id, messageCount: context.messages?.length || 0,
         toolCount: context.tools?.length || 0, turnStartedAt: getTurnStartedAt?.() }) : run(options)

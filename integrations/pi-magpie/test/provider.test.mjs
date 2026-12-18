@@ -7,6 +7,25 @@ import { modelCatalog, gatewayURL, fetchCatalog } from "../src/catalog.js"
 import { createMagpieProvider } from "../src/provider.js"
 import { readJSON } from "../src/storage.js"
 
+test("only Cindy Remote receives a valid explicit Pi session on either stream path", () => {
+  const capture = (_, __, options) => ({ headers: options.headers })
+  const { provider } = createMagpieProvider({ streams: { stream: capture, streamSimple: capture }, readCredential: () => undefined })
+  const model = { id: "cindy-remote/yan/pi/gpt-6.3-astra" }
+  const context = { messages: [] }
+  for (const method of ["stream", "streamSimple"]) {
+    const options = { sessionId: "session-a", headers: { "x-other": "keep" } }
+    assert.deepEqual(provider[method](model, context, options).headers, { "x-other": "keep", "X-Magpie-Session": "session-a" })
+    assert.deepEqual(options.headers, { "x-other": "keep" })
+    const explicit = { "x-MAGPIE-session": "chosen" }
+    assert.deepEqual(provider[method](model, context, { ...options, headers: explicit }).headers, explicit)
+    assert.deepEqual(provider[method]({ ...model, headers: explicit }, context, options).headers, options.headers)
+    assert.deepEqual(provider[method]({ id: "other/model" }, context, options).headers, options.headers)
+    for (const sessionId of [undefined, "", "bad\r\nheader", "a".repeat(257)]) {
+      assert.equal(provider[method](model, context, { sessionId }).headers, undefined)
+    }
+  }
+})
+
 const source = () => ({ data: [
   { id: "supplier/sol", display_name: "Supplier · Sol", context_window: 500000, max_output_tokens: 128000, reasoning: false, tool_call: false, modalities: { input: ["text"], output: ["text"] } },
   { id: "supplier/astra", display_name: "Supplier · Astra", context_window: 272000, max_output_tokens: 128000, reasoning: true, supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "xhigh" }], tool_call: true, modalities: { input: ["text", "image"], output: ["text"] }, pricing: { prompt: "0.000002", completion: "0.00001" } },
