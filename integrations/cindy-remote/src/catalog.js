@@ -29,8 +29,10 @@ export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-co
       // defaultEnabled is not a denial when that override made the row visible.
       // ChatGPT's Pi names add this namespace to the same native Codex model.
       const identity = model.id.replace(/^chatgpt\//, "")
-      if (seen.has(identity)) continue
-      seen.add(identity)
+      // Match the public path: identical names in different engines are distinct routes.
+      const key = agentKind + "/" + (agentKind === "pi" ? identity : model.id)
+      if (seen.has(key)) continue
+      seen.add(key)
       const context = model.contextWindowOverride ?? model.contextWindow
       const output = model.maxOutput
       const efforts = [...new Set((Array.isArray(model.efforts) ? model.efforts : []).filter(e => effortNames.has(e)))]
@@ -43,6 +45,14 @@ export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-co
         name: `${share.providerLabel} · ${share.owner?.displayName || "Shared"} · ${model.name || model.id}`,
         context: Number.isFinite(context) && context > 0 ? context : 32768,
         output: Number.isFinite(output) && output > 0 ? output : 4096 })
+    }
+  }
+  // Label only actual engine alternatives, before expanding Pi window tiers.
+  for (const row of rows) {
+    if (row.agentKind !== "pi" && row.agentKind !== "codex") continue
+    const id = row.model.replace(/^chatgpt\//, "")
+    if (seen.has("pi/" + id) && seen.has("codex/" + id)) {
+      row.name += row.agentKind === "pi" ? " [Pi]" : " [Codex]"
     }
   }
   const reserved = new Set(rows.flatMap(row => [row.id, row.legacyId]))

@@ -12,15 +12,20 @@ const catalog = { providers: [{ id: "openai", models: {
   "claude-code": [model("claude-chat"), model("image", { mode: "image_generation" })],
 } }] }
 
-test("merge engine catalogs, keep native routes and prefer Pi for duplicate ChatGPT models", () => {
+test("merge engine catalogs, keep native routes and keep each engine for duplicate ChatGPT models", () => {
   const rows = sharedModels(catalog, share)
-  assert.deepEqual(rows.map(m => [m.agentKind, m.model]), [["pi", "chatgpt/gpt-current"], ["codex", "gpt-previous"], ["codex", "gpt-luna"], ["claude-code", "claude-chat"]])
+  assert.deepEqual(rows.map(m => [m.agentKind, m.model]), [["pi", "chatgpt/gpt-current"], ["codex", "gpt-current"], ["codex", "gpt-previous"], ["codex", "gpt-luna"], ["claude-code", "claude-chat"]])
+  assert.ok(rows[0].name.includes("[Pi]"))
+  assert.ok(rows[1].name.includes("[Codex]"))
+  assert.ok(!rows[2].name.includes("[Codex]"))
   assert.equal(rows[0].id, "fixture-owner/pi/gpt-current")
-  assert.equal(rows[1].id, "fixture-owner/codex/gpt-previous")
+  assert.equal(rows[1].id, "fixture-owner/codex/gpt-current")
+  assert.equal(rows[1].legacyId, "fixture-share/codex/gpt-current")
+  assert.equal(rows[2].id, "fixture-owner/codex/gpt-previous")
   assert.equal(rows[0].legacyId, "fixture-share/chatgpt/gpt-current")
-  assert.equal(rows[1].legacyId, "fixture-share/codex/gpt-previous")
-  assert.equal(rows[1].context, 272000)
-  assert.equal(rows[1].output, 128000)
+  assert.equal(rows[2].legacyId, "fixture-share/codex/gpt-previous")
+  assert.equal(rows[2].context, 272000)
+  assert.equal(rows[2].output, 128000)
   assert.equal(sharedModels(catalog, { ...share, providerId: "unshared" }).length, 0)
   assert.deepEqual(sharedModels(catalog, share, ["codex"]).map(m => m.model), ["gpt-current", "gpt-previous", "gpt-luna"])
 })
@@ -28,7 +33,7 @@ test("merge engine catalogs, keep native routes and prefer Pi for duplicate Chat
 test("public model IDs use the owner and engine while private share identity remains available", () => {
   const given = { ...share, shareId: "fixture-private-share-id", owner: { displayName: "Yan" } }
   const rows = sharedModels(catalog, given)
-  assert.equal(rows[1].id, "yan/codex/gpt-previous")
+  assert.equal(rows[2].id, "yan/codex/gpt-previous")
   assert.ok(rows.every(row => !row.id.includes(given.shareId)))
   assert.ok(rows.every(row => row.shareId === given.shareId && row.legacyId.startsWith(given.shareId + "/")))
   assert.deepEqual(sharedModels(catalog, { ...given, shareId: "replacement-private-id" }).map(row => row.id), rows.map(row => row.id))
@@ -41,7 +46,7 @@ test("multiple providers from one owner get distinct readable aliases independen
   assert.equal(aliases.get(first.shareId), "yan/openai")
   assert.equal(aliases.get(second.shareId), "yan/anthropic")
   assert.equal(shareRouteAliases([second, first]).get(first.shareId), aliases.get(first.shareId))
-  assert.equal(sharedModels(catalog, first, undefined, aliases.get(first.shareId))[1].id, "yan/openai/codex/gpt-previous")
+  assert.equal(sharedModels(catalog, first, undefined, aliases.get(first.shareId))[2].id, "yan/openai/codex/gpt-previous")
   assert.throws(() => shareRouteAliases([first, { ...first, shareId: "duplicate-provider" }]), /names collide/)
 })
 
@@ -67,10 +72,10 @@ test("thinking levels and defaults come from the selected engine, separately fro
   const rows = sharedModels(value, share)
   assert.deepEqual(rows[0].efforts, ["low", "high", "max"])
   assert.equal(rows[0].defaultEffort, "high")
-  assert.deepEqual(rows[1].efforts, ["low", "medium", "high", "xhigh", "max", "ultra"])
-  assert.deepEqual(thinkingForModel(rows[1]), { effort: "medium", thinkingEnabled: true })
-  assert.deepEqual(thinkingForModel(rows[1], "high"), { effort: "high", thinkingEnabled: true })
-  assert.throws(() => thinkingForModel(rows[1], "none"), error => error.status === 400)
+  assert.deepEqual(rows[2].efforts, ["low", "medium", "high", "xhigh", "max", "ultra"])
+  assert.deepEqual(thinkingForModel(rows[2]), { effort: "medium", thinkingEnabled: true })
+  assert.deepEqual(thinkingForModel(rows[2], "high"), { effort: "high", thinkingEnabled: true })
+  assert.throws(() => thinkingForModel(rows[2], "none"), error => error.status === 400)
   assert.throws(() => thinkingForModel(rows[0], "ultra"), error => error.code === "unsupported_reasoning_effort")
   assert.deepEqual(thinkingForModel({ ...rows[0], canDisableThinking: true }, "none"), { thinkingEnabled: false })
 })
