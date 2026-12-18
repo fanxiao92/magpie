@@ -93,7 +93,23 @@ function measuredUsage(usage) {
     prompt_tokens_details: { cached_tokens: cacheReadTokens } }
 }
 
-async function* completionDeltas(events, tools = [], diagnostics, result, request) {
+// Pi streams text blocks back to back. At message_end it joins the same
+// blocks with blank lines. Only accept exact inserted pairs between blocks.
+// The already emitted bytes remain the client transcript and session key.
+function joinedPiBlocks(previous, snapshot) {
+  const added = snapshot.length - previous.length
+  if (added <= 0 || added % 2) return false
+  let i = 0, j = 0
+  while (i < previous.length) {
+    if (previous[i] === snapshot[j]) { i++; j++; continue }
+    if (!i || !snapshot.startsWith("\n\n", j) || /[\r\uD800-\uDBFF]/.test(previous[i - 1])) return false
+    if (snapshot[j + 2] !== previous[i]) return false
+    j += 2
+  }
+  return j === snapshot.length
+}
+
+async function* completionDeltas(events, tools = [], diagnostics, result, request, agentKind) {
   // Full-text snapshots belong to an agentMessageId, not the whole turn.
   // Codex can stream a progress message and then a separate final answer.
   const messages = new Map()
@@ -105,11 +121,21 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
     return { content: value }
   }
   let active = Symbol("anonymous"), lastOutput, text = "", done = false, generation = 0
-  const conflict = () => { throw Object.assign(new Error("Remote text replaced an already emitted message prefix"), { code: "remote_text_prefix_changed" }) }
-  function append(key, value, full) {
+  let closedPiMessage
+  function append(key, value, full, origin = "completion", piFinal = false) {
     const previous = messages.get(key) || ""
     const next = full ? value : previous + value
-    if (!next.startsWith(previous)) conflict()
+    if (full && !next.startsWith(previous)) {
+      if (piFinal && joinedPiBlocks(previous, next)) {
+        // done.result can repeat the joined snapshot or add a final suffix.
+        messages.set(key, next)
+        diagnostics?.mark({ pi_text_block_join:true })
+        return ""
+      }
+      diagnostics?.mark({ text_conflict:origin, text_conflict_anonymous:typeof key === "symbol" })
+      throw clientError("The remote reply changed after partial output. Verify completed actions before continuing. No replay was attempted.",
+        409, "remote_text_prefix_changed")
+    }
     messages.set(key, next)
     const delta = next.slice(previous.length)
     if (!delta) return ""
@@ -137,16 +163,26 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
     } else if (event.type === "text" && typeof event.data?.text === "string") {
       const id = event.data.agentMessageId
       let key = typeof id === "string" && id ? `${generation}:${id}` : active
+      const full = event.data.isFullText === true
+      const pi = agentKind === "pi" && !event.standaloneText && event.turnScope !== "background" && !event.agentMeta?.parentUuid
+      const piFinal = pi && full && event.data.isFinal === true
       if (event.standaloneText && key === active) key = Symbol("standalone")
+      // Pi does not assign message IDs. An explicit new delta after the
+      // previous message_end starts a fresh prefix. A second snapshot alone
+      // must still agree with the first, even after an intervening status.
+      const newPiMessage = pi && active === closedPiMessage && !full && event.data.isFinal === false && event.data.text.length > 0
+      if (newPiMessage && key === active) key = Symbol("pi-message")
       // Some older senders only attach the id to the final snapshot. Bind
       // that first id to the anonymous prefix rather than duplicating it.
-      if (!event.standaloneText && typeof active === "symbol" && messages.has(active) && typeof key === "string" && !messages.has(key)) {
+      if (!newPiMessage && !event.standaloneText && typeof active === "symbol" && messages.has(active) && typeof key === "string" && !messages.has(key)) {
         messages.set(key, messages.get(active)); messages.delete(active)
         if (lastOutput === active) lastOutput = key
         active = key
       }
       const known = messages.has(key)
-      const delta = append(key, event.data.text, event.data.isFullText === true)
+      const delta = append(key, event.data.text, full, event.data.isFinal === true ? "final_snapshot" : "snapshot", piFinal)
+      if (newPiMessage && !known) diagnostics?.mark({ pi_text_message_boundary:true })
+      if (piFinal && typeof key === "symbol") closedPiMessage = key
       if (!event.standaloneText && !known) active = key
       if (delta) yield content(delta)
     } else if (event.type === "client-tool-call") {
@@ -208,7 +244,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   if (!body.stream) {
     let text = "", toolCalls
     try {
-      for await (const delta of completionDeltas(events, request.tools, diagnostics, result, request)) {
+      for await (const delta of completionDeltas(events, request.tools, diagnostics, result, request, route.agentKind)) {
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
@@ -219,7 +255,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] }, { headers: headers() })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
-  const iterator = completionDeltas(events, request.tools, diagnostics, result, request)[Symbol.asyncIterator]()
+  const iterator = completionDeltas(events, request.tools, diagnostics, result, request, route.agentKind)[Symbol.asyncIterator]()
   let first
   try { first = await iterator.next() }
   catch (error) { return errorResponse(error, true, diagnostics) }

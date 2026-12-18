@@ -47,7 +47,8 @@ function fixture(mode, tool = "read") {
         const items = polls++===0 ? [{t:"started",handle:{}}] : polls===2 ? [
           ...(mode ? [{t:"result",callId:send.callId,ok:true}] : []),
           {t:"event",event:{type:"text",data:{text:"reading"}}},{t:"request",requestId,request:mode ? permission : request}
-        ] : [...(mode ? [] : [{t:"result",callId:send.callId,ok:true}]),{t:"event",event:{type:"done",data:{result:"finished"}}}]
+        ] : [...(mode ? [] : [{t:"result",callId:send.callId,ok:true}]),
+          ...(api.finalEvents ?? [{type:"done",data:{result:"finished"}}]).map(event=>({t:"event",event}))]
         const data=Buffer.from(items.map(x=>JSON.stringify(x)+"\n").join(""))
         if (mode && polls===2) {
           resumeCursor=cursor+data.length
@@ -365,4 +366,32 @@ test("repeated result failures stop after three waits with no new model request"
   assert.equal(f.logs.at(-1).reply_resume_count,3)
   assert.equal(f.logs.at(-1).retry_count,0)
   assert.equal(f.logs.at(-1).reason,"transport_busy")
+})
+
+test("a resumed Pi tool can finish a multi-block response without another tool reply or model send",async t=>{
+  const f = await start(t,"permission","bash")
+  const pieces = Array.from({length:1438},(_,i)=>i<719?"甲":"乙")
+  pieces[pieces.length-1] += "x".repeat(46)
+  const streamed = pieces.join("")
+  const final = pieces.slice(0,719).join("") + "\n\n" + pieces.slice(719).join("")
+  f.original.finalEvents = [
+    ...pieces.map(text=>({type:"text",source:"pi",data:{text,isFinal:false}})),
+    {type:"text",source:"pi",data:{text:final,isFullText:true,isFinal:true}},
+    {type:"done",data:{result:final}}
+  ]
+  const response = await f.ask()
+  assert.equal(response.error,undefined)
+  assert.equal(response.choices[0].message.content,streamed)
+  const record = f.logs.at(-1)
+  assert.equal(record.run_resumed,true)
+  assert.equal(record.permission_result_delivered,true)
+  assert.equal(record.pi_text_block_join,true)
+  assert.equal(record.text_events,1439)
+  assert.equal(record.output_bytes,4360)
+  assert.equal(record.terminal_seen,true)
+  assert.equal(record.replayed,false)
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("call"),1)
+  assert.equal(f.ops.filter(op=>op.op==="reply" && op.payload.json.type==="http").length,1)
+  assert.ok(!/甲|乙|local answer/.test(JSON.stringify(f.logs)))
 })
