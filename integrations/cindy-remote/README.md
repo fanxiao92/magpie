@@ -193,3 +193,13 @@ Successful chat responses also expose X-Cindy-Rebuild-Tokens when available; cli
 Rebuild renders normalized chat records as JSON metadata and verbatim text with a collision-checked separator. Preserve complete tool pairs and Pi summaries. If the selected window is insufficient, request native client compaction without dropping older messages or replaying tools.
 
 Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_boundary advances a native-history epoch, preserved across tool handoffs and verified restores. Authoritative status can lower the context watermark; a later foreground inference supersedes it. Background summary receipts never replace foreground usage. No summary text is cached. Native restores and parked replies skip rebuild estimates. On fresh Astra history reconstruction, the estimate checks capacity only; overflow requests Pi's own compaction. /magpie usage distinguishes remote boundaries from local compactions.
+
+### Pi summary settings
+
+Cindy Remote recognizes Pi's standalone two-message summarization request by its exact system instruction, with no tools. It keeps that request out of the foreground native session map. Pi 1.10 may need both a history checkpoint and a checkpoint for the start of an unfinished turn. A remote compaction boundary reports usage and does not supply the local checkpoint text. Both Pi steps remain available.
+
+Optional plugin settings can be merged into the existing package options alongside the current profile and share.
+
+- **summaryEffort** defaults to **medium**. Choose **inherit** to use the foreground setting, or a ceiling from minimal, low, medium, high, xhigh, max and ultra. The bridge picks the highest supported level at or below the ceiling and the requested level. If no such level exists it keeps the original. Disabled reasoning stays disabled.
+- **summaryTargetTokens** defaults to **1800** for history. **turnPrefixTargetTokens** defaults to **900** for a split turn. Use integers from 256 to 8192. An invalid target falls back to its default and the model output window bounds each target. The supplier protocol has no per-request output cap. These are prompt targets. Pi receives the whole answer including essential identifiers and custom instructions.
+- Compare summary_kind, summary_effort and summary_target_tokens with summary_output_tokens and summary_over_target in the diagnostic record. Output fields require a measured receipt. Gateway usage can still show the caller's original effort. Normal tool turns and other engines keep their requested reasoning.

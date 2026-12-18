@@ -1,6 +1,7 @@
 import { observeContext, remoteContext } from "./remote-context.js"
 import { randomUUID } from "node:crypto"
 import { thinkingForModel } from "./catalog.js"
+import { applySummaryPolicy } from "./summary.js"
 import { clientError, createDiagnostics, diagnosticError, publicError } from "./diagnostics.js"
 import { recoveryEvents } from "./recovery.js"
 
@@ -24,12 +25,6 @@ function readTools(body) {
   })
   return body.tool_choice === "none" ? [] : tools
 }
-
-// Match Pi's standalone summarizer only, never text in a user transcript.
-const summarySystem = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
-
-Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
-const conciseSummary = "Keep the required structure and custom instructions. Aim for 1500-3000 tokens unless more are essential. Merge duplicates and superseded progress; omit raw logs and repeated tool output. Preserve exact critical identifiers, decisions, constraints, outstanding requests, verification results and completed side effects that must not be repeated."
 
 export function readChat(body, capture) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) fail("messages must be a nonempty array")
@@ -176,21 +171,17 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
 
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
-export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey) {
+export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey, options = {}) {
   if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
   let transcript
   const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
   const request = { ...parsed, ...thinkingForModel(route, effort) }
-  if (route.agentKind === "pi" && !parsed.tools && body.messages.length === 2 &&
-      parsed.instructions.trim() === summarySystem && body.messages[1].role === "user") {
-    diagnostics?.mark({ pi_summary: true })
-    request.instructions += "\n\n" + conciseSummary
-  }
+  const summary = applySummaryPolicy(body, route, request, options, diagnostics)
   if (route.agentKind === "pi") {
     request.remoteContext = remoteContext()
     request.messageCount = transcript.length
   }
-  if (sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
+  if (!summary && sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
   if (request.sessionKey || (backend.continuations && request.tools?.length)) request.transcript = transcript
   const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)
   const base = { id, created, model: body.model }
@@ -202,14 +193,18 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
   const events = backend.recovery ? recoveryEvents(recovery => backend.stream(route, request, activeSignal, diagnostics, recovery),
     { signal: activeSignal, diagnostics, ...backend.recovery }) : backend.stream(route, request, activeSignal, diagnostics)
+  const result = {}
   const hint = () => {
+    if (summary && result.usage) {
+      const tokens = result.usage.completion_tokens
+      diagnostics?.mark({ summary_output_tokens: tokens, summary_over_target: tokens > summary.target })
+    }
     const ctx = request.remoteContext
     if (ctx) diagnostics?.mark({remote_epoch:ctx.epoch, remote_context_tokens:ctx.tokens, remote_window:ctx.window})
     return { ...(ctx ? {cindy_context:ctx} : {}),
       ...(request.rebuildTokens ? {cindy_rebuild_tokens:request.rebuildTokens} : {}) }
   }
   const headers = () => request.rebuildTokens ? { "X-Cindy-Rebuild-Tokens": String(request.rebuildTokens) } : {}
-  const result = {}
   if (!body.stream) {
     let text = "", toolCalls
     try {

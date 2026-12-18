@@ -114,7 +114,7 @@ export function createPlugin({ directory }, options = {}, deps = {}) {
               const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
               const session = headers.get("x-magpie-session")
               const sessionKey = session && session.length <= 256 ? [session, headers.get("x-magpie-subagent")] : undefined
-              return await chatResponse(body, route, backend, signal, diagnostic, sessionKey)
+              return await chatResponse(body, route, backend, signal, diagnostic, sessionKey, options)
             } catch (error) { return errorResponse(error, false, diagnostic) }
           },
         }
