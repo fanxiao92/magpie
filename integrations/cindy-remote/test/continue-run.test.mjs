@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
+import { createDiagnostics } from "../src/diagnostics.js"
 
 function fixture(mode, tool = "read") {
   const ops = [], share = { shareId: "share", status: "active", providerId: "p", hostDeviceId: "host", owner: {displayName:"yan"} }
@@ -66,11 +67,15 @@ async function start(t,mode,tool = "read") {
   const [route]=await f.backend.catalog()
   const messages=[{role:"user",content:"test"}]
   const body={model:route.id,messages,tools:[{type:"function",function:{name:tool,parameters:{type:"object"}}}]}
-  const ask=async()=> (await chatResponse(body,route,f.backend)).json()
+  const logs = []
+  const ask = async () => {
+    const diag = createDiagnostics({ write: line => logs.push(JSON.parse(line.slice("[cindy-remote] ".length))) })
+    return (await chatResponse(body, route, f.backend, undefined, diag)).json()
+  }
   const first=await ask()
   const message=first.choices[0].message
   messages.push(message,{role:"tool",tool_call_id:message.tool_calls[0].id,content:"local answer"})
-  return {...f,original:f,ask,body}
+  return {...f,original:f,ask,body,logs}
 }
 test("two HTTP requests reuse a single open, model send and directory lookup",async t=>{
   const f=await start(t)
@@ -201,6 +206,11 @@ for (const [tool, mode, waitMs] of [
     assert.equal(JSON.parse(Buffer.from(payload.body, "base64")).result.content[0].text, "local answer")
     const reads = f.ops.filter(op => op.op === "poll" && !op.runs[0].hold)
     assert.equal(reads[2].runs[0].cursor, cursor)
+    const ends = f.logs.filter(record => record.event === "handoff_end")
+    assert.equal(ends.length, 1)
+    assert.equal(ends[0].handoff_outcome, "claimed")
+    assert.equal(ends[0].diagnostic_id, f.logs[0].diagnostic_id)
+    assert.equal(f.logs.at(-1).run_resumed, true)
   })
 }
 

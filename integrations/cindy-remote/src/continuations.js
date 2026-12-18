@@ -13,24 +13,29 @@ const holdIntervalMs = 60_000
 export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout,
   capacity = 24 } = {}) {
   const parked = new Map()
-  function remove(id, entry, dispose) {
+  function remove(id, entry, outcome) {
     if (parked.get(id) !== entry) return
     parked.delete(id)
     cancel(entry.timer)
     if (entry.pulse) cancel(entry.pulse)
     entry.controller?.abort()
-    if (!dispose) return entry.state
+    if (entry.onEnd && (outcome !== "claimed" || entry.holds || now() - entry.started >= shortReplyMs)) {
+      try { entry.onEnd(outcome, Math.round(now() - entry.started), entry.holds, entry.failures) } catch {}
+    }
+    if (outcome === "claimed") return entry.state
     try { Promise.resolve(entry.cleanup(entry.state)).catch(() => {}) } catch {}
   }
   return {
-    park(id, fingerprint, state, cleanup, hold) {
+    park(id, fingerprint, state, cleanup, hold, onEnd) {
       if (!id || !fingerprint || !state || typeof cleanup !== "function" || parked.has(id)) return false
       const replyTimeoutMs = hold ? longReplyMs : shortReplyMs
-      const entry = { fingerprint, state, cleanup, expires: now() + replyTimeoutMs }
-      entry.timer = schedule(() => remove(id, entry, true), replyTimeoutMs)
+      const started = now()
+      const entry = { fingerprint, state, cleanup, started, expires: started + replyTimeoutMs,
+        onEnd: hold && onEnd, holds: 0, failures: 0 }
+      entry.timer = schedule(() => remove(id, entry, "expired"), replyTimeoutMs)
       entry.timer.unref?.()
       parked.set(id, entry)
-      if (parked.size > capacity) remove(...parked.entries().next().value, true)
+      if (parked.size > capacity) remove(...parked.entries().next().value, "evicted")
       if (hold) {
         entry.controller = new AbortController()
         // The host drops unread runs after three minutes. A failed heartbeat
@@ -40,10 +45,12 @@ export function createContinuations({ now = () => performance.now(), schedule = 
           if (parked.get(id) !== entry || now() + delay >= entry.expires) return
           entry.pulse = schedule(async () => {
             if (parked.get(id) !== entry || now() >= entry.expires) return
+            entry.holds++
             try {
-              if (await hold(state, entry.controller.signal) === false) return remove(id, entry, true)
+              if (await hold(state, entry.controller.signal) === false) return remove(id, entry, "unavailable")
               retryAvailable = true
             } catch {
+              entry.failures++
               // Leave room for another read before the host expires the run.
               // Only one early retry per outage, never overlapping a hold.
               if (retryAvailable) {
@@ -61,10 +68,12 @@ export function createContinuations({ now = () => performance.now(), schedule = 
     },
     take(id, fingerprint) {
       const entry = parked.get(id)
-      if (entry) return remove(id, entry, entry.fingerprint !== fingerprint || now() >= entry.expires)
+      if (!entry) return
+      if (now() >= entry.expires) return remove(id, entry, "expired")
+      return remove(id, entry, entry.fingerprint === fingerprint ? "claimed" : "mismatch")
     },
     clear() {
-      for (const [id, entry] of parked) remove(id, entry, true)
+      for (const [id, entry] of parked) remove(id, entry, "cleared")
     }
   }
 }

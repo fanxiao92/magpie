@@ -102,9 +102,10 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
           state?.release()
           continuation = { state, transcript, result: result.text, park(call, text, pending) {
             if (signal?.aborted) return false
+            const hold = /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined
             retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
               { ...pending, context: remoteContext(request.remoteContext), release: connection.close }, releaseParked(connection, pending.runId),
-              /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined)
+              hold, hold && diagnostics?.handoffEnd)
             return retained
           } }
         }

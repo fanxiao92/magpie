@@ -59,6 +59,17 @@ export function classifyFailure(error, aborted) {
     ...(upstream_status ? { upstream_status } : {}), ...(failed_rpc_in_flight === undefined ? {} : { failed_rpc_in_flight }) }
 }
 
+// A parked tool outlives the HTTP request. Keep only the sink and generated
+// correlation fields, never the request, its signal or the diagnostic snapshot.
+const handoffOutcomes = new Set(["claimed", "expired", "evicted", "mismatch", "unavailable", "cleared"])
+function handoffReporter(write, diagnostic_id, started_at_ms) {
+  return (outcome, waitMs, holds, failures) => {
+    if (!handoffOutcomes.has(outcome) || ![waitMs, holds, failures].every(n => Number.isSafeInteger(n) && n >= 0)) return
+    write("[cindy-remote] " + JSON.stringify({ schema: 1, diagnostic_id, started_at_ms, event: "handoff_end",
+      handoff_outcome: outcome, handoff_wait_ms: waitMs, hold_count: holds, hold_failures: failures }))
+  }
+}
+
 export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal } = {}) {
   const diagnostic_id = "cr_" + randomUUID(), began = now(), started_at_ms = wallNow()
   let stage = "accepted", stageAt = began, finished, activeSignal = signal
@@ -80,6 +91,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   emit({ schema: 1, diagnostic_id, started_at_ms, event: "start", stage, replayed: false })
   return {
     id: diagnostic_id,
+    get handoffEnd() { return handoffReporter(write, diagnostic_id, started_at_ms) },
     milestone(name) {
       if (!finished && ["first_remote_event_ms", "first_content_ms"].includes(name)) milestones[name] ??= elapsed()
     },

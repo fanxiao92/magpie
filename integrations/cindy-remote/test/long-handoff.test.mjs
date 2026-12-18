@@ -1,8 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { createDiagnostics } from "../src/diagnostics.js"
 import { createContinuations } from "../src/continuations.js"
 
-function fixture() {
+function fixture(onEnd) {
   let time = 0
   const jobs = [], closed = []
   const store = createContinuations({
@@ -10,7 +11,7 @@ function fixture() {
     schedule(fn, delay) { const job = { fn, at: time + delay }; jobs.push(job); return job },
     cancel(job) { job.cancelled = true }
   })
-  const park = (id, hold) => store.park(id, "exact", { id, cursor: 18 }, s => closed.push(s.id), hold)
+  const park = (id, hold) => store.park(id, "exact", { id, cursor: 18 }, s => closed.push(s.id), hold, onEnd)
   const advance = async ms => {
     const end = time + ms
     while (true) {
@@ -124,4 +125,62 @@ test("a transient hold failure gets one early read per outage and cannot extend 
   await advance(990_000)
   assert.deepEqual(closed, ["long"])
   assert.equal(store.take("long", "exact"), undefined)
+})
+
+test("long waits log one redacted outcome after completion without changing the original result", async () => {
+  const lines = []
+  const diag = createDiagnostics({ write: line => lines.push(JSON.parse(line.slice("[cindy-remote] ".length))) })
+  const { park, store, advance } = fixture(diag.handoffEnd)
+  const result = diag.complete()
+  let attempt = 0
+  park("private-call", () => { if (!attempt++) throw Error("private-cause") })
+  await advance(708_532)
+  assert.ok(store.take("private-call", "exact"))
+  await advance(1_200_000)
+  assert.deepEqual(lines.map(line => line.event), ["start", "complete", "handoff_end"])
+  assert.deepEqual(lines[2], {schema:1, diagnostic_id:diag.id, started_at_ms:result.started_at_ms,
+    event:"handoff_end", handoff_outcome:"claimed", handoff_wait_ms:708_532, hold_count:12, hold_failures:1})
+  assert.equal(diag.complete(), result)
+  assert.doesNotMatch(JSON.stringify(lines), /private-|exact|cursor/)
+})
+
+test("timeouts, evictions, mismatches and unavailable runs are distinct from shutdown", async () => {
+  const events = []
+  const { park, store, advance } = fixture(outcome => events.push(outcome))
+  const live = () => true
+  park("fast", live)
+  store.take("fast", "exact")
+  park("ordinary")
+  store.take("ordinary", "wrong")
+  assert.deepEqual(events, [])
+  park("changed", live)
+  store.take("changed", "wrong")
+  park("gone", () => false)
+  await advance(60_000)
+  park("expired", live)
+  await advance(1_200_000)
+  for (let n = 1; n <= 25; n++) park(n, live)
+  assert.deepEqual(events, ["mismatch", "unavailable", "expired", "evicted"])
+  store.clear()
+  assert.deepEqual(events.slice(4), Array(24).fill("cleared"))
+})
+
+test("a broken handoff observer cannot prevent a claim or cleanup", async () => {
+  const { park, store, advance, closed } = fixture(() => { throw Error("logging unavailable") })
+  park("claimed", () => true)
+  park("expired", () => true)
+  await advance(649_938)
+  assert.ok(store.take("claimed", "exact"))
+  await advance(600_000)
+  assert.deepEqual(closed, ["expired"])
+})
+
+test("handoff diagnostics reject unknown outcomes and untrusted timing values", () => {
+  const lines = []
+  const { handoffEnd } = createDiagnostics({ write: line => lines.push(line) })
+  handoffEnd("private-reason", 1234, 1, 0)
+  handoffEnd("claimed", "private-argument", 1, 0)
+  handoffEnd("expired", 1000, -1, 0)
+  handoffEnd("expired", 1000, 2, Infinity)
+  assert.equal(lines.length, 1)
 })
