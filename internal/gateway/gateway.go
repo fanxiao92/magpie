@@ -9299,6 +9299,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		w = gather
 	}
 	h := w.Header()
+	copyRebuildHint(h, res, p.ID, proto)
 	for _, k := range []string{"Content-Type", "Request-Id", "X-Request-Id"} {
 		if v := res.Header.Get(k); v != "" {
 			h.Set(k, v)
