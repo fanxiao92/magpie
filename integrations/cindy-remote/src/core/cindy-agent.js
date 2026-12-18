@@ -1,8 +1,30 @@
-import { isDeepStrictEqual } from "node:util";
+import { gzip } from "node:zlib";
+import { promisify, isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError, clientError } from "../diagnostics.js";
 import { createPollRecovery, validGroupSwitchToken } from "../recovery.js";
+
+const compress = promisify(gzip);
+
+// Mirror Cindy runClient: send a reference only after all gzip chunks are acknowledged.
+async function preparePayload(json, caps, invoke, signal, diagnostics) {
+  const text = JSON.stringify(json);
+  if (Buffer.byteLength(text) <= 64 * 1024) return { json };
+  signal?.throwIfAborted();
+  const data = await compress(text);
+  const size = Math.min(caps.uploadChunkBytes ?? 524288, 524288, Math.max(65536, Math.ceil(data.length / 128)));
+  const chunks = Math.ceil(data.length / size);
+  if (!Number.isSafeInteger(size) || size < 1 || chunks > 128) throw diagnosticError("payload_too_large");
+  const uploadId = randomUUID();
+  diagnostics?.mark({ upload_bytes: data.length, upload_chunks: chunks });
+  for (let index = 0; index < chunks; index++) {
+    signal?.throwIfAborted();
+    await invoke({ op: "upload", uploadId, index, data: data.subarray(index * size, (index + 1) * size).toString("base64") });
+  }
+  signal?.throwIfAborted();
+  return { uploadId, chunks, bytes: data.length };
+}
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 
@@ -94,12 +116,18 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
   let cleaning = false;
-  const invoke = async operation => {
+  const dispatch = async operation => {
     const timeout = operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000;
     const began = Date.now();
     let ok = false;
     try { const result = await connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout); ok = true; return result; }
     finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, Date.now() - began, timeout, ok); }
+  };
+  const invoke = async operation => {
+    if (operation.payload?.json && (operation.op === "open" || operation.op === "reply")) {
+      operation.payload = await preparePayload(operation.payload.json, caps, dispatch, signal, diagnostics);
+    }
+    return dispatch(operation);
   };
   const parse = (parser, value) => {
     try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
@@ -252,15 +280,16 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                   (actual || "no verified window") + ". No inference sent. Use /magpie context default.", 422, "context_budget_unavailable");
               }
             }
+            const sendPayload = await preparePayload([
+                { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
+              ], caps, dispatch, signal, diagnostics);
             sent = true;
             if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");
             diagnostics?.mark({ send_attempted: true, send_dispatched: true });
             onStage("sending");
             try {
-              await invoke({ op: "call", runId, callId, method: "send", payload: { json: [
-                { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
-              ] } });
+              await invoke({ op: "call", runId, callId, method: "send", payload: sendPayload });
             } catch (error) {
               // Only this send's explicit transport receipt proves it never
               // reached the wire. A failed later poll cannot clear this flag.

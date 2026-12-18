@@ -1,0 +1,40 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { gunzipSync } from "node:zlib"
+import { randomBytes } from "node:crypto"
+import { askCindyShare } from "../src/core/cindy-agent.js"
+
+for (const fail of [false,true]) test("large prompt upload; interrupted="+fail,async()=>{
+  const prompt = "中文".repeat(550000)+randomBytes(170000).toString("base64")
+  const chunks=[]
+  let started=false, sends=0
+  const connection={async invoke(_, [op]){
+    if(op.op==="upload"){
+      assert.equal(op.index,chunks.length)
+      if(fail && op.index===1) throw Error("upload interrupted")
+      chunks.push(Buffer.from(op.data,"base64"))
+    }
+    if(op.method==="send"){
+      sends++
+      assert.ok(chunks.length>1)
+      assert.equal(op.payload.chunks,chunks.length)
+      const data=Buffer.concat(chunks)
+      assert.equal(op.payload.bytes,data.length)
+      assert.ok(JSON.parse(gunzipSync(data))[0].content[0].text===prompt)
+      connection.callId=op.callId
+    }
+    if(op.op!=="poll") return {}
+    const {runId,cursor}=op.runs[0]
+    const frames=started?[{t:"result",callId:connection.callId,ok:true},{t:"event",event:{type:"done",data:{result:"ok"}}}]:[{t:"started",handle:{}}]
+    started=true
+    const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
+    return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+  }}
+  const recovery={}
+  const run=async()=>{for await(const _ of askCindyShare(connection,{model:"test",providerId:"p",prompt,recovery,
+    caps:{agents:[{kind:"pi",available:true}],localApplication:true,virtualWorkspace:true,uploadChunkBytes:65536}})){}}
+  if(fail) await assert.rejects(run,/upload interrupted/)
+  else await run()
+  assert.equal(sends,fail?0:1)
+  assert.equal(!!recovery.sendDispatched,!fail)
+})

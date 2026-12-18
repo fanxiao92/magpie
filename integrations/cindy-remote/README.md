@@ -173,3 +173,5 @@ Pi may request another tool before it retrieves the previous result. Each permis
 The base route keeps the supplier default. Eligible Pi models with an explicit larger contextWindowMax and no override get additional requested-budget routes. For 272000 and 872000 the desktop expansion rules produce -ctx-436000 and -ctx-872000. These suffixes are gateway selectors only. They never change the native model, effort or output limit. Longer windows may cost more.
 
 On each new long-window run the plugin passes contextWindowBudget in open.options, then calls getContextUsage before send. If maxTokens is missing or too small, the plugin refuses inference with context_budget_unavailable (HTTP 422). The directory is a list of requestable budgets, not evidence of supplier acceptance. Continuations are scoped to the selected tier. No additional probe runs for the default route.
+
+Open, send and reply payloads above 64 KiB use lossless gzip uploads following Cindy runClient.ts. The operation references the upload only after all chunks are acknowledged.
