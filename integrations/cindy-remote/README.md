@@ -175,3 +175,5 @@ The base route keeps the supplier default. Eligible Pi models with an explicit l
 On each new long-window run the plugin passes contextWindowBudget in open.options, then calls getContextUsage before send. If maxTokens is missing or too small, the plugin refuses inference with context_budget_unavailable (HTTP 422). The directory is a list of requestable budgets, not evidence of supplier acceptance. Continuations are scoped to the selected tier. No additional probe runs for the default route.
 
 Open, send and reply payloads above 64 KiB use lossless gzip uploads following Cindy runClient.ts. The operation references the upload only after all chunks are acknowledged.
+
+Fresh Pi GPT-6.3-Astra runs preflight serialized history and instructions with o200k_base. Estimates exceeding the selected window return context_length_exceeded for native compaction. Resumed runs skip this check. Estimates are never reported as usage.
