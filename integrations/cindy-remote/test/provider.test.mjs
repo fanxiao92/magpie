@@ -171,5 +171,5 @@ test("multi-turn text preserves roles and keeps system instructions separate", (
     { role: "user", content: [{ type: "text", text: "second" }] },
   ] })
   assert.equal(parsed.instructions, "instruction")
-  assert.ok(parsed.prompt.includes(JSON.stringify([{ role: "user", text: "first" }, { role: "assistant", text: "answer" }, { role: "user", text: "second" }])))
+  assert.match(parsed.prompt, /"role":"user".*\nfirst\n.*\n.*"assistant".*\nanswer\n.*\n.*"user".*\nsecond$/)
 });

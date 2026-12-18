@@ -183,3 +183,5 @@ Send a stable X-Magpie-Session and the full conversational history. The backend 
 Each backend retains at most 64 bindings for 30 minutes: native and task identifiers, a history fingerprint and expiration metadata. The session map stores no conversation text or tool output. After eviction, restart, or a changed prefix, only the current client request supplies history. Native restores and parked replies skip full-history preflight. Fresh Astra rebuilds still use the selected context limit. Diagnostics: session_scoped, history_cached, history_resumed, history_fallback.
 
 Successful chat responses also expose X-Cindy-Rebuild-Tokens when available; clients can fall back to the body after an early stream keepalive.
+
+Rebuild renders normalized chat records as JSON metadata and verbatim text with a collision-checked separator. Preserve complete tool pairs and Pi summaries. If the selected window is insufficient, request native client compaction without dropping older messages or replaying tools.
