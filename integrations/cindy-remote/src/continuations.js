@@ -7,6 +7,7 @@ export const continuationKey = (scope, prefixHash, call, text) =>
 // Each backend owns its pending tool replies. A successful take transfers
 // cleanup responsibility to the new request before it can perform any I/O.
 export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout } = {}) {
+  const replyTimeoutMs = 90_000
   const parked = new Map()
   function remove(id, entry, dispose) {
     if (parked.get(id) !== entry) return
@@ -18,8 +19,8 @@ export function createContinuations({ now = () => performance.now(), schedule = 
   return {
     park(id, fingerprint, state, cleanup) {
       if (!id || !fingerprint || !state || typeof cleanup !== "function" || parked.has(id)) return false
-      const entry = { fingerprint, state, cleanup, expires: now() + 15_000 }
-      entry.timer = schedule(() => remove(id, entry, true), 15_000)
+      const entry = { fingerprint, state, cleanup, expires: now() + replyTimeoutMs }
+      entry.timer = schedule(() => remove(id, entry, true), replyTimeoutMs)
       entry.timer.unref?.()
       parked.set(id, entry)
       if (parked.size > 4) remove(...parked.entries().next().value, true)
