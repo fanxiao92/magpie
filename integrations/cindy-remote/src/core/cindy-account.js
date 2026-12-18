@@ -135,9 +135,11 @@ export async function resolveCindyAuthorization(account, runtime, { signal } = {
         state.refreshAt = state.credential.expires - Math.min(5 * 60_000, Math.max(0, (state.credential.expires - Date.now()) / 2));
       })().finally(() => { state.pending = undefined; });
       await state.pending;
+      // Only a handoff or refresh yields after the source check. Revalidate
+      // after that await, but avoid a second vault lock on every warm request.
+      await account.sessionBridge.getAccessToken({ signal });
     }
-    // A switch or logout during handoff must not release a usable Pi credential.
-    await account.sessionBridge.getAccessToken({ signal });
+    signal?.throwIfAborted();
     return { auth: { apiKey: state.credential.access }, source: account.sessionBridge.source };
   }
   // A configured fixed token is used directly, without reading or refreshing
