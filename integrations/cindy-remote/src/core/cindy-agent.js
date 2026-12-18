@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { gzip } from "node:zlib";
 import { promisify, isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
@@ -184,13 +185,17 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       diagnostics?.mark({ open_acknowledged: true });
       diagnostics?.stage("waiting_start");
     }
+    let textBatches = 0;
     for (;;) {
       signal?.throwIfAborted();
+      const pollAt = performance.now();
+      let hasText = false, control = false;
       // Keep this read's run and cursor fixed across transient failures. Only
       // processing a received response below may advance the consumed cursor.
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
       const polled = parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
         connection.reconnect ? () => connection.reconnect() : undefined));
+      let batchBytes = 0;
       for (const run of polled.runs) {
         if (run.runId !== runId) throw diagnosticError("protocol_invalid");
         if (run.missing) throw diagnosticError("session_missing");
@@ -200,6 +205,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
         const skip = cursor - from;
         if (skip < bytes.length) pending = Buffer.concat([pending, bytes.subarray(skip)]);
         cursor = Math.max(cursor, run.cursor);
+        batchBytes += Math.max(0, bytes.length - skip);
         receivedBytes += Math.max(0, bytes.length - skip);
         diagnostics?.mark({ received_bytes: receivedBytes, cursor });
         if (pending.length > 64 * 1024 * 1024) throw diagnosticError("event_too_large");
@@ -209,6 +215,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           pending = pending.subarray(newline + 1);
           const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
+          if (item.t === "event" && item.event?.type === "text") hasText = true;
+          else if (item.t !== "event" || !["status", "thinking"].includes(item.event?.type)) control = true;
           if (item.t === "started") {
             if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
             remember(item.handle?.id);
@@ -340,9 +348,20 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             return;
           }
         }
-        if (done && returned) return;
+        if (done && returned) {
+          diagnostics?.pollBatch?.(batchBytes, 0);
+          return;
+        }
         if (run.done && !done) throw diagnosticError("missing_completion");
       }
+      // Coalesce small text fragments already streaming from an independent
+      // producer. Never delay startup, callbacks, backlog drains or idle reads.
+      textBatches = hasText && !control && !tools?.length && batchBytes > 0 &&
+        batchBytes < 32768 && !pending.length && !done ? textBatches + 1 : 0;
+      const delay = textBatches >= 8 ? Math.max(0, Math.floor(200 - (performance.now() - pollAt))) : 0;
+      diagnostics?.pollBatch?.(batchBytes, delay);
+      if (delay) await sleep(delay, undefined, { signal });
+
     }
   } finally {
     // Cleanup must not replace the last failed operation in the diagnostic.

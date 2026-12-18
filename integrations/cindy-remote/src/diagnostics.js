@@ -132,9 +132,26 @@ export function createDiagnostics({ write = line => console.error(line), now = (
         else if (flags.has(key) && typeof value === "boolean") state[key] = value
       }
     },
+    pollBatch(bytes, delay) {
+      if (finished) return
+      const key = bytes ? "data_polls" : "empty_polls"
+      state[key] = (state[key] || 0) + 1
+      if (delay) state.poll_batch_wait_ms = (state.poll_batch_wait_ms || 0) + delay
+    },
     event(type) {
       if (finished) return
-      milestones.first_remote_event_ms ??= elapsed()
+      const at = elapsed()
+      milestones.first_remote_event_ms ??= at
+      if (state.last_remote_event_ms !== undefined)
+        state.max_event_gap_ms = Math.max(state.max_event_gap_ms || 0, at - state.last_remote_event_ms)
+      state.last_remote_event_ms = at
+      if (type === "thinking") state.first_thinking_ms ??= at
+      if (type === "compact_boundary") state.compact_boundary_ms = at
+      if (type === "text") {
+        state.first_text_event_ms ??= at
+        state.last_text_event_ms = at
+        state.text_events = (state.text_events || 0) + 1
+      }
       state.event_count = (state.event_count || 0) + 1
       state.last_event = eventTypes.has(type) ? type : "other"
     },

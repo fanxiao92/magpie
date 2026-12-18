@@ -219,3 +219,21 @@ test("healthy polling adds no waits, reconnects or recovery log records", async 
   assert.equal(reconnects, 0)
   assert.equal(f.logs.length, 2)
 })
+
+test("sustained text coalesces after startup without losing events or replaying send", async () => {
+  const f = fixture({ healthy: true, onPoll(index, op, { append, response }) {
+    if (index === 1) return response(op)
+    if (index >= 2 && index <= 9) {
+      append({ t: "event", event: { type: "text", data: { text: privateText, isFullText: true } } })
+      return response(op)
+    }
+  } })
+  const result = await f.ask(false)
+  assert.equal(result.status, 200)
+  const log = f.logs.at(-1)
+  assert.equal(log.text_events, 8)
+  assert.equal(log.empty_polls, 1)
+  assert.equal(log.data_polls, 10)
+  assert.ok(log.poll_batch_wait_ms > 0 && log.poll_batch_wait_ms <= 200)
+  assert.equal(f.attempts, 1)
+})
