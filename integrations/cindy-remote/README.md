@@ -194,6 +194,12 @@ Rebuild renders normalized chat records as JSON metadata and verbatim text with 
 
 Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_boundary advances a native-history epoch, preserved across tool handoffs and verified restores. Authoritative status can lower the context watermark; a later foreground inference supersedes it. Background summary receipts never replace foreground usage. No summary text is cached. Native restores and parked replies skip rebuild estimates. On fresh Astra history reconstruction, the estimate checks capacity only; overflow requests Pi's own compaction. /magpie usage distinguishes remote boundaries from local compactions.
 
+### Returning to a Pi branch
+
+Pi's footer and the gateway's rebuild check can report different sizes. After /tree, the remote session may have continued down another branch or already compacted its own history. Restoring that tip would include different messages. A fresh run uses only the selected branch, its tool results and the system instructions.
+
+If the regular Astra rebuild exceeds the selected input window, the gateway tries a shorter, reversible representation before sending anything. It keeps the original call IDs and arguments, pairs results by number and refers to identical blocks of tool output within this request. It counts the new prompt again. If it still exceeds the window, Pi handles compaction as usual. No automatic upgrade to a larger window occurs. The rebuild_estimate and rebuild_saved_tokens diagnostics are local estimates. The supplier can add its own context overhead.
+
 ### Pi summary settings
 
 Cindy Remote recognizes Pi's standalone two-message summarization request by its exact system instruction, with no tools. It keeps that request out of the foreground native session map. Pi 1.10 may need both a history checkpoint and a checkpoint for the start of an unfinished turn. A remote compaction boundary reports usage and does not supply the local checkpoint text. Both Pi steps remain available.

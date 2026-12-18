@@ -2,15 +2,16 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createHistory } from "../src/session-history.js"
 import { shareBackend } from "../src/backend.js"
+import { createDiagnostics } from "../src/diagnostics.js"
 import { chatResponse } from "../src/chat.js"
 
-async function fixture(t, mismatch = false) {
+async function fixture(t, mismatch = false, contextWindow = 272000) {
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
     bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
     connect:async()=>({close(){}, async invoke(channel,[op]) {
-      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow:272000}]}}]}
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow}]}}]}
       if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
         localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op === "open") {
@@ -48,7 +49,7 @@ async function fixture(t, mismatch = false) {
   const first = await ask("stable-id")
   assert.equal(first.content,"answer-1")
   messages.push(first,{role:"user",content:"second input"})
-  return {ask,opens,sends,messages}
+  return {ask,opens,sends,messages,backend,route}
 }
 
 test("a completed native Pi session reopens with the same task identity and only the new user input",async t=>{
@@ -92,4 +93,38 @@ test("the single-use binding stores only identifiers, digest and expiration meta
   assert.deepEqual(Object.keys(binding).sort(),["digest","expires","nativeId","task","timer"])
   assert.match(binding.digest,/^[a-f0-9]{64}$/)
   assert.equal(store.take("key",next), undefined)
+})
+
+test("/tree on the same session sends only the selected branch once, then resumes its new tip", async t => {
+  const {backend,route,messages,opens,sends} = await fixture(t, false, 3408)
+  const output = "a 0123456789".repeat(460) + "\n"
+  messages.splice(1, 2,
+    {role:"assistant", content:"selected", tool_calls:["call_1","call_2"].map(id =>
+      ({type:"function", id, function:{name:"read",arguments:"{}"}}))},
+    {role:"tool", tool_call_id:"call_2", content:output},
+    {role:"tool", tool_call_id:"call_1", content:output},
+    {role:"user", content:"continue from here"})
+  async function ask() {
+    const records = []
+    const diagnostics = createDiagnostics({write:line=>records.push(line)})
+    const res = await chatResponse({model:route.id, messages},route,backend,undefined,diagnostics,"stable-id")
+    const data = await res.json()
+    const marks = diagnostics.complete()
+    assert.equal(res.status,200,data.error?.message)
+    assert.equal(data.cindy_context.epoch,0)
+    return {message:data.choices[0].message, marks, records}
+  }
+  const {message, marks, records} = await ask()
+  assert.ok(marks.rebuild_saved_tokens > 0)
+  assert.ok(marks.rebuild_estimate <= 3408)
+  assert.ok(!JSON.stringify(records).includes("continue from here"))
+  assert.equal(opens[1].options.resumeSessionId, undefined)
+  assert.notEqual(opens[1].sessionId,opens[0].sessionId)
+  assert.ok(sends[1].includes("selected") && sends[1].includes("continue from here"))
+  assert.ok(!sends[1].includes("answer-1") && !sends[1].includes("second input"))
+  messages.push(message, {role:"user", content:"next step"})
+  await ask()
+  assert.equal(opens[2].options.resumeSessionId,"native-2")
+  assert.equal(sends.length,3)
+  assert.equal(sends[2],"next step")
 })
