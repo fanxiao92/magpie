@@ -86,7 +86,9 @@ function shareClient(account, session) {
 async function invokeShare(client, peer, channel, args, timeoutMs) {
   const result = await client.invoke(peer, { channel, args }, timeoutMs);
   if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
-    { code: result.error?.code ?? "REMOTE_ERROR" });
+    { code: result.error?.code ?? "REMOTE_ERROR",
+      ...(channel === REMOTE_AGENT_CHANNEL && args[0]?.op === "open"
+        ? { upstreamStatus: result.error?.upstreamStatus ?? result.error?.status ?? result.error?.statusCode } : {}) });
   return result.result;
 }
 

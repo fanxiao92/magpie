@@ -98,7 +98,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
           const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
           const assistant = transcript.at(-2), result = transcript.at(-1)
           const call = assistant?.tool_calls?.[0]
-          const state = result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
+          const state = !recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
             ? parked.take(call.id, continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)) : undefined
           state?.release()
           continuation = { state, transcript, result: result.text, park(call, text, pending) {
@@ -113,7 +113,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         const key = request.sessionKey && continuation && transcriptKey([request.sessionKey, keyOf(row),
           route.legacyId, selected.contextWindowBudget, thinking, request.instructions, request.tools])
         diagnostics?.mark({ session_scoped: !!key })
-        const binding = sessions.take(key, transcript)
+        // A native binding is single-use. An open retry must keep its own
+        // binding and must never claim a newer history or parked tool.
+        if (recovery?.retryOpen && request.retryBinding && request.retryBinding.key !== key) throw diagnosticError("authorization_revoked")
+        const binding = recovery?.retryOpen ? request.retryBinding?.binding : sessions.take(key, transcript)
+        delete request.retryBinding
         let history = binding ? {task:binding.task, resume:binding.nativeId} : {}
         if (route.agentKind === "pi") {
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
@@ -132,7 +136,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
             yield* run(transcript.at(-1).text)
           } catch (error) {
             // No second paid operation, even if the send receipt was lost.
-            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || error.status === 422) throw error
+            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || error.status === 422) throw error
+            if (recovery.openFailure) {
+              request.retryBinding = { key, binding }
+              throw error
+            }
             diagnostics?.mark({history_fallback:true})
             history = {}
             request.remoteContext = remoteContext()

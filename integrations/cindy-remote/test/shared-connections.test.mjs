@@ -165,3 +165,14 @@ test("cancelled, released and shutdown leases cannot revive a read connection", 
   assert.equal(f.starts, 1)
   assert.equal(f.stops, 1)
 })
+
+test("an open rejection keeps the upstream status even without a code", async t => {
+  fixture(t)
+  const a = account()
+  t.after(() => shares.closeSharedConnections(a))
+  const lease = await shares.connectShare(a, session(), share(), { shared: true })
+  lease.client.invoke = async () => ({ ok:false, error:{ status:403, message:"private" } })
+  await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL, [{ op:"open" }]),
+    error => error.code === "REMOTE_ERROR" && error.upstreamStatus === 403)
+  lease.close()
+})

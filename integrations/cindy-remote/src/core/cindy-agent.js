@@ -4,7 +4,7 @@ import { promisify, isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError, clientError } from "../diagnostics.js";
-import { createPollRecovery, validGroupSwitchToken } from "../recovery.js";
+import { createPollRecovery, openFailureKind, validGroupSwitchToken } from "../recovery.js";
 
 const compress = promisify(gzip);
 
@@ -126,6 +126,14 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     const began = Date.now();
     let ok = false;
     try { const result = await connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout); ok = true; return result; }
+    catch (error) {
+      // Opening also includes local encoding and possible chunk uploads.
+      // Only a failure of the actual open RPC can authorize an open retry.
+      if (operation.op === "open" && agentKind === "pi" && recovery) {
+        recovery.openFailure = { kind: openFailureKind(error), closed: false };
+      }
+      throw error;
+    }
     finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, Date.now() - began, timeout, ok); }
   };
   const invoke = async operation => {
@@ -399,7 +407,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     signal?.removeEventListener("abort", abort);
     if (opened && !parked) {
       const began = performance.now();
-      await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
+      try {
+        const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
+        if (recovery?.openFailure) recovery.openFailure.closed = result !== false && result?.ok !== false;
+      } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
       diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
     }
   }

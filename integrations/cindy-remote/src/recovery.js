@@ -67,11 +67,27 @@ export function createPollRecovery(options = {}) {
   return { read:retryOnLink(options, "poll") }
 }
 
+// Only a rejected open RPC may use this exception. Unknown codes can be
+// policy or input errors. Never infer a transport fault from the error text.
+export function openFailureKind(error) {
+  const failure = classifyFailure(error, false)
+  if (failure.reason !== "unknown") return failure.reason
+  if (failure.upstream_status) return "http_rejection"
+  if (failure.source_code || error?.cause || error?.name !== "Error") return "other_rejection"
+  if (error.code === "REMOTE_ERROR") return "remote_error"
+  return error.code == null ? "unclassified" : "other_rejection"
+}
+
 function modeFor(error, recovery, exposed, signal) {
   if (signal?.aborted || exposed) return undefined
   const failure = classifyFailure(error, false)
   if (["context_length_exceeded", "cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
     "model_unavailable", "capability_unsupported", "protocol_invalid", "text_prefix_changed"].includes(failure.reason)) return undefined
+  // A generic Pi startup error gets one chance on the initial, unsent
+  // request. It cannot extend another retry chain or borrow a send receipt.
+  if (recovery.retryOpen && !recovery.sendDispatched) return undefined
+  if (failure.reason === "unknown" && recovery.openFailure?.closed && !recovery.sendDispatched &&
+      ["unclassified", "remote_error"].includes(recovery.openFailure.kind)) return "open_retry"
   // O issues this only for a machine-scoped failure with another authorized
   // member. Reopening keeps the task id so O can exclude failed members.
   if (validGroupSwitchToken(recovery.nextGroupSwitchToken)) return "group_switch"
@@ -91,7 +107,7 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
   for (let attempt = 1; attempt <= budget; attempt++) {
     signal?.throwIfAborted()
     diagnostics?.beginAttempt(attempt, budget, mode)
-    const recovery = { sessionId, sendDispatched: false, pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
+    const recovery = { sessionId, sendDispatched: false, retryOpen: mode === "open_retry", pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
     let exposed = false
     try {
       for await (const event of stream(recovery)) {
@@ -102,7 +118,7 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
       return
     } catch (error) {
       const nextMode = !recovery.segmented && !recovery.resumed && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
-      if (!nextMode) throw error
+      if (!nextMode || (nextMode === "open_retry" && attempt !== 1)) throw error
       const baseMs = retryDelaysMs[attempt - 1]
       const ms = baseMs + Math.round(baseMs * 0.2 * random())
       diagnostics?.retry(error, nextMode, ms)
