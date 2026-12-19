@@ -5,9 +5,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestHostMemoryLimits(t *testing.T) {
+	soft, hard := 512, 640
+	if runtime.GOOS == "windows" {
+		soft, hard = 1024, 1280
+	}
+	if heavyMB != soft || heavyHardMB != hard {
+		t.Fatalf("host memory limits %d/%d MiB, want %d/%d on %s", heavyMB, heavyHardMB, soft, hard, runtime.GOOS)
+	}
+	if heavyGrace != 5*time.Minute || heavyEvery != time.Minute || heavyAfter != 10*time.Minute {
+		t.Fatalf("unexpected grace, sampling interval or warmup: %v %v %v", heavyGrace, heavyEvery, heavyAfter)
+	}
+}
 
 // heavyFor sets the host's memory bound for one test (heavyMB and its
 // timing), checked every 20ms from the host's start.

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1432,13 +1433,21 @@ var (
 // room for that twice over. The host checks every heavyEvery, once it
 // has been up heavyAfter. A fetch can park a reply in this host even
 // after its caller has received the response. Allow a bounded wait for
-// both to drain, but leave headroom below the reported 783 MiB failure.
+// both to drain. Windows hosts serving long tool sessions have crossed
+// 512 MiB during normal work. Keep the smaller limits elsewhere for
+// machines such as the Linux server above.
+func hostMemoryLimits() (int, int) {
+	if runtime.GOOS == "windows" {
+		return 1024, 1280
+	}
+	return 512, 640
+}
+
 var (
-	heavyMB     = 512
-	heavyHardMB = 640
-	heavyGrace  = 5 * time.Minute
-	heavyAfter  = 10 * time.Minute
-	heavyEvery  = time.Minute
+	heavyMB, heavyHardMB = hostMemoryLimits()
+	heavyGrace           = 5 * time.Minute
+	heavyAfter           = 10 * time.Minute
+	heavyEvery           = time.Minute
 )
 
 // recycle replaces h, when it is still the host calls go to, as a plugin
