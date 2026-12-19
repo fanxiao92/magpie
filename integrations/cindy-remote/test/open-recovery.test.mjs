@@ -178,3 +178,44 @@ test("the retry requires current share access before checking the peer",async t 
   assert.equal(f.calls.includes("check"),false)
   assert.deepEqual(f.sends,[])
 })
+
+test("a successful reopen keeps its own receipt and the previous cleanup in metadata",async t => {
+  const f = await fixture(t,{fail:firstOpenFails})
+  await f.ask()
+  const retry = f.logs.find(row => row.event === "retry"), end = f.logs.at(-1)
+  assert.equal(retry.open_failure_kind,"unclassified")
+  assert.equal(retry.open_cleanup_ok,true)
+  assert.equal(retry.last_operation,"open")
+  assert.equal(retry.recovery_mode,"open_retry")
+  assert.equal(end.open_retry_scheduled,true)
+  assert.equal(end.open_retry_started,true)
+  assert.equal(end.open_retry_peer_ready,true)
+  assert.equal(end.open_retry_acknowledged,true)
+  assert.equal(end.open_failure_kind,undefined)
+  assert.equal(end.event,"complete")
+})
+
+test("failure metadata distinguishes a rejected open, an upload and an unavailable peer",async t => {
+  for (const [fields,kind] of [[{code:"REMOTE_ERROR"},"remote_error"],[{code:secret},"other_rejection"],
+    [{status:503},"http_rejection"],[{code:"FORBIDDEN"},"authorization_revoked"]]) {
+    const f = await fixture(t,{fail:name => name === "close" ? fault() : name === "open" && fault(fields)})
+    await f.ask()
+    assert.equal(f.logs.at(-1).open_cleanup_ok,false)
+    assert.equal(f.logs.at(-1).open_failure_kind,kind)
+  }
+  const upload = await fixture(t,{fail:name => name === "upload" && fault()})
+  await upload.ask({messages:[{role:"system",content:"x".repeat(70000)},...upload.messages]})
+  assert.equal(upload.logs.at(-1).open_dispatched,false)
+  assert.equal(upload.logs.at(-1).open_failure_kind,undefined)
+  const peer = await fixture(t,{fail:firstOpenFails,onConnect:() => ({async reconnect() { throw fault() }})})
+  await peer.ask()
+  assert.equal(peer.logs.at(-1).open_retry_peer_ready,false)
+  assert.equal(peer.logs.at(-1).open_dispatched,false)
+  assert.equal(peer.logs.at(-1).open_retry_acknowledged,undefined)
+})
+
+test("an open classification never exposes unapproved fields",() => {
+  const d = createDiagnostics({write:()=>{}})
+  d.mark({open_failure_kind:secret,open_cleanup_ok:secret,open_retry_peer_ready:secret})
+  assert.doesNotMatch(JSON.stringify(d.complete()),/private-fixture-value/)
+})

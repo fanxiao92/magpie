@@ -35,3 +35,33 @@ test("diagnostics are opened only after the entire usage index is ready", async 
   assert.equal(report.http_200_reasons.text_prefix_changed,1)
   assert.equal(report.unconfirmed,1799)
 })
+
+const openRow = (n,event,extra={}) => JSON.stringify({schema:1,diagnostic_id:id(n),event,started_at_ms:100000,
+  open_retry_scheduled:true,private:"private",...extra})
+
+test("open recovery counts deduplicated diagnostics even when a 409 has no response ID",async () => {
+  const started = {open_retry_started:true}
+  const opened = {...started,open_retry_peer_ready:true,open_retry_acknowledged:true}
+  const report = await streamHealth([usage(1)],[
+    openRow(1,"retry"),openRow(1,"complete",opened),openRow(1,"complete",opened),
+    openRow(2,"failure",{...started,reason:"unknown"}),
+    openRow(3,"retry"),openRow(3,"failure",{reason:"cancelled"}),
+    openRow(4,"retry"),openRow(4,"retry"),openRow(5,"failure",{...opened,reason:"remote_model_error"}),
+    openRow(6,"complete",{...opened,started_at_ms:101000}),
+    openRow(7,"failure",{started_at_ms:99999}),openRow(8,"retry",{diagnostic_id:"private"}),
+    openRow(9,"complete",{open_retry_scheduled:"private"}),diag(10,"complete")
+  ],100000,101000)
+  assert.deepEqual(report.open_recovery,{scheduled:5,started:3,peer_ready:2,acknowledged:2,
+    succeeded:1,failed:2,cancelled:1,unconfirmed:1,success_rate:1/3})
+  assert.equal(report.requests,1)
+  assert.doesNotMatch(JSON.stringify(report),/private|cr_|chatcmpl/)
+})
+
+test("a cancelled wait or missing outcome cannot inflate open success",async () => {
+  const report = await streamHealth([],[
+    openRow(1,"failure",{reason:"cancelled"}),openRow(2,"retry")
+  ],100000,101000)
+  assert.equal(report.open_recovery.success_rate,null)
+  assert.equal(report.open_recovery.started,0)
+  assert.equal(report.open_recovery.unconfirmed,1)
+})

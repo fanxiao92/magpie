@@ -98,8 +98,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
           // relay after discovery and restore only a missing handshake.
           diagnostics?.stage("share_connect")
           signal?.throwIfAborted()
+          diagnostics?.mark({ open_retry_peer_ready: false })
           await connection.reconnect()
           signal?.throwIfAborted()
+          diagnostics?.mark({ open_retry_peer_ready: true })
           diagnostics?.stage("model_lookup")
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)

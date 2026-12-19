@@ -16,7 +16,7 @@ const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["summary_parts", "summary_part", "summary_target_tokens", "summary_output_tokens", "remote_epoch", "remote_context_tokens", "remote_window", "remote_pre_tokens", "remote_post_tokens", "remote_compact_at", "rebuild_estimate", "rebuild_limit", "rebuild_saved_tokens", "upload_bytes", "upload_chunks", "requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
-const flags = new Set(["pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
+const flags = new Set(["open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
   "summary_over_target", "pi_summary", "remote_compacted", "remote_auto", "history_resumed", "history_fallback", "history_cached", "session_scoped", "open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const summaryEfforts = new Set(["none", "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
@@ -112,12 +112,14 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
       }
+      if (mode === "open_retry") meta.open_retry_started = true
       meta.attempt = attempt; meta.max_attempts = max; meta.retry_count = attempt - 1
       meta.recovery_mode = ["initial", "reconnect", "open_retry", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
     },
     retry(error, mode, delayMs) {
       if (finished) return
       if (!["reconnect", "open_retry", "group_switch", "transient_retry"].includes(mode)) return
+      if (mode === "open_retry") meta.open_retry_scheduled = true
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
     },
@@ -163,7 +165,14 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       if (finished) return
       for (const [key, value] of Object.entries(values)) {
         if (numbers.has(key) && Number.isSafeInteger(value) && value >= 0) state[key] = value
-        else if (flags.has(key) && typeof value === "boolean") state[key] = value
+        else if (flags.has(key) && typeof value === "boolean") {
+          state[key] = value
+          if (key === "open_acknowledged" && value && meta.recovery_mode === "open_retry") meta.open_retry_acknowledged = true
+        }
+        else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
+        else if (key === "open_failure_kind") {
+          state[key] = ["unclassified", "remote_error", "http_rejection", "other_rejection"].includes(value) ? value : safeReason(value)
+        }
         else if (key === "text_conflict" && ["snapshot","final_snapshot","completion"].includes(value)) state[key] = value
         else if (key === "summary_kind" && (value === "history" || value === "turn_prefix")) state[key] = value
         else if (key === "summary_effort" && summaryEfforts.has(value)) state[key] = value

@@ -138,6 +138,8 @@ SSE 和 JSON 使用相同保守边界；已经有局部回答时不把另一次�
 
 `retry` 日志包含同一个 `diagnostic_id`、失败尝试的阶段／原因、下一次尝试号、随机错峰后的计划等待 `retry_delay_ms`（毫秒）以及 `recovery_mode`（`reconnect`、`open_retry`、`group_switch`、`transient_retry`）。终态记录报告实际尝试次数；`group_switch_offered`／`group_switch_requested` 只记录布尔值。换机凭证、会话标识、真实电脑身份和请求内容不会写入日志。
 
+Pi 打开失败时，`open_failure_kind` 记录固定分类，`open_cleanup_ok` 表示是否确认清理。离线健康检查的 `open_recovery` 按诊断开始时间去重，包含没有响应 ID 的 409。可分别查看计划重试、开始尝试、连接就绪、收到打开回执和请求最终完成的数量。`success_rate` 为成功数除以成功与失败之和，取消及结果未知的请求单列。没有确定结果时返回 null。
+
 这是 cindy-remote 自身的恢复，保持现有 409 错误码，不把所有 409 都改为可重试。每个请求结束后丢弃换机凭证，不将它写入磁盘、客户端报错或其他请求。
 
 ## Resume interrupted result reads

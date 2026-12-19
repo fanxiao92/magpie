@@ -12,13 +12,28 @@ async function* lines(path) {
 const diagnosticId = /^cr_[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
 const timestamp = value => typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : Date.parse(value)
 
+// A failed open can end before the gateway has a response ID. Use the
+// diagnostic start window for this separate cohort, including lost terminals.
+function openRecoveryStats(records) {
+  const stats = {scheduled:records.size, started:0, peer_ready:0, acknowledged:0,
+    succeeded:0, failed:0, cancelled:0, unconfirmed:0}
+  for (const record of records.values()) {
+    if (record.started) stats.started++
+    if (record.ready) stats.peer_ready++
+    if (record.acknowledged) stats.acknowledged++
+    stats[record.outcome]++
+  }
+  const decided = stats.succeeded + stats.failed
+  return {...stats, success_rate:decided ? stats.succeeded / decided : null}
+}
+
 // The usage row owns the window and request count. Terminal diagnostics
 // supply outcomes. Never print error bodies, selectors or correlation keys.
 export async function streamHealth(usage, diagnostics, from, to) {
   if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw Error("invalid interval")
   const out = { requests:0, succeeded:0, failed:0, cancelled:0, unconfirmed:0,
     http_200_failed:0, http_200_reasons:{}, malformed:0 }
-  const rows = [], wanted = new Map()
+  const rows = [], wanted = new Map(), reopens = new Map()
   for await (const line of usage) {
     let row
     try { row = JSON.parse(line) } catch { out.malformed++; continue }
@@ -36,7 +51,21 @@ export async function streamHealth(usage, diagnostics, from, to) {
     if (offset < 0) continue
     let d
     try { d = JSON.parse(line.slice(offset)) } catch { out.malformed++; continue }
-    if (d?.schema !== 1 || !wanted.has(d.diagnostic_id) || !["complete","failure"].includes(d.event)) continue
+    if (d?.schema !== 1) continue
+    if (d.open_retry_scheduled === true && Number.isSafeInteger(d.started_at_ms) &&
+        from <= d.started_at_ms && d.started_at_ms < to && typeof d.diagnostic_id === "string" &&
+        diagnosticId.test(d.diagnostic_id) && ["retry","complete","failure"].includes(d.event)) {
+      const previous = reopens.get(d.diagnostic_id)
+      if (!previous || previous.outcome === "unconfirmed" || d.event === "failure") {
+        reopens.set(d.diagnostic_id, {
+          started:d.open_retry_started === true, ready:d.open_retry_peer_ready === true,
+          acknowledged:d.open_retry_acknowledged === true,
+          outcome:d.event === "complete" ? "succeeded" : d.event === "retry" ? "unconfirmed" :
+            d.reason === "cancelled" ? "cancelled" : "failed",
+        })
+      }
+    }
+    if (!wanted.has(d.diagnostic_id) || !["complete","failure"].includes(d.event)) continue
     if (wanted.get(d.diagnostic_id)?.event === "failure") continue
     wanted.set(d.diagnostic_id, { event:d.event, reason:safeReason(d.reason) })
   }
@@ -54,6 +83,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
     } else if (status === 200 && d?.event === "complete") out.succeeded++
     else out.unconfirmed++
   }
+  if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
   return out
 }
 

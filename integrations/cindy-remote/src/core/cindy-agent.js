@@ -122,6 +122,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   // bounded startup/long-poll budget without replaying an ambiguous request.
   let cleaning = false;
   const dispatch = async operation => {
+    if (operation.op === "open") {
+      // A failed upload is not a dispatched open. Once invoked, even a
+      // timed-out open may need cleanup.
+      opened = true;
+      diagnostics?.mark({ open_dispatched: true });
+    }
     const timeout = operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000;
     const began = Date.now();
     let ok = false;
@@ -194,9 +200,6 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     } else {
       diagnostics?.stage("opening");
       onStage("opening");
-      // Mark before dispatch: even a timed-out open may have created a run.
-      opened = true;
-      diagnostics?.mark({ open_dispatched: true });
       await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
       diagnostics?.mark({ open_acknowledged: true });
       diagnostics?.stage("waiting_start");
@@ -411,6 +414,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
         if (recovery?.openFailure) recovery.openFailure.closed = result !== false && result?.ok !== false;
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
+      if (recovery?.openFailure) {
+        diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_cleanup_ok: recovery.openFailure.closed });
+      }
       diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
     }
   }
