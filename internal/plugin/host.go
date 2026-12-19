@@ -479,7 +479,8 @@ type host struct {
 	loaded   []Loaded
 	// renewing is how many sign-ins the host is renewing: stop lets them
 	// end, their new tokens saved, before it kills the host
-	renewing atomic.Int32
+	renewing   atomic.Int32
+	reloadHeld atomic.Bool // a reply is parked between two fetches
 	// slots bounds every live or retiring call together (see callLimit), so
 	// neither the calls nor the control backlog can grow without bound.
 	slots chan struct{}
@@ -1571,6 +1572,8 @@ func (h *host) dispatch(m message) {
 			// the host read plugin-auth.json from its last good
 			// generation (#1505): the GUI says so
 			lastgood.Noted(AuthPath(), m.Said)
+		case "reloadHold":
+			h.reloadHeld.Store(m.Count > 0)
 		case "renewing":
 			h.renewing.Store(int32(m.Count))
 		case "signIn":

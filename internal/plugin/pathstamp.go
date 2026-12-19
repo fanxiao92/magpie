@@ -103,3 +103,27 @@ func stampPath(b *strings.Builder, root string) {
 		return nil
 	})
 }
+
+func pathEditOnly(before, after string) bool {
+	a, oldPaths, ok := strings.Cut(before, "|")
+	b, newPaths, found := strings.Cut(after, "|")
+	return ok && found && a == b && oldPaths != newPaths &&
+		!strings.Contains(newPaths, "\x00held\n")
+}
+
+// Called under listSeen. Never wait for hostMu here: a host starting up
+// can itself look at the plugin list. A busy host gets one bounded grace
+// period from the first edit, even if more edits or tools follow.
+func deferPathReload(now time.Time) bool {
+	if listSeen.pathDeadline.IsZero() {
+		listSeen.pathDeadline = now.Add(65 * time.Minute)
+	}
+	if !now.Before(listSeen.pathDeadline) {
+		return false
+	}
+	if !hostMu.TryLock() {
+		return true
+	}
+	defer hostMu.Unlock()
+	return current != nil && current.alive() && (len(current.streams) != 0 || current.reloadHeld.Load())
+}

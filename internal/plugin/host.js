@@ -1626,6 +1626,19 @@ function servers(mod) {
   return out
 }
 
+// A parked callback has no live fetch slot. Tell Go when the first one
+// appears and the last one leaves, in the same FIFO as response frames.
+let reloadHolds = 0
+function holdReload() {
+  if (++reloadHolds === 1) send({ event: "reloadHold", count: 1 })
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
+    if (--reloadHolds === 0) send({ event: "reloadHold", count: 0 })
+  }
+}
+
 async function loadPlugins(list) {
   const input = {
     client: makeClient(),
@@ -1644,7 +1657,7 @@ async function loadPlugins(list) {
     // (provider.AskedOnly) for another model only when Settings names it,
     // and tells no other magpie it searches, whatever the plugin says of
     // its search: agy-cli says its searches only then (tmr11235 on X)
-    magpie: { option: optionValue, options: optionValues, load: reportLoad, tag: reportTag, usage: reportUsage, account: keyFor, cardActions: true, askedOnlySearches: true },
+    magpie: { holdReload, option: optionValue, options: optionValues, load: reportLoad, tag: reportTag, usage: reportUsage, account: keyFor, cardActions: true, askedOnlySearches: true },
   }
   // pi's packages and extensions are loaded as pi loads them (pi.js)
   let pi

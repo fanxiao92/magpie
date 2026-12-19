@@ -354,9 +354,10 @@ func saveUnseen(l List) error {
 // what of it the host is handed (hostPart)
 var listSeen struct {
 	sync.Mutex
-	stamp string
-	host  string
-	set   bool
+	stamp        string
+	host         string
+	set          bool
+	pathDeadline time.Time
 }
 
 // seeList notes the current list and what the host loads from it
@@ -370,6 +371,7 @@ func seeList(set bool) {
 	}
 	listSeen.Lock()
 	listSeen.stamp, listSeen.host, listSeen.set = st, hp, set
+	listSeen.pathDeadline = time.Time{}
 	listSeen.Unlock()
 }
 
@@ -434,6 +436,13 @@ func checkList() bool {
 	first := !listSeen.set
 	moved := listSeen.set && listSeen.stamp != st
 	prev, was := listSeen.stamp, listSeen.host
+	// Keep comparing the old stamp until the host can be replaced. Never
+	// delay a list, installed dependency or explicit lifecycle change.
+	if moved && pathEditOnly(prev, st) && deferPathReload(time.Now()) {
+		listSeen.Unlock()
+		return false
+	}
+	listSeen.pathDeadline = time.Time{}
 	listSeen.stamp, listSeen.set = st, true
 	listSeen.Unlock()
 	if !first && !moved {

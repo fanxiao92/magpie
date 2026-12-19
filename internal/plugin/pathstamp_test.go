@@ -125,3 +125,69 @@ func TestPathsLookedAtOnceASecond(t *testing.T) {
 		t.Fatal("the edit wasn't seen once pathsEvery went by")
 	}
 }
+
+func TestPathPluginEditWaitsForToolReply(t *testing.T) {
+	storeSandbox(t)
+	every := pathsEvery
+	pathsEvery = 0
+	t.Cleanup(func() { pathsEvery = every })
+	dir := t.TempDir()
+	file := filepath.Join(dir, "index.js")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a")
+	b, _ := json.Marshal(List{Plugins: []Entry{{Spec: dir}}})
+	writeList(t, string(b))
+	seeList(true)
+	prev := hostStale.Swap(false)
+	hostMu.Lock()
+	old := current
+	h := &host{dead: make(chan struct{}), streams: make(chan struct{}, 1)}
+	current = h
+	hostMu.Unlock()
+	t.Cleanup(func() {
+		hostMu.Lock()
+		current = old
+		hostMu.Unlock()
+		hostStale.Store(prev)
+		seeList(false)
+	})
+	h.streams <- struct{}{}
+	write("ab")
+	if checkList() || hostStale.Load() {
+		t.Fatal("the response can still park a tool")
+	}
+	h.dispatch(message{Event: "reloadHold", Count: 1})
+	<-h.streams
+	write("abc")
+	if checkList() || hostStale.Load() {
+		t.Fatal("an edit replaced the host holding the reply")
+	}
+	h.dispatch(message{Event: "reloadHold"})
+	if !checkList() || !hostStale.Swap(false) || checkList() {
+		t.Fatal("edits should trigger one reload after the last reply")
+	}
+	h.dispatch(message{Event: "reloadHold", Count: 1})
+	write("abcd")
+	if checkList() {
+		t.Fatal("next edit did not wait")
+	}
+	listSeen.Lock()
+	listSeen.pathDeadline = time.Now().Add(-time.Second)
+	listSeen.Unlock()
+	if !checkList() || !hostStale.Swap(false) {
+		t.Fatal("a leaked hold blocked path edits forever")
+	}
+	write("abcde")
+	if checkList() {
+		t.Fatal("a new edit must get a fresh deadline")
+	}
+	writeList(t, "{}")
+	if !checkList() || !hostStale.Swap(false) {
+		t.Fatal("removing a plugin must not wait for a reply")
+	}
+}

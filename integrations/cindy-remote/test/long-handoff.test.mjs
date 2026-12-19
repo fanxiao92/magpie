@@ -220,3 +220,26 @@ test("a delayed hold cannot revive an expired reply", async () => {
   assert.equal(store.take("late", "exact"), undefined)
   assert.deepEqual(closed, ["late"])
 })
+
+test("path reload holds span every parked reply and release once on every exit", () => {
+  let pending = 0
+  const store = createContinuations({ capacity:2, holdReload() {
+    pending++
+    return () => { pending-- }
+  } })
+  const park = id => store.park(id, "scope", { id }, () => {})
+  park("first")
+  assert.equal(park("first"), false)
+  assert.equal(pending, 1)
+  park("second")
+  park("third")
+  assert.equal(pending, 2)
+  store.take("second", "wrong")
+  assert.equal(pending, 1)
+  store.take("third", "scope")
+  assert.equal(pending, 0)
+  park("last")
+  store.clear()
+  store.clear()
+  assert.equal(pending, 0)
+})

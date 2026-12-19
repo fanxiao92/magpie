@@ -13,11 +13,12 @@ const holdIntervalMs = 60_000
 // Each backend owns its pending tool replies. A successful take transfers
 // cleanup responsibility to the new request before it can perform any I/O.
 export function createContinuations({ now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout,
-  capacity = 24 } = {}) {
+  capacity = 24, holdReload } = {}) {
   const parked = new Map()
   function remove(id, entry, outcome) {
     if (parked.get(id) !== entry) return
     parked.delete(id)
+    try { entry.releaseReload?.() } catch {}
     cancel(entry.timer)
     if (entry.pulse) cancel(entry.pulse)
     entry.controller?.abort()
@@ -43,6 +44,7 @@ export function createContinuations({ now = () => performance.now(), schedule = 
       }
       entry.timer = schedule(expire, replyTimeoutMs)
       entry.timer.unref?.()
+      try { entry.releaseReload = holdReload?.() } catch {}
       parked.set(id, entry)
       if (parked.size > capacity) remove(...parked.entries().next().value, "evicted")
       if (hold) {

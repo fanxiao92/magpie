@@ -5,9 +5,9 @@ import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.j
 export const PROVIDER = "cindy-remote"
 const MARKER = "cindy-encrypted-local-session"
 
-export function createPlugin({ directory }, options = {}, deps = {}) {
+export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
   const make = deps.createBackend || createBackend
-  const settings = { directory, share: options.share, shareRegion: options.shareRegion }
+  const settings = { directory, ...(magpie?.holdReload && { holdReload: magpie.holdReload }), share: options.share, shareRegion: options.shareRegion }
   const backends = new Map()
   const catalogs = new Map()
   const now = deps.now || Date.now

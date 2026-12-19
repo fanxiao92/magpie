@@ -571,3 +571,7 @@ remembering its layer (`Source`):
   every language, 1100 and 420 points.
 - By hand, under a sandbox HOME: `magpie plugin builtin`, `magpie plugin
   builtin on groups`, `magpie plugin dump`, and a plugins.yml broken by hand.
+
+## Path edits while a tool is running
+
+[checkList](../../internal/plugin/store.go) keeps the last observed path stamp while a host fetch is in flight or the host has a pending reply. A plugin can call `input.magpie.holdReload()` when parking a callback and invoke the returned release function on every exit. [The Bun host](../../internal/plugin/host.js) reports only the first hold and last release. The next check after draining applies all path edits together. [The deadline](../../internal/plugin/pathstamp.go) is 65 minutes from the first edit, independent of later edits. List changes, installed dependency changes, inaccessible paths, explicit restarts and shutdown do not wait for a callback. See [path edit tests](../../internal/plugin/pathstamp_test.go).

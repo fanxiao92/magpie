@@ -12,7 +12,7 @@ import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult } from "./core/cindy-upstream/link.js"
 import { diagnosticError } from "./diagnostics.js"
 
-export async function createBackend(config, { directory, share, shareRegion }) {
+export async function createBackend(config, { directory, share, shareRegion, holdReload }) {
   const bridge = createCindySessionBridge(config)
   try {
     const device = await loadCindyDevice(join(directory, "cindy-remote"))
@@ -20,14 +20,14 @@ export async function createBackend(config, { directory, share, shareRegion }) {
       ...(bridge.region === "cn" ? { endpoints: CINDY_CN } : {}) })
     const region = shareRegion || bridge.region
     if (!["cn", "global"].includes(region)) throw new Error("shareRegion must be cn or global")
-    return shareBackend({ bridge, account, region, share })
+    return shareBackend({ bridge, account, region, share, holdReload })
   } catch (error) { bridge.close(); throw error }
 }
 
-export function shareBackend({ bridge, account, region, share, list = receivedShares, connect = connectShare }) {
+export function shareBackend({ bridge, account, region, share, holdReload, list = receivedShares, connect = connectShare }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
   const session = signal => list(account, null, { region, signal })
-  const cache = createMetadataCache(), parked = createContinuations(), sessions = createHistory()
+  const cache = createMetadataCache(), parked = createContinuations({ holdReload }), sessions = createHistory()
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
