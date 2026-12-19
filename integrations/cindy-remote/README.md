@@ -227,3 +227,13 @@ Optional plugin settings can be merged into the existing package options alongsi
 For tool-free output, the first seven small text reads stay immediate. From the eighth, the adapter spaces read starts up to 200 ms apart, counting time already spent in the read. Passive handle snapshots can accompany text or arrive separately. A standalone metadata read never sleeps. Callbacks, stop and switch signals, partial frames, empty reads, batches of 32 KiB or more and requests with tools keep the immediate path. Cancellation interrupts any added wait.
 
 The diagnostic record counts decisions in poll_batch_reasons. Look for warmup, metadata, batched, slow (the read already took the interval), control, tools, partial, backlog, idle and terminal. poll_state_batches counts reads with handle snapshots. poll_batch_wait_ms totals the planned delay and is absent if none was added. RPC totals can also include failed reads with no scheduling decision. No event bodies or state values are logged.
+
+### Streaming health
+
+An SSE response can fail after HTTP 200. Its terminal diagnostic records `stream_http_status` and `stream_outcome` (complete, failure or cancelled). Read an interval of gateway usage and plugin stderr offline with Node. Use ISO timestamps including the time zone. The end is exclusive.
+
+```sh
+node scripts/stream-health.mjs usage.jsonl magpie-autostart.stderr.log 2026-12-18T18:00:00+08:00 2026-12-19T08:39:00+08:00
+```
+
+Only counters and known reason names are printed. Exit 1 flags failures behind HTTP 200. Exit 2 flags unreadable or incomplete data, including HTTP 200 without a terminal diagnostic or explicit error. Other HTTP failures and caller cancellations have separate counts in the report. No model or gateway request is sent.

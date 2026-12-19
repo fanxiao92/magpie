@@ -9,6 +9,7 @@ const reasons = new Set(["context_length_exceeded", "timeout", "connection_lost"
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
   "usage_limit", "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
   "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
+export const safeReason = reason => reasons.has(reason) ? reason : "unknown"
 const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN",
   "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
@@ -86,9 +87,14 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     rpc_totals: Object.fromEntries(Object.entries(rpcTotals).map(([key, value]) => [key, { ...value }])),
     stages: history.slice(-16), operations: rpc.slice(-8), replayed: (meta.retry_count || 0) > 0 })
   const emit = record => { try { write("[cindy-remote] " + JSON.stringify(record)) } catch { /* Logging cannot fail or replay a model request. */ } }
+  let streamStarted = false
   const finish = (event, error, aborted = false) => {
     if (finished) return finished
     finished = { ...snapshot(), event, ...(event === "failure" ? classifyFailure(error, aborted || activeSignal?.aborted) : {}) }
+    if (streamStarted) {
+      finished.stream_http_status = 200
+      finished.stream_outcome = finished.reason === "cancelled" ? "cancelled" : event
+    }
     emit(finished)
     return finished
   }
@@ -151,6 +157,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       meta.engine = ["pi", "codex", "claude-code"].includes(route?.agentKind) ? route.agentKind : "unknown"
       if (typeof route?.model === "string") meta.model_ref = createHash("sha256").update(route.model).digest("hex").slice(0, 16)
     },
+    streamStarted() { streamStarted = true },
     signal(value) { activeSignal = value },
     mark(values) {
       if (finished) return

@@ -98,6 +98,8 @@ test("SSE failures retain the diagnostic and never emit a successful terminal fr
   const error = body.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))).find(value => value.error).error
   assert.equal(response.status, 200)
   assert.equal(error.reason, "connection_lost")
+  assert.equal(f.lines.at(-1).stream_outcome, "failure")
+  assert.equal(f.lines.at(-1).stream_http_status, 200)
   assert.equal(error.stage, "waiting_completion")
   assert.match(error.diagnostic_id, /^cr_/)
   assert.equal(body.includes("[DONE]"), false)
@@ -131,6 +133,7 @@ test("caller cancellation emits one safe terminal diagnostic and releases the ge
   assert.equal(released, true)
   assert.equal(f.lines.filter(line => line.event === "failure").length, 1)
   assert.equal(f.lines.at(-1).reason, "cancelled")
+  assert.equal(f.lines.at(-1).stream_outcome, "cancelled")
 })
 
 test("diagnostic sink failure cannot change inference outcome or trigger a replay", async () => {
@@ -246,3 +249,14 @@ for (const [kind, expected] of [["timeout", "timeout"], ["missing", "session_mis
     safe(f, body)
   })
 }
+
+test("SSE metadata distinguishes an early failure from a successful stream", async () => {
+  const early = fixture(async function* () { throw Error(secret) })
+  const failed = await early.ask({stream:true})
+  assert.notEqual(failed.status,200)
+  assert.equal(early.lines.at(-1).stream_outcome,undefined)
+  const ok = fixture(async function* () { yield {type:"done",data:{result:"ok"}} })
+  await (await ok.ask({stream:true})).text()
+  assert.equal(ok.lines.at(-1).stream_outcome,"complete")
+  assert.equal(ok.lines.at(-1).stream_http_status,200)
+})

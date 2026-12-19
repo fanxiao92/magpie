@@ -113,3 +113,7 @@ The standalone Pi summarizer sends one serialized conversation with no structure
 ### Streaming read cadence
 
 The [remote event reader](../../integrations/cindy-remote/src/core/cindy-agent.js) can coalesce sustained tool-free text across passive handle snapshots. Stop, switch and callback frames take priority. The scheduler only waits after delivering complete text, honors cancellation and never advances the read cursor on a timer. [Poll tests](../../integrations/cindy-remote/test/poll-resume.test.mjs) cover interleaving, partial frames, tool callbacks, cancellation and same-run recovery. See [polling diagnostics](../../integrations/cindy-remote/README.md#polling-diagnostics) for the bounded counters.
+
+## Detecting failed streams
+
+[Chat](../../integrations/cindy-remote/src/chat.js) marks the opening of a successful SSE response separately from its terminal outcome. [Diagnostics](../../integrations/cindy-remote/src/diagnostics.js) record one stream outcome, including cancellation. A late error still ends the stream without a success frame or replay. The [offline health command](../../integrations/cindy-remote/scripts/stream-health.mjs) counts usage rows in a half-open time interval, matching the response ID to the final diagnostic. A gateway error or failure diagnostic wins over HTTP 200. A clean 200 without terminal evidence remains unconfirmed. Only aggregate counts and known reasons leave the reader. See [health tests](../../integrations/cindy-remote/test/stream-health.test.mjs).

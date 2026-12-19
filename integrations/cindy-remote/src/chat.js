@@ -300,6 +300,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     },
     async cancel() { ended = true; diagnostics?.cancel(); ctl.abort(); await iterator.return?.() },
   })
+  diagnostics?.streamStarted?.()
   return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", ...headers() } })
 }
 
