@@ -219,3 +219,34 @@ test("a 272586 token checkpoint fits a 272000 token route with no lost records",
   assert.equal(result,size(request))
   assert.equal(restoreSummary(request.prompt,start,normalEnd),original)
 })
+
+test("a prior checkpoint and Pi's unfinished turn both keep the instruction suffix in every segment", async () => {
+  for (const [kind, start, tail] of [["history","<conversation>\n",updateEnd], ["turn_prefix","# Conversation\n",partialEnd]]) {
+    const body = Array.from({length:30},(_,i)=>"[User]: 中文 🙂 " + i + " tag" + " abc".repeat(780)).join("\n\n")
+    const {request} = await ask({text:start + body + tail + focus})
+    await checkRebuild({...model, context:12000},request)
+    assert.equal(request.piSummary,kind)
+    const plan = request.summaryPlan
+    assert.ok(plan.length > 1 && plan.length <= 8)
+    let restored = ""
+    for (let i=0;i<plan.length;i++) {
+      const {prompt, tokens} = plan.prepare(i, i ? "prior" : "")
+      assert.ok(prompt.startsWith(start) && prompt.endsWith(tail + focus))
+      assert.equal(tokens,count(request.instructions)+count(prompt))
+      assert.ok(tokens < 12000)
+      restored += prompt.slice(prompt.indexOf("[User]:"),-tail.length-focus.length)
+    }
+    assert.equal(restored,body)
+    assert.throws(()=>plan.prepare(1," abc".repeat(20000)),{code:"context_length_exceeded"})
+  }
+})
+
+test("an excessive part count, unrecognized envelope or ordinary user text fails before inference",async()=>{
+  const body = "[User]: " + " abc".repeat(89000)
+  for (const [text, instructions] of [["<conversation>\n"+body+normalEnd,system],["<conversation>\n"+body+"\n</conversation>\n\nunknown",system],
+    ["<conversation>\n"+body+normalEnd,"ordinary"]]) {
+    const {request} = await ask({text,instructions})
+    await assert.rejects(checkRebuild({...model,context:12000},request),{code:"context_length_exceeded"})
+    assert.equal(request.summaryPlan,undefined)
+  }
+})

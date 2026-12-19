@@ -1,3 +1,4 @@
+import { runSummaryParts } from "./summary-parts.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
 import { checkRebuild } from "./rebuild.js"
@@ -117,10 +118,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         if (route.agentKind === "pi") {
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
         }
-        const run = prompt => askCindyShare(connection, { providerId: row.providerId, model: route.model,
+        const run = (prompt, attempt = recovery) => askCindyShare(connection, { providerId: row.providerId, model: route.model,
           agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
           prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-          signal, diagnostics, recovery, caps, continuation, history, applicationId: "magpie-cindy-remote" })
+          signal, diagnostics, recovery: attempt, caps, continuation, history, applicationId: "magpie-cindy-remote" })
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
         }
@@ -142,7 +143,13 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         } else {
           if (!continuation?.state && ((transcript?.length ?? request.messageCount) > 1 ||
               Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") > selected.context)) await rebuild()
-          yield* run(request.prompt)
+          if (request.summaryPlan) {
+            const reauthorize = async () => {
+              const live = await session(signal)
+              if (!live.shares.some(item => matches(item) && keyOf(item) === keyOf(row))) throw diagnosticError("authorization_revoked")
+            }
+            yield* runSummaryParts(request.summaryPlan, request, run, reauthorize, recovery, signal, diagnostics)
+          } else yield* run(request.prompt)
         }
         if (key && history.completed && !signal?.aborted) {
           request.saveSession = text => {

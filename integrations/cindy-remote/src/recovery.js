@@ -101,7 +101,7 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
       }
       return
     } catch (error) {
-      const nextMode = !recovery.resumed && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
+      const nextMode = !recovery.segmented && !recovery.resumed && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
       if (!nextMode) throw error
       const baseMs = retryDelaysMs[attempt - 1]
       const ms = baseMs + Math.round(baseMs * 0.2 * random())

@@ -1,3 +1,4 @@
+import { planSummary } from "./summary-parts.js"
 import { clientError } from "./diagnostics.js"
 import { renderBranch } from "./branch-history.js"
 import { renderSummary } from "./summary.js"
@@ -30,6 +31,11 @@ export async function checkRebuild(route, request, continuation, diagnostics) {
   diagnostics?.mark({ rebuild_estimate: estimate, rebuild_limit: limit })
   if (!continuation?.state && estimate > limit) {
     if (request.piSummary) {
+      const plan = planSummary(request, limit, count)
+      if (plan) {
+        request.summaryPlan = plan
+        return
+      }
       throw clientError("Context window exceeded: estimated " + estimate + " tokens for the Pi summary input in a " +
         limit + " token window. No inference sent. Use a larger context window for summarization.", 400, "context_length_exceeded")
     }

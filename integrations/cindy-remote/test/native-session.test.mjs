@@ -1,3 +1,4 @@
+import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createHistory } from "../src/session-history.js"
@@ -5,7 +6,7 @@ import { shareBackend } from "../src/backend.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 import { chatResponse } from "../src/chat.js"
 
-async function fixture(t, mismatch = false, contextWindow = 272000) {
+async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
@@ -22,6 +23,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000) {
       }
       if (op.op === "call" && op.method === "send") {
         sends.push(op.payload.json[0].content[0].text)
+        onSend?.(sends.length)
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
           ...(sends.length===1 ? [{t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:245000,postTokens:34000}}}] : []),
           {t:"event",event:{type:"done",data:{result:"answer-" + sends.length}}})
@@ -163,4 +165,59 @@ Do NOT continue the conversation. Do NOT respond to any questions in the convers
   await ask("stable-id")
   assert.equal(opens[2].options.resumeSessionId,"native-1")
   assert.equal(sends[2],"second input")
+})
+
+const summarySystem = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
+const historyEnd = "\n</conversation>\n\nThe messages above are a conversation to summarize. Preserve the latest instruction."
+const historyStart = "<conversation>\n"
+const large = Array.from({length:18}, (_, i) => "[User]: section " + i + " start" + " abc".repeat(1200) +
+  "\n\n[Assistant]: end " + i).join("\n\n")
+const summaryBody = (text, stream = false) => ({stream, messages:[{role:"system",content:summarySystem},{role:"user",content:text}]})
+
+for (const stream of [false, true]) test("oversized checkpoints roll forward privately, preserving the live foreground and every record, stream=" + stream, async t => {
+  const {backend,route,opens,sends,ask} = await fixture(t,false,12000)
+  const logs = [], diag = createDiagnostics({write:line=>logs.push(line)})
+  const res = await chatResponse(summaryBody(historyStart + large + historyEnd,stream),route,backend,undefined,diag,"stable-id")
+  assert.equal(res.status,200)
+  const reply = await res.text()
+  const parts = sends.slice(1)
+  assert.ok(parts.length >= 2 && parts.length <= 8)
+  assert.equal(new Set(opens.map(p=>p.sessionId)).size,opens.length)
+  assert.ok(opens.every(p=>!p.options.resumeSessionId))
+  assert.equal(diag.complete().summary_parts,parts.length)
+  assert.equal(diag.complete().summary_part,parts.length)
+  assert.doesNotMatch(JSON.stringify(logs),/section 1|answer-/)
+  assert.ok(reply.includes("answer-" + sends.length))
+  assert.doesNotMatch(reply,/answer-2/)
+  for (const [i,prompt] of parts.entries()) {
+    assert.ok(prompt.startsWith(historyStart) && prompt.endsWith(historyEnd))
+    if (i) assert.ok(prompt.includes("answer-" + (i+1)))
+    assert.ok(countTokens(prompt)+countTokens(opens[i+1].options.userPrompt) < route.context)
+  }
+  for (let i=0;i<18;i++) assert.equal(parts.join("").split("section " + i + " start").length,2)
+  await ask("stable-id")
+  assert.equal(opens.at(-1).options.resumeSessionId,"native-1")
+  assert.equal(sends.at(-1),"second input")
+})
+
+test("failure during a later checkpoint never repeats a paid checkpoint or exposes partial text",async t=>{
+  const {backend,route,sends} = await fixture(t,false,12000, n => {
+    if (n === 3) throw Object.assign(Error("lost"),{code:"BACKPRESSURE",inFlight:false})
+  })
+  backend.recovery.wait = async () => { throw Error("must not retry") }
+  const res = await chatResponse(summaryBody(historyStart+large+historyEnd,true),route,backend)
+  assert.ok(res.status>=400)
+  assert.doesNotMatch(await res.text(),/answer-2|section 1/)
+  assert.equal(sends.length,3)
+})
+
+test("cancelling a summary stops the next segment before its open", async t => {
+  const ctl = new AbortController()
+  const {backend,route,opens,sends} = await fixture(t,false,12000, n => { if (n === 2) ctl.abort() })
+  const res = await chatResponse(summaryBody(historyStart+large+historyEnd),route,backend,ctl.signal)
+  assert.ok(res.status>=400)
+  assert.equal(opens.length,2)
+  assert.equal(sends.length,2)
 })

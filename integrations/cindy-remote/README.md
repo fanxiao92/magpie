@@ -212,7 +212,9 @@ If the regular Astra rebuild exceeds the selected input window, the gateway trie
 
 Cindy Remote recognizes Pi's standalone two-message summarization request by its exact system instruction, with no tools. It keeps that request out of the foreground native session map. Pi 1.10 may need both a history checkpoint and a checkpoint for the start of an unfinished turn. A remote compaction boundary reports usage and does not supply the local checkpoint text. Both Pi steps remain available.
 
-If Pi's own summary input exceeds the Astra window, the bridge also checks the serialized conversation inside the summary. It can abbreviate tool labels and reuse exact tool output from that same text. Prior checkpoints, custom instructions and the requested summary format remain intact. The bridge counts the full candidate including instructions before sending it once. If it still does not fit, it returns a local context error. Choose a larger window for that summary. Lowering the output target cannot make the input smaller.
+If Pi's own summary input exceeds the Astra window, the bridge also checks the serialized conversation inside the summary. It can abbreviate tool labels and reuse exact tool output from that same text. Prior checkpoints, custom instructions and the requested summary format remain intact.
+
+If that still exceeds the window, a recognized Pi compaction may use up to eight sequential model calls. Each call can add latency and cost. The bridge checks the full input with output headroom, carries the last checkpoint into the next segment, and returns only the final checkpoint and its latest usage receipt. A failed segment stops the chain without replay. Oversized envelopes and histories requiring more parts still need a larger window. Ordinary chat and tool calls never trigger this extra work. Check summary_part and summary_parts in the diagnostics.
 
 Optional plugin settings can be merged into the existing package options alongside the current profile and share.
 

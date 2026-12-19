@@ -41,7 +41,7 @@ export function applySummaryPolicy(body, route, request, options, diagnostics) {
 
 // Pi serializes the transcript inside a single user message. Stop before
 // the old checkpoint and instructions, even if they quote tool records.
-function summaryBounds(prompt, kind) {
+export function summaryBounds(prompt, kind) {
   if (kind === "turn_prefix") {
     const start = "# Conversation\n"
     const end = prompt.indexOf(prefixMarker)

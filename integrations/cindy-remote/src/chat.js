@@ -205,6 +205,16 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
   if (!done) throw diagnosticError("missing_completion")
 }
 
+// Consume internal checkpoints through the same snapshot and terminal
+// validation as a visible reply, without publishing their text or usage.
+export async function readCheckpoint(events) {
+  let text = ""
+  for await (const delta of completionDeltas(events, [], undefined, {}, { remoteContext: remoteContext() }, "pi")) {
+    text += delta.content || ""
+  }
+  return text
+}
+
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
 export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey, options = {}) {
