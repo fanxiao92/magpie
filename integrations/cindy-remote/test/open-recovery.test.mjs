@@ -17,7 +17,7 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
     account:{}, bridge:{close(){}}, region:"cn",
     list:async () => ({shares:onList?.(++lists) ?? [share]}),
     connect:async () => ({
-      close(){}, ...onConnect?.(),
+      close(){}, async reconnect() { calls.push("check") }, ...onConnect?.(),
       async invoke(channel, [op]) {
         if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow:272000}]}}]}
         const name = op.method || op.op
@@ -44,7 +44,7 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
   })
   t.after(() => backend.close())
   backend.recovery = {maxAttempts,random:()=>jitter,wait:async ms => {
-    calls.push("wait"); waits.push(ms); onWait?.(ctl)
+    calls.push("wait"); waits.push(ms); await onWait?.(ctl, backend)
   }}
   const [route] = await backend.catalog()
   const messages = [{role:"user",content:secret}]
@@ -143,4 +143,38 @@ test("a native open rejection cannot fall through to an immediate history rebuil
     assert.equal(f.opens.length,2)
     assert.deepEqual(f.sends,[secret])
   }
+})
+
+test("a sibling refresh during backoff cannot replace the retry health check",async t => {
+  const f = await fixture(t,{fail:firstOpenFails,onWait:async (_,backend) => { await backend.catalog() }})
+  assert.equal((await f.ask()).status,200)
+  assert.deepEqual(f.calls.filter(x => ["caps","wait","check","open"].includes(x)),
+    ["caps","open","wait","caps","caps","check","open"])
+  assert.equal(f.sends.length,1)
+})
+
+test("a lost peer or cancellation during the health check prevents a second open",async t => {
+  for (const cancel of [false,true]) {
+    let checks = 0, controller
+    const f = await fixture(t,{fail:firstOpenFails,onWait:ctl => { controller = ctl },
+      onConnect:() => ({async reconnect() {
+        checks++
+        if (cancel) controller.abort()
+        else throw fault({code:"NOT_CONNECTED"})
+      }})})
+    await f.ask()
+    assert.equal(checks,1)
+    assert.equal(f.opens.length,1)
+    assert.deepEqual(f.waits,[5000])
+    assert.deepEqual(f.sends,[])
+  }
+})
+
+test("the retry requires current share access before checking the peer",async t => {
+  const f = await fixture(t,{fail:firstOpenFails,onList:n => n >= 3 ? [] : [share]})
+  assert.ok((await f.ask()).status >= 400)
+  assert.equal(f.logs.at(-1).reason,"authorization_revoked")
+  assert.equal(f.opens.length,1)
+  assert.equal(f.calls.includes("check"),false)
+  assert.deepEqual(f.sends,[])
 })

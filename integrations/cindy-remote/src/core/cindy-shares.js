@@ -157,7 +157,9 @@ async function sharedConnection(account, session, share, signal) {
     // Restore only this peer on the account's existing relay. Never stop or
     // replace the client that sibling runs are still using.
     await readySharedPeer(account, state, peer, signal);
-    if (released) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
+    if (released || !client.isLinkReady(peer)) {
+      throw Object.assign(new Error("Shared peer is no longer ready"), { code: "NOT_CONNECTED" });
+    }
   }, close: () => { released = true; } };
 }
 

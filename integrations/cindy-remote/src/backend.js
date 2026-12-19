@@ -86,10 +86,21 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
       let retained = false
       try {
         diagnostics?.stage("model_lookup")
-        const { caps, rows } = await discover(current, row, signal, diagnostics, !!recovery?.groupSwitchToken)
+        // Another request can refill the cache while this one backs off.
+        // Require a live capabilities/catalog round trip on an open retry.
+        const { caps, rows } = await discover(current, row, signal, diagnostics, !!(recovery?.groupSwitchToken || recovery?.retryOpen))
         const selected = rows.find(m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind)
         if (!selected) {
           throw diagnosticError("model_unavailable")
+        }
+        if (recovery?.retryOpen) {
+          // Discovery has its own lease. Recheck this peer on the shared
+          // relay after discovery and restore only a missing handshake.
+          diagnostics?.stage("share_connect")
+          signal?.throwIfAborted()
+          await connection.reconnect()
+          signal?.throwIfAborted()
+          diagnostics?.stage("model_lookup")
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
         const transcript = request.transcript

@@ -176,3 +176,18 @@ test("an open rejection keeps the upstream status even without a code", async t 
     error => error.code === "REMOTE_ERROR" && error.upstreamStatus === 403)
   lease.close()
 })
+
+test("a peer lost just after a handshake fails readiness without stopping a sibling", async t => {
+  const f = fixture(t), a = account(), s = session()
+  t.after(() => shares.closeSharedConnections(a))
+  const first = await shares.connectShare(a, s, share("1"), {shared:true})
+  const sibling = await shares.connectShare(a, s, share("2"), {shared:true})
+  const ready = first.client.isLinkReady.bind(first.client)
+  first.client.isLinkReady = peer => peer !== first.peer && ready(peer)
+  await assert.rejects(first.reconnect(), error => error.code === "NOT_CONNECTED")
+  assert.deepEqual(await sibling.invoke("fixture", []), {available:true})
+  assert.equal(f.starts,1)
+  assert.equal(f.stops,0)
+  assert.equal(f.closes,0)
+  first.close(); sibling.close()
+})
