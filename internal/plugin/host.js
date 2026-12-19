@@ -406,12 +406,28 @@ function watchHeavy(heavy) {
   if (!(mb > 0)) return
   const every = Math.max(Number(heavy.everyMillis) || 60_000, 10)
   const after = Math.max(Number(heavy.afterMillis) || 0, 0)
+  const hard = Math.max(mb, Number(heavy.hardMB) || mb)
+  const grace = Math.max(0, Number(heavy.graceMillis) || 0)
+  let deadline = 0
   const rss = () => process.memoryUsage().rss / 1048576
   const timer = setInterval(() => {
-    if (process.uptime() * 1000 < after || rss() <= mb) return
-    Bun.gc(true)
-    const held = rss()
-    if (held <= mb) return
+    const now = process.uptime() * 1000
+    if (now < after) return
+    let held = rss()
+    if (held > mb) {
+      Bun.gc(true)
+      held = rss()
+    }
+    if (held <= mb) {
+      deadline = 0
+      return
+    }
+    // Until the fetch finishes it may still park a tool. Between fetches
+    // the hold belongs to the callback. Neither can reset the deadline.
+    if (held < hard && (inflight.size || reloadHolds)) {
+      deadline ||= now + grace
+      if (now < deadline) return
+    }
     clearInterval(timer)
     send({ event: "heavy", count: Math.round(held) })
   }, every)

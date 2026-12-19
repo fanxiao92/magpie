@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"context"
+	"io"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -89,5 +91,99 @@ func TestLightHostIsKept(t *testing.T) {
 	time.Sleep(time.Second)
 	if recycles.Load() != was || currentHost() != h || !h.alive() {
 		t.Fatal("a host under its memory bound was replaced")
+	}
+}
+
+// The original fetch can still hand a tool to its client. During the gap
+// before the result, only the callback's hold ties the client to this host.
+func TestHeavyHostKeepsFetchAndParkedReply(t *testing.T) {
+	heavyFor(t, 1)
+	sandbox(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	file := filepath.Join(t.TempDir(), "memory.mjs")
+	src := `export default ({magpie})=>{
+  const ready = magpie.holdReload()
+  let reply
+  return {
+    config(c) { c.provider ??= {}; c.provider.memprobe = {name:"Memory", models:{test:{name:"Test"}}} },
+    auth:{provider:"memprobe",methods:[{type:"api",label:"Key"}],
+      async loader(){return {apiKey:"local",async fetch(){
+        if (reply) { reply(); return new Response("resumed") }
+        ready()
+        await Bun.sleep(300)
+        reply = magpie.holdReload()
+        return new Response("parked")
+      }}}
+    }
+  }
+ }`
+	if err := os.WriteFile(file, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Add(ctx, file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := APIKey(ctx, "memprobe", 0, nil, "local", NewAccount); err != nil {
+		t.Fatal(err)
+	}
+	h, err := get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(want string) {
+		t.Helper()
+		res, err := Fetch(ctx, FetchRequest{Provider: "memprobe", Model: "test", NPM: "@ai-sdk/openai-compatible", URL: "https://example.invalid/v1/chat/completions", Method: "POST", Body: []byte("{}")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil || string(body) != want {
+			t.Fatalf("reply %q, %v, want %s", body, err, want)
+		}
+	}
+	fetch("parked")
+	if currentHost() != h {
+		t.Fatal("recycled during the fetch")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if currentHost() != h || !h.reloadHeld.Load() {
+		t.Fatal("recycled with a pending reply")
+	}
+	fetch("resumed")
+	waitFor(t, "memory rotation after the reply", func() bool { return currentHost() != h })
+}
+
+func TestHeavyHostMemoryLimitsOverrideParkedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hard  int
+		grace time.Duration
+	}{
+		{"hard limit", 1, time.Hour},
+		{"continuous pressure", 1 << 20, 200 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heavyFor(t, 1)
+			hard, grace := heavyHardMB, heavyGrace
+			heavyHardMB, heavyGrace = tc.hard, tc.grace
+			t.Cleanup(func() { heavyHardMB, heavyGrace = hard, grace })
+			sandbox(t)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			file := filepath.Join(t.TempDir(), "parked.mjs")
+			if err := os.WriteFile(file, []byte(`export default ({magpie})=>{magpie.holdReload();return {}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Add(ctx, file); err != nil {
+				t.Fatal(err)
+			}
+			was := recycles.Load()
+			if _, err := get(ctx); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "memory safety bound overrides parked reply", func() bool { return recycles.Load() > was })
+		})
 	}
 }

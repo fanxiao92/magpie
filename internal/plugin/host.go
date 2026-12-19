@@ -1341,6 +1341,8 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"lineMax":       h.lineLimit(),
 		"heavy": map[string]any{
 			"mb":          heavyMB,
+			"hardMB":      heavyHardMB,
+			"graceMillis": heavyGrace.Milliseconds(),
 			"afterMillis": heavyAfter.Milliseconds(),
 			"everyMillis": heavyEvery.Milliseconds(),
 		},
@@ -1428,11 +1430,15 @@ var (
 // it. Measured with every plugin of that report loaded and 3000 600KB
 // requests, 4 at a time, a host holds 84 to 236 MiB, so the bound leaves
 // room for that twice over. The host checks every heavyEvery, once it
-// has been up heavyAfter; tests shorten all three.
+// has been up heavyAfter. A fetch can park a reply in this host even
+// after its caller has received the response. Allow a bounded wait for
+// both to drain, but leave headroom below the reported 783 MiB failure.
 var (
-	heavyMB    = 512
-	heavyAfter = 10 * time.Minute
-	heavyEvery = time.Minute
+	heavyMB     = 512
+	heavyHardMB = 640
+	heavyGrace  = 5 * time.Minute
+	heavyAfter  = 10 * time.Minute
+	heavyEvery  = time.Minute
 )
 
 // recycle replaces h, when it is still the host calls go to, as a plugin
