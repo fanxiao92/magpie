@@ -43,7 +43,7 @@ export function shareBackend({ bridge, account, region, share, list = receivedSh
       const result = await lease.invoke(REMOTE_AGENT_CHANNEL,
         [{ op: "poll", runs: [{ runId, cursor, hold: true }], waitMs: 0, maxBytes: 64 * 1024 }], 10_000)
       const run = parseRemoteAgentPollResult(result).runs.find(item => item.runId === runId)
-      return !run?.missing && !run?.done
+      return run && !run.missing && !run.done
     } finally { lease.close() }
   }
   const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async () => {

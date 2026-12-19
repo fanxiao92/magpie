@@ -5,6 +5,8 @@ export const continuationKey = (scope, prefixHash, call, text) =>
   transcriptKey([scope, prefixHash, call.id, call.name, call.arguments, text])
 
 const longReplyMs = 20 * 60_000
+const renewalMs = 5 * 60_000
+const maxReplyMs = 60 * 60_000
 const shortReplyMs = 90_000
 const holdIntervalMs = 60_000
 
@@ -32,7 +34,14 @@ export function createContinuations({ now = () => performance.now(), schedule = 
       const started = now()
       const entry = { fingerprint, state, cleanup, started, expires: started + replyTimeoutMs,
         onEnd: hold && onEnd, holds: 0, failures: 0 }
-      entry.timer = schedule(() => remove(id, entry, "expired"), replyTimeoutMs)
+      const expire = () => {
+        if (parked.get(id) !== entry) return
+        const left = entry.expires - now()
+        if (left <= 0) return remove(id, entry, "expired")
+        entry.timer = schedule(expire, left)
+        entry.timer.unref?.()
+      }
+      entry.timer = schedule(expire, replyTimeoutMs)
       entry.timer.unref?.()
       parked.set(id, entry)
       if (parked.size > capacity) remove(...parked.entries().next().value, "evicted")
@@ -47,7 +56,14 @@ export function createContinuations({ now = () => performance.now(), schedule = 
             if (parked.get(id) !== entry || now() >= entry.expires) return
             entry.holds++
             try {
-              if (await hold(state, entry.controller.signal) === false) return remove(id, entry, "unavailable")
+              const live = await hold(state, entry.controller.signal)
+              if (parked.get(id) !== entry) return
+              const at = now()
+              if (at >= entry.expires) return remove(id, entry, "expired")
+              if (live === false) return remove(id, entry, "unavailable")
+              // Only an explicit live response buys time. The existing timer
+              // rechecks this deadline, even when callbacks were suspended.
+              if (live === true) entry.expires = Math.min(started + maxReplyMs, Math.max(entry.expires, at + renewalMs))
               retryAvailable = true
             } catch {
               entry.failures++

@@ -44,7 +44,7 @@ test("a lost run is dropped immediately, other parked tools retain bounded deadl
   const { park, store, advance, closed } = fixture()
   park("gone", () => false)
   park("short")
-  park("long", () => true)
+  park("long", () => undefined)
   await advance(60_000)
   assert.deepEqual(closed, ["gone"])
   await advance(30_000)
@@ -157,7 +157,7 @@ test("timeouts, evictions, mismatches and unavailable runs are distinct from shu
   store.take("changed", "wrong")
   park("gone", () => false)
   await advance(60_000)
-  park("expired", live)
+  park("expired", () => undefined)
   await advance(1_200_000)
   for (let n = 1; n <= 25; n++) park(n, live)
   assert.deepEqual(events, ["mismatch", "unavailable", "expired", "evicted"])
@@ -168,7 +168,7 @@ test("timeouts, evictions, mismatches and unavailable runs are distinct from shu
 test("a broken handoff observer cannot prevent a claim or cleanup", async () => {
   const { park, store, advance, closed } = fixture(() => { throw Error("logging unavailable") })
   park("claimed", () => true)
-  park("expired", () => true)
+  park("expired", () => undefined)
   await advance(649_938)
   assert.ok(store.take("claimed", "exact"))
   await advance(600_000)
@@ -183,4 +183,40 @@ test("handoff diagnostics reject unknown outcomes and untrusted timing values", 
   handoffEnd("expired", 1000, -1, 0)
   handoffEnd("expired", 1000, 2, Infinity)
   assert.equal(lines.length, 1)
+})
+
+test("only confirmed live reads renew the original wait, up to an hour", async () => {
+  const { park, store, advance, closed } = fixture()
+  park("long", () => true)
+  park("ready", () => true)
+  await advance(25 * 60_000)
+  assert.ok(store.take("ready", "exact"))
+  assert.equal(store.take("ready", "exact"), undefined)
+  await advance(35 * 60_000 - 1)
+  assert.deepEqual(closed, [])
+  await advance(1)
+  assert.deepEqual(closed, ["long"])
+})
+
+test("missing evidence and transport errors cannot renew a parked reply", async () => {
+  const { park, advance, closed } = fixture()
+  let live = true
+  park("unknown", () => undefined)
+  park("lost", () => { if (!live) throw Error("offline"); return true })
+  await advance(18 * 60_000)
+  live = false
+  await advance(2 * 60_000)
+  assert.deepEqual(closed, ["unknown"])
+  await advance(3 * 60_000)
+  assert.deepEqual(closed, ["unknown", "lost"])
+})
+
+test("a delayed hold cannot revive an expired reply", async () => {
+  const { park, store, advance, stall, closed } = fixture()
+  let pass = 0
+  park("late", () => { if (++pass === 19) stall(60_000); return pass === 19 })
+  await advance(19 * 60_000)
+  stall(60_000)
+  assert.equal(store.take("late", "exact"), undefined)
+  assert.deepEqual(closed, ["late"])
 })
