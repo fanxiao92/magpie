@@ -260,9 +260,10 @@ func (h *heldWriter) send(proto provider.Protocol, status int, msg string) {
 // unroutedHold is one watched request's watch: the route that shows it
 // while it waits, and what ends it.
 type unroutedHold struct {
-	s *Server
-	r *http.Request
-	f *inflight
+	work heldWork
+	s    *Server
+	r    *http.Request
+	f    *inflight
 	// agent is who it is shown as (callerFrom), read as it comes: the
 	// timers never read its headers, which withCaller and decodedBody
 	// change meanwhile
@@ -604,6 +605,7 @@ func (u *unroutedHold) checkUnknown() {
 		u.wmu.Unlock()
 		return
 	}
+	u.work.decisionLag = u.ustood
 	u.wmu.Unlock()
 	u.giveUp(true)
 }
@@ -721,6 +723,7 @@ func (s *Server) watchUnrouted(w http.ResponseWriter, r *http.Request, f *inflig
 	}
 	ctx, cancel := context.WithCancelCause(r.Context())
 	u := &unroutedHold{s: s, f: f, w: newHeldWriter(w), cancel: cancel, agent: callerFrom(r).agent, client: clientSeenOf(r), saved: make(chan struct{}), gid: goroutineID()}
+	u.work.start()
 	u.callerKey, u.callerKeyAs = callerKeyOf(r.Context())
 	// The timers and the context reach u through held alone, let go as
 	// the handler returns. A stopped timer is not gone: the runtime keeps

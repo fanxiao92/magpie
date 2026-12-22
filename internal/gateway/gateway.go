@@ -3719,7 +3719,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if isGroup && slices.ContainsFunc(ms, func(m provider.Member) bool {
 		return g.Ruled() || slices.ContainsFunc(m.Via, provider.Group.Ruled)
 	}) {
-		if req, err := parse(from, body); err == nil {
+		if req, err := parseWatched(r.Context(), "rules", from, body); err == nil {
 			ruleReq, ruleAt, words = req, ruleKey(g, r.Header, req), firstWords(req)
 			ruleReq.subagent = subOf(r.Header) != "" ||
 				(agent == "codex" || fromCodex(r.Header)) && usage.PurposeOf(call.Kind) == "kind:collab_spawn"
@@ -3736,7 +3736,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// and the model stays the one asked for. A failed or missing
 			// answer picks nothing, and the agent's effort is sent. A
 			// classifier's own call, or Desktop's check, asks nothing
-			if req, err := parse(from, body); err == nil {
+			if req, err := parseWatched(r.Context(), "effort", from, body); err == nil {
 				req.subagent = subOf(r.Header) != "" ||
 					(agent == "codex" || fromCodex(r.Header)) && usage.PurposeOf(call.Kind) == "kind:collab_spawn"
 				eg, ems := provider.EffortGroup(p, model, by)
@@ -3801,7 +3801,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		} else {
 			body, currentImage = textOnlyBody(from, body)
 		}
-		if req, err := parse(from, body); err == nil && !currentImage {
+		if req, err := parseWatched(r.Context(), "images", from, body); err == nil && !currentImage {
 			for _, msg := range req.Messages {
 				if slices.ContainsFunc(msg.Parts, func(part Part) bool { return part.Kind == Image }) {
 					currentImage = true
@@ -4499,7 +4499,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if isGroup && g.Review != "" && !wantWhole && reviews(from) && !ownReview(r) {
 		reviewReq = ruleReq
 		if reviewReq == nil {
-			reviewReq, _ = parse(from, body)
+			reviewReq, _ = parseWatched(r.Context(), "review", from, body)
 		}
 		if reviewReq != nil {
 			key := ruleKey(g, r.Header, reviewReq)
