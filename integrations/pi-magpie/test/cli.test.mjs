@@ -8,12 +8,13 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { loadPi } from "./helpers.mjs"
+import { installRebuildWarning, usageStatus } from "../src/remote-context.js"
 import { randomUUID } from "node:crypto"
 import { chatResponse } from "../../cindy-remote/src/chat.js"
 import { askCindyShare } from "../../cindy-remote/src/core/cindy-agent.js"
 import { createDiagnostics } from "../../cindy-remote/src/diagnostics.js"
 
-const { cli } = await loadPi()
+const { cli, sdk } = await loadPi()
 const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url))
 const key = "fixture-only-magpie-gateway-key"
 
@@ -108,7 +109,7 @@ test("real Pi executes a Cindy remote permission handoff locally and returns the
   t.after(() => rm(directory, { recursive: true, force: true }))
   const contents = "CINDY_CLIENT_FILE_" + randomUUID()
   await writeFile(join(directory, "fixture.txt"), contents)
-  const route = { id: "cindy-remote/fixture/pi/model", model: "fixture" }
+  const route = { id: "cindy-remote/fixture/pi/model", model: "fixture", agentKind: "pi", context: 272000 }
   let calls = 0, closed = 0, resultReturned = false, failure
   const diagnosticIds = []
   const server = createServer(async (request, response) => {
@@ -126,6 +127,7 @@ test("real Pi executes a Cindy remote permission handoff locally and returns the
       assert.ok(body.tools.some(tool => tool.function.name === "read"))
       const backend = { stream: (_route, parsed, signal) => {
         let opened, sent, polls = 0
+        parsed.handoff = {epoch:0,history:{},fresh:true}
         const completed = parsed.prompt.includes(contents)
         resultReturned ||= completed
         const connection = { async invoke(_channel, [op]) {
@@ -165,6 +167,16 @@ test("real Pi executes a Cindy remote permission handoff locally and returns the
   assert.equal(result.code, 0, result.stderr + result.stdout)
   assert.match(result.stdout, /tool_execution_start/)
   assert.match(result.stdout, /CINDY_TOOL_RESULT_OK/)
+  const handoff = result.stdout.trim().split("\n").map(line => JSON.parse(line))
+    .find(event => event.type === "message_end" && event.message?.stopReason === "toolUse")
+  const usage = handoff.message.usage
+  assert.ok(usage.cindyContext.estimated_tokens > 0)
+  assert.equal(usage.cindyContext.rebuild_limit, 272000)
+  assert.ok(usage.cindyContext.rebuild_tokens > 0)
+  assert.notEqual(usage.cindyContext.rebuild_tokens, usage.totalTokens)
+  assert.equal(usage.totalTokens, usage.cindyContext.estimated_tokens)
+  assert.equal(usage.measuredTotalTokens, 0)
+  assert.equal(usage.input + usage.output + usage.cacheRead + usage.cacheWrite, 0)
   assert.equal(resultReturned, true)
   assert.equal(calls, 2)
   assert.equal(closed, 2)
@@ -178,4 +190,37 @@ test("real Pi executes a Cindy remote permission handoff locally and returns the
   assert.equal(profile.includes(contents), false)
   assert.equal(profile.includes("fixture.txt"), false)
   assert.equal(profile.includes(key), false)
+})
+
+test("Pi's own branch selection and local compaction invalidate stale rebuild warnings", () => {
+  const manager = sdk.SessionManager.inMemory()
+  const model = { provider:"magpie", id:"cindy-remote/local/pi/fixture" }
+  const emit = {}, notices = []
+  const ctx = {model,mode:"tui",hasUI:true,sessionManager:manager,ui:{notify:text=>notices.push(text)}}
+  installRebuildWarning({on:(type,handler)=>{ emit[type] = handler }})
+  const root = manager.appendMessage({role:"user",content:"start",timestamp:Date.now()})
+  const add = tokens => manager.appendMessage({
+    role:"assistant",content:[{type:"text",text:"finished"}],model:model.id,provider:model.provider,
+    stopReason:"stop",timestamp:Date.now(),api:"openai-completions",
+    usage:{input:30000,output:10,totalTokens:30010,cacheRead:0,cacheWrite:0,
+      cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0},
+      cindyContext:{epoch:1,tokens:30010,window:272000,rebuild_tokens:tokens,rebuild_limit:272000}}
+  })
+  const high = add(379424)
+  manager.branch(root)
+  const low = add(52400)
+  const visit = id => {
+    manager.branch(id)
+    emit.session_tree({newLeafId:id},ctx)
+    return usageStatus(model,manager.getBranch())
+  }
+  assert.match(visit(high),/379424/)
+  assert.equal(notices.length,1)
+  assert.match(visit(low),/52400/)
+  assert.equal(notices.length,1)
+  assert.doesNotMatch(usageStatus(model,manager.getBranch()),/379424/)
+  manager.appendCompaction("short summary",null,52400)
+  emit.session_compact({},ctx)
+  assert.match(usageStatus(model,manager.getBranch()),/本地压缩/)
+  assert.doesNotMatch(usageStatus(model,manager.getBranch()),/52400|379424/)
 })

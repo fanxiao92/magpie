@@ -24,7 +24,7 @@ pi
 ## 日常管理
 
 - `/magpie status`：网关地址、登录状态、模型数、支持工具的模型数，以及连接失败原因。
-- `/magpie usage`：查看当前分支最近一次 Cindy Remote 回报的上下文占用、窗口和远端压缩状态。Pi 本地压缩另行标记，切换模型后不沿用旧状态。
+- `/magpie usage` 显示当前分支的远端占用、本地重建预算、两者差值和最近压缩时间。
 - `/magpie models`：显示当前模型和文本模式标记；Pi 自带 `/model` 是可搜索的模型选择器。
 - `/magpie refresh`：重新发现模型，加入新模型、移除网关已不提供的模型。
 - `/magpie context`：从网关发布的同一 Cindy Remote 路由中选择本会话窗口，保留思考档位。以 Astra 为例，可直接输入 `/magpie context 436k`、`/magpie context 872k` 或 `/magpie context default`（恢复默认 272K）。其他模型以实际目录为准。
@@ -73,6 +73,16 @@ npm test --prefix integrations/pi-magpie
 
 新版 Cindy 适配器在成功响应 ID 中包含生成的 `cr_...` 诊断编号，Pi 日志据此关联 Magpie 的 `response_id` 与远端日志。仅记录合法的这种诊断编号；不记录对话、答案、工具参数／结果、HTTP 地址／头、账号、会话身份或凭据。日志写入失败不影响生成。首包缺失时字段缺席，不能当成零；HTTP 等待包含网关排队和远端处理，不能直接当作网络耗时。
 
-Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前远端上下文总占用。Pi 直接将其用作 `usage.totalTokens`，即使压缩后变小也不再添加输出量。原始总量单独保留在 `measuredTotalTokens`，输入、输出、缓存和费用分项不变。远端缺少占用值时沿用实际用量，不采用旧版重建估算。插件不拦截输入、主动调用本地压缩或修改 Pi 的压缩阈值。
+Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前远端上下文总占用。Pi 直接将其用作 `usage.totalTokens`，即使压缩后变小也不再添加输出量。原始总量单独保留在 `measuredTotalTokens`，输入、输出、缓存和费用分项不变。仅在工具交接缺少远端占用和实测用量时，Pi 会将 `cindy_context.estimated_tokens` 用于状态栏和原生压缩判断，`/magpie usage` 会标明“工具交接上下文（估算）”。估算不会写入计费分项，也不会替代后续实测值。没有可靠基准时保留未知状态。插件不拦截输入、主动调用本地压缩或修改 Pi 的压缩阈值。
+
+当网关在完整重建后收到原因不明的远端模型错误，且估算达到窗口的 90% 时，错误提示会列出重建用量和剩余空间。此时可先使用 `/compact` 压缩当前分支。提示不会触发自动重放，也不代表远端已确认超限。
+
+### 查看两种上下文占用
+
+`/magpie usage` 使用当前分支、当前模型最近一次成功回复的数据。远端上下文反映正在使用的会话。本地完整重建估算来自 `cindy_context.rebuild_tokens` 和 `rebuild_limit`，包含当前分支的指令、消息、已回传的工具结果和本次回复。尚未发给网关的工具结果会在下一次回复中计入。差值按本地重建估算减去远端占用计算。两者各自按对应窗口计算百分比。远端与 Pi 本地的最近压缩时间均按本机时区显示。
+
+远端压缩后，Pi 的完整分支仍可能很长。网关按未经缩短的历史估算重建开销。实际重建有时可以复用重复的工具输出，供应商也可能增加额外开销。这个数值只用于提醒，不会写入 Pi 的 `usage.totalTokens` 或计费分项。旧版网关没有完整数据时显示未知。
+
+交互终端在预计重建占用达到 90% 和 100% 时各提醒一次。降至 85% 以下后重新允许提醒。切换会话、模型、`/tree` 分支或 Pi 本地压缩时重置提醒状态。长工具运行期间可先查看 `/magpie usage`，等工具结束后再按需使用 `/compact`。插件不会自动切换模型、扩大窗口或主动压缩。
 
 In the Pi 1.10 interactive terminal the extension temporarily wraps the assistant renderer and bug-report suggestion for identified, empty Cindy Remote context overflow 400 messages. Native recovery still owns cancellation, compaction, retry and failure reporting. No session data is changed. If recovery never starts, the error is reported at settlement. Other clients and disabled compaction keep normal errors.

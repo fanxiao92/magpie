@@ -4,12 +4,13 @@ import { join } from "node:path"
 import { appendFile } from "node:fs/promises"
 import { createMagpieProvider } from "../src/provider.js"
 import { installQuietOverflow } from "../src/quiet-overflow.js"
-import { usageStatus } from "../src/remote-context.js"
+import { installRebuildWarning, usageStatus } from "../src/remote-context.js"
 import { selectContext } from "../src/context.js"
 import { readJSON, writeJSON } from "../src/storage.js"
 
 export default async function magpieExtension(pi: ExtensionAPI) {
   installQuietOverflow(pi, AssistantMessageComponent, InteractiveMode)
+  installRebuildWarning(pi)
   const directory = getAgentDir(), configPath = join(directory, "magpie.json"), cachePath = join(directory, "magpie-models-cache.json")
   const connection = await readJSON(configPath, {})
   let turnStartedAt: number | undefined

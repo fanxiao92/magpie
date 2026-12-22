@@ -1,41 +1,5 @@
-const count = n => Number.isSafeInteger(n) && n >= 0
-
-// Only persist documented measurements, never the raw vendor frame.
-function snapshot(value) {
-  if (!count(value?.epoch)) return
-  const result = { epoch: value.epoch }
-  if (count(value.tokens)) result.tokens = value.tokens
-  if (count(value.window) && value.window > 0) result.window = value.window
-  if (value.epoch > 0) {
-    if (["manual", "auto"].includes(value.trigger)) result.trigger = value.trigger
-    for (const field of ["pre_tokens", "post_tokens", "at_ms"]) {
-      if (count(value[field])) result[field] = value[field]
-    }
-  }
-  return result
-}
-
-export function usageStatus(model, branch) {
-  if (model?.provider !== "magpie" || !model.id.startsWith("cindy-remote/")) return "当前模型不是 Cindy Remote。"
-  const latest = branch.findLast(entry => entry.type === "compaction" ||
-    (entry.type === "message" && entry.message.role === "assistant"))
-  if (latest?.type === "compaction") return "Pi 已在本地压缩，等待新的远端用量。"
-  const message = latest?.message
-  const remote = message?.provider === model.provider && message.model === model.id
-    ? snapshot(message.usage?.cindyContext) : undefined
-  if (!remote) return "当前分支暂无此模型的远端上下文数据。"
-  const lines = ["远端上下文：" + (remote.tokens ?? "未知") + " / " + (remote.window ?? "未知") + " tokens"]
-  if (!remote.epoch) lines.push("远端尚未报告压缩。")
-  else {
-    const trigger = remote.trigger === "manual" ? "手动" : remote.trigger === "auto" ? "自动" : ""
-    lines.push("远端压缩序号：" + remote.epoch + (trigger ? "（" + trigger + "）" : ""))
-    if (remote.pre_tokens !== undefined && remote.post_tokens !== undefined) {
-      lines.push("上次远端压缩：" + remote.pre_tokens + " → " + remote.post_tokens + " tokens")
-    }
-  }
-  lines.push("当前分支 Pi 本地压缩记录：" + branch.filter(entry => entry.type === "compaction").length)
-  return lines.join("\n")
-}
+import { snapshot } from "./context-status.js"
+export { usageStatus, installRebuildWarning } from "./context-status.js"
 
 // Pi's OpenAI parser drops custom fields. Observe the final frame without
 // changing message bytes, billing components, or the provider's error path.
@@ -75,8 +39,14 @@ export function withRemoteContext(start, options = {}) {
   function project(message) {
     if (!remote || !message?.usage || !["stop","toolUse","length"].includes(message.stopReason)) return message
     const usage = message.usage
-    return {...message, usage:{...usage, totalTokens:remote.tokens ?? usage.totalTokens,
-      measuredTotalTokens:usage.totalTokens, cindyContext:remote}}
+    // Pi uses totalTokens as the context gauge. Leave billing fields and
+    // measuredTotalTokens untouched, and prefer any actual usage receipt.
+    const estimate = message.stopReason === "toolUse" && !usage.totalTokens && !usage.input &&
+      !usage.output && !usage.cacheRead && !usage.cacheWrite ? remote.estimated_tokens : undefined
+    const context = {...remote}
+    if (!estimate) delete context.estimated_tokens
+    return {...message, usage:{...usage, totalTokens:remote.tokens ?? estimate ?? usage.totalTokens,
+      measuredTotalTokens:usage.totalTokens, cindyContext:context}}
   }
   return new Proxy(stream, { get(target, key) {
     if (key === Symbol.asyncIterator) return async function* () {
