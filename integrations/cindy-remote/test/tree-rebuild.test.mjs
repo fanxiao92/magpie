@@ -97,7 +97,7 @@ test("an over-limit branch stays local when exact repacking is insufficient", as
 test("ordinary, parked and unscoped prompts do not change", async () => {
   const request = fixture(), before = structuredClone(request)
   const normal = tokens(request.prompt) + tokens(request.instructions)
-  assert.equal(await checkRebuild({...route,context:normal}, request),normal)
+  assert.equal(await checkRebuild({...route,context:Math.floor(normal*10/9)+1}, request),normal)
   assert.equal(await checkRebuild({...route,context:20}, request,{state:{}}),normal)
   assert.deepEqual(request,before)
   await assert.rejects(checkRebuild({...route,context:20},{prompt:request.prompt}),{status:400})

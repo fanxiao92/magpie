@@ -137,7 +137,7 @@ test("/tree on the same session sends only the selected branch once, then resume
 })
 
 test("Pi summary overflow uses one fresh send or rejects before opening, without displacing the foreground session",async t=>{
-  const {backend,route,opens,sends,ask} = await fixture(t,false,3100)
+  const {backend,route,opens,sends,ask} = await fixture(t,false,3400)
   const system = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
@@ -226,4 +226,30 @@ test("cancelling a summary stops the next segment before its open", async t => {
   assert.ok(res.status>=400)
   assert.equal(opens.length,2)
   assert.equal(sends.length,2)
+})
+
+for (const stream of [false,true]) test("branch preflight blocks a 96.9% reconstruction before open or send, stream="+stream,async t=>{
+  const {backend,route,opens,sends,messages}=await fixture(t)
+  messages[0].content=" changed".repeat(263500)
+  const logs=[]
+  const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const res=await chatResponse({messages,model:route.id,stream},route,backend,undefined,d,"stable-id")
+  assert.equal(res.status,400)
+  const {error}=await res.json()
+  assert.equal(error.code,"context_length_exceeded")
+  assert.match(error.message,/244800.*272000.*No inference sent.*\/compact/)
+  assert.equal(logs.at(-1).rebuild_blocked,true)
+  assert.equal(logs.at(-1).rebuild_threshold,244800)
+  assert.equal(opens.length,1)
+  assert.deepEqual(sends,["first input"])
+})
+
+test("standalone tool schemas alone can cross the safe budget before open",async t=>{
+  const {backend,route,opens,sends}=await fixture(t,false,18000)
+  const tools=[{type:"function",function:{name:"search",description:" tip".repeat(16200),parameters:{type:"object"}}}]
+  const res=await chatResponse({messages:[{role:"user",content:"help"}],tools,model:route.id},route,backend)
+  assert.equal(res.status,400)
+  assert.equal((await res.json()).error.code,"context_length_exceeded")
+  assert.equal(opens.length,1)
+  assert.equal(sends.length,1)
 })

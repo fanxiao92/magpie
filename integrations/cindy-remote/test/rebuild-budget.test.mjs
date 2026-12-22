@@ -23,7 +23,8 @@ for (const stream of [true,false]) for (const tool of [true,false]) {
       {role:"system",content:"system"},{role:"developer",content:"rules"},{role:"user",content:input}
     ]},{agentKind:"pi",context:10000},backend)
     const data=stream ? JSON.parse((await res.text()).split("\n").filter(l=>l.startsWith("data: {")).at(-1).slice(6)) : await res.json()
-    const expected=count(instructions)+count(renderHistory([
+    const schemas=[{name:"read",description:"",inputSchema:{type:"object",properties:{}}}]
+    const expected=count(instructions)+count(JSON.stringify(schemas))+count(renderHistory([
       {role:"user",text:input},{role:"assistant",text:answer,...(tool?{tool_calls:[call]}:{})}
     ]))
     assert.equal(data.cindy_context.rebuild_tokens,expected)

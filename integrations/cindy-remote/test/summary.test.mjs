@@ -179,7 +179,7 @@ test("many distinct Pi tool records can fit from shorter labels without omitting
 test("in-window, unrecognized, parked and irreducible prompts are never rewritten",async()=>{
   const text = "<conversation>\n"+conversation()+normalEnd
   const {request} = await ask({text}), before = structuredClone(request)
-  await checkRebuild({...model,context:size(request)},request)
+  await checkRebuild({...model,context:Math.floor(size(request)*10/9)+1},request)
   await checkRebuild({...model,context:1},request,{state:{}})
   assert.deepEqual(request,before)
   for (const [input,limit] of [[request,1],[(await ask({text,instructions:"ordinary"})).request,0],
@@ -250,5 +250,42 @@ test("an excessive part count, unrecognized envelope or ordinary user text fails
     const {request} = await ask({text,instructions})
     await assert.rejects(checkRebuild({...model,context:12000},request),{code:"context_length_exceeded"})
     assert.equal(request.summaryPlan,undefined)
+  }
+})
+
+test("Pi summary below the hard window still reserves space for the checkpoint at every step",async()=>{
+  const start="<conversation>\n", first="[User]: preserve 中文 🙂 marker"
+  const {request}=await ask({text:start+first+normalEnd})
+  const body=first+" more".repeat(263648-size(request))
+  request.prompt=start+body+normalEnd
+  assert.equal(size(request),263648)
+  await checkRebuild({...model,context:272000},request)
+  const plan=request.summaryPlan
+  assert.ok(plan.length>=2 && plan.length<=8)
+  let restored=""
+  for (let n=0;n<plan.length;n++) {
+    const prior=n ? "prior".repeat(3000) : ""
+    const {prompt,tokens}=plan.prepare(n,prior)
+    assert.equal(tokens,count(request.instructions)+count(prompt))
+    assert.ok(tokens<244800)
+    assert.ok(prompt.endsWith(normalEnd))
+    if (n) assert.ok(prompt.includes(JSON.stringify(prior)))
+    const marker=n ? JSON.stringify(prior)+"\n\n" : "completed actions.\n"
+    restored+=prompt.slice(prompt.indexOf(marker)+marker.length,-normalEnd.length)
+  }
+  assert.equal(restored===body,true)
+  assert.throws(()=>plan.prepare(1," x".repeat(130000)),{code:"context_length_exceeded"})
+})
+
+test("only the exact Pi Magpie text-mode suffix is allowed on the summary system prompt",async()=>{
+  const wrapped=system+"\nThis model is in text mode. Local tool execution is unavailable for this request."
+  const {request}=await ask({instructions:wrapped})
+  assert.equal(request.piSummary,"history")
+  assert.ok(request.instructions.startsWith(wrapped))
+  assert.equal(request.sessionKey,undefined)
+  for (const instructions of [wrapped+" extra",system+"\nother text",wrapped+"\n"+wrapped]) {
+    const ordinary=await ask({instructions})
+    assert.equal(ordinary.request.piSummary,undefined)
+    assert.ok(ordinary.request.sessionKey)
   }
 })

@@ -40,7 +40,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         queue.push({t:"result",callId:op.callId,ok:false,error:{code:"FORBIDDEN",message:"private"}})
         return {}
       }
-      if (op.method==="getContextUsage") queue.push({t:"result",callId:op.callId,ok:true,value:{totalTokens:f.empty ? 0 : 32750,maxTokens:272000}})
+      if (op.method==="getContextUsage") queue.push({t:"result",callId:op.callId,ok:true,value:{totalTokens:f.empty ? 0 : 32750,maxTokens:f.window ?? 272000}})
       if (op.method==="send") {
         if (f.sendFail) throw Object.assign(new Error("private"),{code:"INVOKE_TIMEOUT"})
         queue.push({t:"result",callId:op.callId,ok:true})
@@ -52,6 +52,26 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         }
         queue.push(frame("done",{result:"finished"}))
       }
+      if (op.op==="reply" && f.abortMode) {
+        if (op.payload.json?.type==="interaction") {
+          if (f.abortMode!=="permission-only") {
+            f.http=true
+            queue.push({...callback(1),requestId:"00000000-0000-0000-0000-000000000002"})
+            if (f.abortMode==="stale-receipt") queue.push(frame("tool_result",{toolUseId:"permission-1"}))
+          }
+          return {}
+        }
+        if (!["no-receipt","stale-receipt"].includes(f.abortMode)) {
+          const receipt=frame("tool_result",{toolUseId:f.abortMode==="wrong-id" ? "other" : "permission-1"})
+          if (f.abortMode==="multiple-results") receipt.event.data={toolUseIds:["permission-1","other"]}
+          if (f.abortMode==="background") receipt.event.turnScope="background"
+          queue.push(receipt)
+        }
+        if (f.abortMode==="partial") queue.push(frame("text",{text:"partial"}))
+        if (f.abortMode==="refused") return {ok:false}
+        return {}
+      }
+      if (op.op==="close" && f.abortMode==="bad-close") return {closed:false}
       if (op.op==="reply") {
         if (f.boundary) queue.push(frame("compact_boundary",f.boundary))
         if (f.receipt) queue.push(frame("account_usage",{usage:f.receipt}))
@@ -61,6 +81,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
       if (op.op==="close" && f.failClose) throw Error("close failed")
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0], frames=runs.get(runId).splice(0)
+        if (!frames.length && f.abortMode) { f.ctl.abort(); throw f.ctl.signal.reason }
         assert.ok(frames.length)
         const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
         return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
@@ -78,7 +99,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
   f.ask=async(backend=f.backend)=>{
     const route=f.route ??= (await backend.catalog())[0]
     const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
-    const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,undefined,d,f.session)
+    const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,f.ctl?.signal,d,f.session)
     const text=await res.text()
     if (!res.ok) return {error:JSON.parse(text).error}
     if (!stream) return JSON.parse(text)
@@ -451,4 +472,82 @@ test("a stale completed-session guard is recovered on cleanup after a simulated 
   assert.equal(cache.take("first",()=>"tip").nativeId,"native")
   assert.equal(readdirSync(dir).some(name=>name.endsWith(".lock")),false)
   cache.close()
+})
+
+async function cancelTool(f,mode="delivered",result) {
+  await f.result(result)
+  f.ctl=new AbortController()
+  f.abortMode=mode
+  const reply=await f.ask()
+  assert.ok(reply.error)
+  assert.ok(f.ctl.signal.aborted)
+  f.ctl=f.abortMode=undefined
+  f.restart()
+}
+
+for (const http of [false,true]) test("cancelled compacted tool restores only the next user prompt, HTTP="+http,async t=>{
+  const f=fixture(t,{stream:http})
+  f.http=http
+  await cancelTool(f)
+  const count=f.ops.filter(o=>o.op==="reply").length
+  assert.equal(count,http ? 1 : 2)
+  assert.equal(f.logs.at(-1).cancelled_checkpoint_saved,true)
+  assert.ok((await f.ask()).error,"the returned tool cannot be claimed twice")
+  f.messages.push({role:"user",content:"fresh follow-up"})
+  const reply=await f.ask()
+  assert.equal(reply.cindy_context?.epoch,1)
+  assert.equal(f.opens()[1].payload.json.options.resumeSessionId,f.native)
+  assert.equal(f.sends().length,2)
+  assert.equal(f.sends()[1].payload.json[0].content[0].text,"fresh follow-up")
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,count)
+  assert.equal(f.logs.at(-1).cancelled_checkpoint_restored,true)
+  assert.doesNotMatch(JSON.stringify(f.logs),/private|permission-1/)
+})
+
+for (const mode of ["permission-only","no-receipt","stale-receipt","multiple-results","partial","bad-close","background","wrong-id","refused","uncompacted","edited","different-session","changed-window","missing-handle"]) {
+  test("cancelled tool cannot substitute for a verified native history: "+mode,async t=>{
+    const f=fixture(t,{compact:mode!=="uncompacted"})
+    await cancelTool(f,mode)
+    if (mode==="edited") f.messages.at(-1).content+=" edited"
+    if (mode==="different-session") f.session=["client","other"]
+    if (mode==="changed-window") f.window=436000
+    if (mode==="missing-handle") f.mismatch=true
+    f.messages.push({role:"user",content:"next question"})
+    const reply=await f.ask()
+    assert.ok(!reply.error)
+    assert.equal(f.sends().length,2)
+    assert.match(f.sends()[1].payload.json[0].content[0].text,/private initial history/)
+    assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+    assert.notEqual(f.logs.at(-1).cancelled_checkpoint_restored,true)
+  })
+}
+
+for (const valid of [true,false]) test("large tool returns never replay after cancellation, native available="+valid,async t=>{
+  const f=fixture(t)
+  await cancelTool(f,"delivered"," output".repeat(263648))
+  f.empty=!valid
+  f.messages.push({role:"user",content:"continue once"})
+  const reply=await f.ask()
+  if (valid) {
+    assert.ok(!reply.error)
+    assert.equal(f.sends().length,2)
+    assert.equal(f.sends()[1].payload.json[0].content[0].text,"continue once")
+  } else {
+    assert.equal(reply.error?.code,"context_length_exceeded")
+    assert.equal(f.sends().length,1)
+    assert.equal(f.logs.at(-1).rebuild_blocked,true)
+  }
+  assert.equal(f.opens().length,2)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,2)
+})
+
+for (const disk of [false,true]) test("a late cancellation cannot overwrite a completed branch, disk="+disk,t=>{
+  const f=fixture(t)
+  const cache=createCheckpoints({directory:disk ? f.dir : undefined})
+  t.after(()=>cache.close())
+  const native={task:"task",nativeId:"new",context:{epoch:1}}
+  assert.equal(cache.save("scope","new",native),true)
+  assert.equal(cache.save("scope","old",{...native,nativeId:"old",cancelled:true}),false)
+  assert.equal(cache.take("scope",()=>"new").nativeId,"new")
+  assert.equal(cache.take("scope",()=>"old"),undefined)
 })

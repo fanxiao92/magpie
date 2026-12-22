@@ -1,3 +1,5 @@
+import { fixedInput } from "./rebuild-budget.js"
+
 // The supplier can hand off several permissions before it emits the next
 // usage receipt. Account for each local result once on that same run.
 // Never synthesize OpenAI usage or carry a pre-compaction anchor forward.
@@ -11,8 +13,7 @@ export async function estimateHandoff(request, text, call, diagnostics) {
     const count = value => countTokens(value, {disallowedSpecial:new Set()})
     let total = turn.history.checkedTokens ?? turn.base
     if (turn.fresh) {
-      total = (request.rebuildTokens ?? (count(request.prompt) + count(request.instructions || ""))) +
-        count(JSON.stringify(request.tools || []))
+      total = request.rebuildTokens ?? (count(request.prompt) + fixedInput(request,count))
     } else {
       if (!Number.isSafeInteger(total) || total <= 0) return
       total += count(turn.increment)

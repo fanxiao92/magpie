@@ -1,6 +1,6 @@
 import { createOpenGate } from "./open-gate.js"
 import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
-import { renderHistory } from "./rebuild-budget.js"
+import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
@@ -36,7 +36,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
   const cache = createMetadataCache(), parked = createContinuations({ holdReload }), sessions = createHistory()
   const checkpoints = createCheckpoints({directory:checkpointDir})
   const opens = createOpenGate()
-  let revision = 0
+  let revision = 0, checkpointGeneration = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
   const holdFor = key => async ({ runId, cursor }, signal) => {
@@ -87,7 +87,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       const current = await session(signal)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
-      if (!row) { revision++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
+      if (!row) { revision++; checkpointGeneration++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
       diagnostics?.stage("share_connect")
       const connection = await connect(account, current, row, { signal, shared: true })
       let retained = false
@@ -122,21 +122,33 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             fingerprint = continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)
           }
           const state = fingerprint && parked.take(call.id, fingerprint)
+          const generation = checkpointGeneration
           state?.release()
-          continuation = { state, transcript, result: result.text, park(call, text, pending) {
-            if (signal?.aborted) return false
-            const hold = /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined
-            const digest = continuationKey(scope, transcriptKey(transcript), call, text)
-            const saved = { ...pending, context: remoteContext(request.remoteContext),
-              baseTokens:request.remoteContext.tokens ?? request.remoteContext.estimated_tokens, release:connection.close }
-            retained = parked.park(call.id, digest, saved, releaseParked(connection, pending.runId),
-              hold, hold && diagnostics?.handoffEnd)
-            if (retained && key && saved.context.epoch && pending.nativeId) {
-              saved.checkpoint = checkpoints.save(key, digest, { ...saved, task:pending.nativeTask }, diagnostics)
-              diagnostics?.mark({checkpoint_saved:saved.checkpoint})
+          continuation = { state, transcript, result: result.text,
+            saveCancelled(native) {
+              // The live tool claim remains spent. Only an exact subsequent
+              // user turn can resume this closed, already compacted history.
+              if (generation !== checkpointGeneration || !key || !state?.checkpoint ||
+                  !signal?.aborted || !request.remoteContext?.epoch) return
+              const saved = checkpoints.save(key, transcriptKey(transcript),
+                {...native, cancelled:true, context:request.remoteContext}, diagnostics)
+              diagnostics?.mark({cancelled_checkpoint_saved:saved})
+            },
+            park(call, text, pending) {
+              if (signal?.aborted) return false
+              const hold = /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined
+              const digest = continuationKey(scope, transcriptKey(transcript), call, text)
+              const saved = { ...pending, context: remoteContext(request.remoteContext),
+                baseTokens:request.remoteContext.tokens ?? request.remoteContext.estimated_tokens, release:connection.close }
+              retained = parked.park(call.id, digest, saved, releaseParked(connection, pending.runId),
+                hold, hold && diagnostics?.handoffEnd)
+              if (retained && key && saved.context.epoch && pending.nativeId) {
+                saved.checkpoint = checkpoints.save(key, digest, { ...saved, task:pending.nativeTask }, diagnostics)
+                diagnostics?.mark({checkpoint_saved:saved.checkpoint})
+              }
+              return retained
             }
-            return retained
-          } }
+          }
         }
         const key = request.sessionKey && continuation && transcriptKey([request.sessionKey, keyOf(row),
           route.legacyId, selected.contextWindowBudget, thinking, request.instructions, request.tools])
@@ -166,7 +178,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               signal?.throwIfAborted()
               const result = await connection.invoke(REMOTE_AGENT_CHANNEL,
                 [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}])
-              if (result === false || result?.ok === false) throw diagnosticError("session_closed")
+              if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
               signal?.throwIfAborted()
               recovery.resumed = false
               binding = {...checkpoint, suffix:renderHistory(suffix)}
@@ -175,7 +187,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           if (!binding) binding = sessions.take(key, transcript)
         }
         delete request.retryBinding
-        let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint} : {}
+        let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint,
+          cancelled:binding.cancelled, expectedWindow:binding.context?.window ?? selected.context} : {}
         if (route.agentKind === "pi") {
           request.rebuildLimit = selected.context
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
@@ -198,6 +211,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
         }
         request.rebuildTokens = undefined
+        request.summaryPlan = undefined
         request.saveSession = undefined
         if (binding) {
           try {
@@ -228,8 +242,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             yield* run(request.prompt)
           }
         } else {
+          // Byte length bounds the token count for short standalone inputs.
+          // The native and parked paths above do not resend the transcript.
           if (!continuation?.state && ((transcript?.length ?? request.messageCount) > 1 ||
-              Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") > selected.context)) await rebuild()
+              Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") +
+              (request.tools?.length ? Buffer.byteLength(JSON.stringify(request.tools)) : 0) >= rebuildThreshold(selected.context))) await rebuild()
           if (request.summaryPlan) {
             const reauthorize = async () => {
               const live = await session(signal)
@@ -255,7 +272,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         throw error
       } finally { if (!retained) connection.close() }
     },
-    close: () => { opens.close(); parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { checkpointGeneration++; opens.close(); parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
   }
 }
 

@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto"
 
+// First disallowed count. Use integers so every tier reserves at least
+// 10% even when the window isn't a multiple of ten.
+export const rebuildThreshold = limit => limit - Math.floor(limit / 10)
+
+export function fixedInput(request, count) {
+  return count(request.instructions || "") + (request.tools?.length ? count(JSON.stringify(request.tools)) : 0)
+}
+
 // Choose a delimiter absent from all input, including embedded fake headers.
 // Encode only metadata as JSON; text remains verbatim, including empty lines.
 function* historyChunks(transcript) {
@@ -52,7 +60,7 @@ export async function observeRebuild(backend, request, transcript, text, call, d
     const count = counter(backend, countTokens)
     const reply = {role:"assistant", text}
     if (call) reply.tool_calls = [{id:call.id, name:call.name, arguments:call.arguments}]
-    let tokens = count(request.instructions)
+    let tokens = fixedInput(request,count)
     for (const chunk of historyChunks([...transcript,reply])) tokens += count(chunk)
     if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens > 2147483647) return
     request.remoteContext.rebuild_tokens = tokens

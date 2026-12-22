@@ -128,12 +128,14 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) || !(native.context?.epoch > 0)) return false
       const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
       if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
+      if (native.cancelled && !native.runId) record.cancelled=true
       if (native.runId) {
         record.runId=native.runId
         record.pending=native.awaiting.map(row=>row.index)
       }
       const name = nameOf(scope,native.runId && digest)
       if (!directory) {
+        if (record.cancelled && memory.has(name)) return false
         remember(native.runId ? pending : memory,name,record)
         return true
       }
@@ -144,7 +146,9 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         cipher.setAAD(Buffer.from(scope))
         const body=Buffer.concat([cipher.update(JSON.stringify(record)),cipher.final()])
         writeFileSync(temp,Buffer.concat([iv,cipher.getAuthTag(),body]),{flag:"wx",mode:0o600})
-        renameSync(temp,join(directory,name))
+        // A late cancellation must never replace a newer completed turn.
+        if (record.cancelled) linkSync(temp,join(directory,name))
+        else renameSync(temp,join(directory,name))
         // A cleanup failure cannot unpublish the record. The live host
         // must still compete with other readers before replying.
         if (++writes >= capacity || now() >= nextPrune) {
@@ -153,8 +157,8 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
           try { prune() } catch { diagnostics?.mark({checkpoint_error:true}) }
         }
         return true
-      } catch {
-        diagnostics?.mark({checkpoint_error:true})
+      } catch (error) {
+        if (!record.cancelled || error.code !== "EEXIST") diagnostics?.mark({checkpoint_error:true})
         return false
       } finally { discard(temp) }
     },

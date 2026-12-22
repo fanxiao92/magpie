@@ -4,6 +4,9 @@ import { renderRecords } from "./branch-history.js"
 const summarySystem = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
+// Pi Magpie appends this fixed sentence on text-only routes. Keep the
+// full instructions for counting and sending. Never accept arbitrary suffixes.
+const textModeSystem = summarySystem + "\nThis model is in text mode. Local tool execution is unavailable for this request."
 // Pi 1.10 compacts history and an unfinished turn separately. The latter
 // only needs to bridge the gap to the portion of the turn Pi has kept.
 const prefixMarker = "\n\n# Instructions\nThe messages above are earlier context from an ongoing conversation."
@@ -22,7 +25,7 @@ function targetTokens(value, fallback, output) {
 
 export function applySummaryPolicy(body, route, request, options, diagnostics) {
   if (route.agentKind !== "pi" || request.tools || body.tools?.length || body.messages.length !== 2 ||
-      request.instructions.trim() !== summarySystem || body.messages[1].role !== "user") return
+      ![summarySystem, textModeSystem].includes(request.instructions.trim()) || body.messages[1].role !== "user") return
   const prefix = request.prompt.startsWith("# Conversation\n") && request.prompt.includes(prefixMarker)
   const kind = prefix ? "turn_prefix" : "history"
   request.piSummary = kind

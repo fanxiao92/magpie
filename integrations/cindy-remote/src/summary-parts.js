@@ -1,3 +1,4 @@
+import { rebuildThreshold } from "./rebuild-budget.js"
 import { randomUUID } from "node:crypto"
 import { readCheckpoint } from "./chat.js"
 import { clientError, diagnosticError } from "./diagnostics.js"
@@ -16,7 +17,8 @@ export function planSummary(request, limit, count) {
   const before = prompt.slice(0, start), after = prompt.slice(end)
   const body = prompt.slice(start, end)
   if (!/^\[(User|Assistant|Assistant tool calls|Tool result)\]: /.test(body)) return
-  const reserve = Math.min(8192, Math.floor(limit / 8))
+  // Count the cumulative checkpoint and wrapper again before each dispatch.
+  const reserve = Math.max(limit - rebuildThreshold(limit) + 1, Math.min(8192, Math.floor(limit / 8)))
   const overhead = count(instructions) + count(before) + count(after)
   const budget = limit - overhead - reserve - Math.min(16384, Math.floor(limit / 8)) - 128
   if (budget < 2048) return

@@ -113,6 +113,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   let parked = false;
   // Keep only indexes into the verified transcript, never the tool results.
   const awaiting = prior?.awaiting ?? [];
+  // A cancelled continuation is reusable only at a fully consumed poll
+  // boundary after exactly one acknowledged result and its foreground echo.
+  let eligible = !!prior?.checkpoint && !awaiting.length, delivered = false, observed = false, atBoundary = false;
   if (prior?.permissionId) awaiting.push({ index: continuation.transcript.length - 1,
     permissionId: prior.permissionId, requestId: prior.requestId });
   let answeredId = prior?.requestId;
@@ -161,8 +164,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   const replyToTool = async (requestId, rpcId, result) => {
     const payload = await preparePayload(mcpResult(rpcId, result), caps, dispatch, signal, diagnostics);
     const operation = { op: "reply", runId, requestId, payload };
-    if (agentKind !== "pi" || !connection.reconnect || !recovery?.deliverResult) return dispatch(operation);
-    return recovery.deliverResult(() => dispatch(operation), () => connection.reconnect());
+    const ack = agentKind !== "pi" || !connection.reconnect || !recovery?.deliverResult
+      ? await dispatch(operation)
+      : await recovery.deliverResult(() => dispatch(operation), () => connection.reconnect());
+    if (delivered || ack === false || ack?.ok === false || ack?.accepted === false) eligible = false;
+    delivered = true;
+    return ack;
   };
   const parse = (parser, value) => {
     try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
@@ -219,8 +226,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       // Keep this read's run and cursor fixed across transient failures. Only
       // processing a received response below may advance the consumed cursor.
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
+      const wasDelivered = delivered;
+      atBoundary = eligible && observed && !pending.length && !awaiting.length;
       const polled = parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
         connection.reconnect ? () => connection.reconnect() : undefined));
+      atBoundary = false;
       let batchBytes = 0;
       for (const run of polled.runs) {
         if (run.runId !== runId) throw diagnosticError("protocol_invalid");
@@ -288,6 +298,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               diagnostics?.mark({ permission_result_delivered: true });
               continue;
             }
+            eligible = false;
             if (toolCall) {
               diagnostics?.mark({ tool_handoff: true });
               const event = { type: "client-tool-call", data: toolCall };
@@ -328,6 +339,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               if (history?.checkpoint && (!actual || !Number.isSafeInteger(item.value?.totalTokens) || item.value.totalTokens <= 0)) {
                 throw diagnosticError("session_missing");
               }
+              if (history?.cancelled && (nativeId !== history.resume || actual !== history.expectedWindow ||
+                  item.value.totalTokens >= actual)) throw diagnosticError("session_missing");
               if (history?.checkpoint) history.checkedTokens = item.value.totalTokens;
               if (contextWindowBudget && actual < contextWindowBudget) {
                 throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
@@ -338,6 +351,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               recovery.resumed = true;
               diagnostics?.mark({ history_resumed: true });
               if (history.checkpoint) diagnostics?.mark({ checkpoint_restored: true });
+              if (history.cancelled) diagnostics?.mark({ cancelled_checkpoint_restored: true });
             }
             const sendPayload = await preparePayload([
                 { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
@@ -363,6 +377,14 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (item.t === "event" && sent) {
             const event = item.event;
             diagnostics?.event(event?.type);
+            if (eligible && event?.turnScope !== "background") {
+              if (event?.type === "tool_result") {
+                const ids = event.data?.toolUseIds ?? (event.data?.toolUseId ? [event.data.toolUseId] : []);
+                if (!wasDelivered || observed || !Array.isArray(ids) || ids.length > 1 ||
+                    (prior.permissionId && ids.length && ids[0] !== prior.permissionId)) eligible = false;
+                else observed = true;
+              } else if (["text","tool_use","error","done"].includes(event?.type)) eligible = false;
+            }
             if (awaiting.length && event?.type === "done" && event.turnContinuationId === undefined) throw diagnosticError("protocol_invalid");
             if (event?.type === "error" && event.data?.willRetry !== true && event.data?.isTerminal !== false) {
               const { code, message, reason, sdkError, codexErrorInfo, errorStatus, status, usageLimit } = event.data;
@@ -429,6 +451,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
         if (closed && history) {
           history.closed = true;
           if (done && returned && nativeId) history.completed = { nativeId, task: sessionId };
+          if (atBoundary && !done && signal?.aborted && nativeId && nativeId === prior?.nativeId && prior.nativeTask) {
+            continuation.saveCancelled?.({ nativeId, task: sessionId });
+          }
         }
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
       if (recovery?.openFailure) {

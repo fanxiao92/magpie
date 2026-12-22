@@ -1,3 +1,4 @@
+import { fixedInput, rebuildThreshold } from "./rebuild-budget.js"
 import { planSummary } from "./summary-parts.js"
 import { clientError } from "./diagnostics.js"
 import { renderBranch } from "./branch-history.js"
@@ -7,40 +8,47 @@ import { renderSummary } from "./summary.js"
 // Never report this estimate as measured usage or charge it to a client.
 export async function checkRebuild(route, request, continuation, diagnostics) {
   const limit = route.context
-  if (route.agentKind !== "pi" || !/^(chatgpt\/)?gpt-6\.3-astra$/.test(route.model)
-      || !Number.isSafeInteger(limit) || limit <= 0) return
+  if (route.agentKind !== "pi" || !Number.isSafeInteger(limit) || limit <= 0 || limit > 2147483647) return
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
   const count = text => countTokens(text, { disallowedSpecial: new Set() })
-  const instructions = count(request.instructions || "")
-  let estimate = count(request.prompt) + instructions
-  // Only switch representations after counting the complete candidate.
-  // Standalone Pi summaries have serialized text, no structured transcript.
-  if (!continuation?.state && estimate > limit && (request.piSummary || request.transcript?.some(row => row.role === "tool"))) {
+  const fixed = fixedInput(request,count)
+  const original = count(request.prompt) + fixed
+  const threshold = rebuildThreshold(limit)
+  let estimate = original
+  if (continuation?.state) return estimate
+
+  // Exact repacking is local. Never mutate the rejected prompt, which may
+  // still be needed to construct a segmented Pi summary.
+  if (estimate >= threshold && (request.piSummary || request.transcript?.some(row => row.role === "tool"))) {
     for (const matchSpans of [false, true]) {
       const prompt = request.piSummary ? renderSummary(request.prompt, request.piSummary, matchSpans)
         : renderBranch(request.transcript, request.prompt, { matchSpans })
       if (!prompt) break
-      const packed = count(prompt) + instructions
-      if (packed > limit) continue
-      diagnostics?.mark({ rebuild_saved_tokens:estimate - packed, prompt_bytes:Buffer.byteLength(prompt) })
-      request.prompt = prompt
+      const packed = count(prompt) + fixed
+      if (packed >= estimate) continue
       estimate = packed
+      if (packed >= threshold) continue
+      diagnostics?.mark({ rebuild_saved_tokens:original-packed, prompt_bytes:Buffer.byteLength(prompt) })
+      request.prompt = prompt
       break
     }
   }
-  diagnostics?.mark({ rebuild_estimate: estimate, rebuild_limit: limit })
-  if (!continuation?.state && estimate > limit) {
-    if (request.piSummary) {
-      const plan = planSummary(request, limit, count)
-      if (plan) {
-        request.summaryPlan = plan
-        return
-      }
-      throw clientError("Context window exceeded: estimated " + estimate + " tokens for the Pi summary input in a " +
-        limit + " token window. No inference sent. Use a larger context window for summarization.", 400, "context_length_exceeded")
+  diagnostics?.mark({ rebuild_estimate:estimate, rebuild_limit:limit, rebuild_threshold:threshold })
+  if (estimate < threshold) return estimate
+
+  // Let Pi's native overflow handler compact the selected branch, not an
+  // active remote run. Keep its recognizable error code for JSON and SSE.
+  const reason = "Context window exceeded: estimated " + estimate + " tokens at or above the safe input threshold of " +
+    threshold + " for a " + limit + " token window. No inference sent. "
+  if (request.piSummary) {
+    const plan = planSummary(request, limit, count)
+    if (plan) {
+      request.summaryPlan = plan
+      return
     }
-    throw clientError("Context window exceeded: estimated " + estimate + " tokens rebuilding history for a " +
-      limit + " token window. No inference sent. Compact the conversation.", 400, "context_length_exceeded")
+    diagnostics?.mark({rebuild_blocked:true})
+    throw clientError(reason + "Use a larger context window for the Pi summary input.",400,"context_length_exceeded")
   }
-  return estimate
+  diagnostics?.mark({rebuild_blocked:true})
+  throw clientError(reason + "Compact the conversation with /compact before rebuilding history.",400,"context_length_exceeded")
 }
