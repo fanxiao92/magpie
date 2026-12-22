@@ -74,12 +74,13 @@ function errorBody(error, started, diagnostics) {
   const message = publicError(error) ? error.message : started
     ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"
+  const openDetail = record?.open_failure_detail ? " open_detail=" + record.open_failure_detail : ""
   const hint = record?.rebuild_hint
     ? " 本次历史重建估算 " + record.rebuild_estimate + " / " + record.rebuild_limit +
       " tokens（" + (record.rebuild_permille / 10).toFixed(1) + "%），仅余 " + record.rebuild_headroom +
       " tokens。远端未确认超限，可先用 /compact 压缩当前分支再继续。"
     : ""
-  return { message: message + hint + (record ? ` [diagnostic_id=${record.diagnostic_id} stage=${record.stage} reason=${record.reason}]` : ""),
+  return { message: message + hint + (record ? ` [diagnostic_id=${record.diagnostic_id} stage=${record.stage} reason=${record.reason}${openDetail}]` : ""),
     type: "invalid_request_error", code: knownCode || (started ? "remote_turn_incomplete" : "remote_unavailable"),
     ...(record ? { diagnostic_id: record.diagnostic_id, stage: record.stage, reason: record.reason } : {}) }
 }

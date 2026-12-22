@@ -9,7 +9,7 @@ const fault = fields => Object.assign(new Error(secret), fields)
 const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"owner"} }
 
 // Exercise the real Chat -> backend -> open/close -> recovery path without a live relay.
-async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect } = {}) {
+async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect, closeReceipt } = {}) {
   const calls = [], waits = [], logs = [], opens = [], sends = [], pending = new Map()
   const ctl = new AbortController()
   let lists = 0
@@ -24,8 +24,9 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
         calls.push(name)
         if (name === "open") opens.push(op)
         if (name === "send") sends.push(op.payload.json[0].content[0].text)
-        const error = fail?.(name, opens.length, ctl)
+        const error = await fail?.(name, opens.length, ctl)
         if (error) throw error
+        if (name === "close" && closeReceipt !== undefined) return closeReceipt
         if (name === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
           localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
         if (name === "open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
@@ -48,9 +49,9 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
   }}
   const [route] = await backend.catalog()
   const messages = [{role:"user",content:secret}]
-  async function ask(options = {}) {
+  async function ask(options = {}, signal = ctl.signal) {
     const d = createDiagnostics({write:line => logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
-    const response = await chatResponse({model:route.id,messages,...options},route,backend,ctl.signal,d,"session")
+    const response = await chatResponse({model:route.id,messages,...options},route,backend,signal,d,"session")
     const text = await response.text()
     assert.doesNotMatch(text + JSON.stringify(logs), /private-fixture-value/)
     return {status:response.status,text}
@@ -218,4 +219,115 @@ test("an open classification never exposes unapproved fields",() => {
   const d = createDiagnostics({write:()=>{}})
   d.mark({open_failure_kind:secret,open_cleanup_ok:secret,open_retry_peer_ready:secret})
   assert.doesNotMatch(JSON.stringify(d.complete()),/private-fixture-value/)
+})
+
+for (const [fields,detail] of [
+  [{name:"DeviceLinkError",code:"DIRECT_CAPACITY_FULL"},"capacity"], [{code:"DIRECT_QUEUE_FULL"},"capacity"],
+  [{code:"TOO_MANY_RUNS"},"capacity"], [{code:"SERVER_BUSY"},"temporary"],
+  [{code:"TEMPORARILY_UNAVAILABLE"},"temporary"], [{upstreamStatus:503},"temporary"],
+]) test("signal-only open recovery sends once after confirmed cleanup " + JSON.stringify(fields),async t => {
+  const f = await fixture(t,{fail:(name,n)=>name==="open" && n===1 && fault(fields)})
+  assert.equal((await f.ask()).status,200)
+  assert.deepEqual(f.waits,[5000])
+  assert.deepEqual(f.sends,[secret])
+  assert.deepEqual(f.calls.filter(x=>["open","close","wait","check","send"].includes(x)),
+    ["open","close","wait","check","open","send","close"])
+  const retry=f.logs.find(x=>x.event==="retry"), end=f.logs.at(-1)
+  assert.equal(retry.open_failure_detail,detail)
+  assert.equal(retry.open_cleanup_ok,true)
+  assert.equal(end.open_retry_acknowledged,true)
+  assert.equal(end.replayed,false)
+  assert.equal(end.model_send_attempts,1)
+  assert.equal(end.connection_retries,1)
+})
+
+test("unknown, denied, ambiguous and permanent open errors never inherit a busy retry",async t=>{
+  for (const [fields,detail] of [
+    [{code:secret},"unknown_code"],[{code:"BAD_REQUEST"},"request"],
+    [{code:"SERVER_BUSY",retryable:false},"policy"],[{code:"IPC_ERROR"},"ipc_error"],[{name:"DeviceLinkError",code:"ACCESS_REVOKED"},"policy"],
+    [{code:"PEER_RESET"},"peer_reset"],[{code:"REMOTE_AGENT_INVALID"},"request"],
+    [{code:"CHANNEL_NOT_ALLOWED"},"policy"],[{code:"SERVER_BUSY",status:403},"policy"],
+    [{code:"SERVER_BUSY",cause:fault({status:401})},"policy"],
+    [{code:secret,status:503},"unknown_code"],[{code:"SERVER_BUSY",inFlight:true},"ambiguous"],
+    [{code:"SERVER_BUSY",status:400},"http"],[{code:"RATE_LIMITED"},"rate_limit"],
+    [{name:"TypeError"},"named_error"],[{cause:fault()},"wrapped_error"],
+  ]) {
+    const f=await fixture(t,{fail:name=>name==="open" && fault(fields)})
+    const result=await f.ask()
+    assert.ok(result.status>=400)
+    assert.deepEqual(f.waits,[])
+    assert.equal(f.opens.length,1)
+    assert.equal(f.sends.length,0)
+    assert.equal(f.logs.at(-1).open_failure_detail,detail)
+    assert.ok(result.text.includes("open_detail="+detail))
+  }
+})
+test("busy reopen is bounded and depends on confirmed close and authorization",async t=>{
+  for (const mode of ["loop","no-close","revoked","cancel","budget"]) {
+    let live=true
+    const f=await fixture(t,{maxAttempts:mode==="budget"?1:4,
+      fail:name=>name==="open"?fault({code:"SERVER_BUSY"}):name==="close"&&mode==="no-close"&&fault(),
+      onList:()=>live?[share]:[],onWait:ctl=>{if(mode==="revoked")live=false;if(mode==="cancel")ctl.abort()}})
+    await f.ask()
+    assert.equal(f.opens.length,mode==="loop"?2:1)
+    assert.equal(f.waits.length,["budget","no-close"].includes(mode)?0:1)
+    assert.equal(f.sends.length,0)
+    assert.equal(f.logs.at(-1).replayed,false)
+  }
+})
+test("busy after an accepted open cannot retroactively authorize a retry",async t=>{
+  for (const op of ["send","poll"]) {
+    const f=await fixture(t,{fail:name=>name===op && fault({code:"SERVER_BUSY"})})
+    await f.ask()
+    assert.equal(f.opens.length,1)
+    assert.deepEqual(f.waits,[])
+    assert.equal(f.logs.at(-1).open_failure_detail,undefined)
+  }
+})
+
+test("32 parallel child requests share only the open slots and send each prompt once",async t=>{
+  let active=0, peak=0
+  const f=await fixture(t,{async fail(name){
+    if(name!=="open")return
+    peak=Math.max(peak,++active)
+    await new Promise(resolve=>setImmediate(resolve))
+    active--
+  }})
+  const messages=Array.from({length:32},(_,i)=>"child-"+i)
+  const results=await Promise.all(messages.map(text=>f.ask({messages:[{role:"user",content:text}]},new AbortController().signal)))
+  assert.ok(results.every(r=>r.status===200))
+  assert.equal(peak,2)
+  assert.equal(f.opens.length,32)
+  assert.deepEqual([...f.sends].sort(),[...messages].sort())
+  const end=f.logs.filter(x=>x.event==="complete")
+  assert.equal(end.length,32)
+  assert.ok(end.some(x=>x.open_queue_depth>0))
+  assert.ok(end.every(x=>x.model_send_attempts===1 && !x.replayed))
+})
+
+test("blocked polling never occupies an open slot",async t=>{
+  const hold=Promise.withResolvers(), arrived=Promise.withResolvers()
+  let polls=0
+  const f=await fixture(t,{async fail(name){
+    if(name==="poll" && ++polls<=2) {
+      if(polls===2)arrived.resolve()
+      await hold.promise
+    }
+  }})
+  const first=[f.ask(),f.ask()]
+  await arrived.promise
+  try { assert.equal((await f.ask()).status,200) }
+  finally {hold.resolve();await Promise.all(first)}
+  assert.equal(f.sends.length,3)
+})
+
+test("a negative close result forbids reopen even when the RPC resolved",async t=>{
+  for (const closeReceipt of [false,{ok:false},{closed:false}]) {
+    const f=await fixture(t,{closeReceipt,fail:name=>name==="open" && fault({code:"DIRECT_CAPACITY_FULL"})})
+    assert.equal((await f.ask()).status,409)
+    assert.equal(f.opens.length,1)
+    assert.equal(f.logs.at(-1).open_cleanup_ok,false)
+    assert.deepEqual(f.waits,[])
+    assert.deepEqual(f.sends,[])
+  }
 })

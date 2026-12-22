@@ -65,3 +65,18 @@ test("a cancelled wait or missing outcome cannot inflate open success",async () 
   assert.equal(report.open_recovery.started,0)
   assert.equal(report.open_recovery.unconfirmed,1)
 })
+
+test("health distinguishes reconnects, same-run resume and model replay without older false positives",async()=>{
+  const current=(n,event,fields)=>openRow(n,event,{open_retry_scheduled:false,model_send_attempts:0,...fields})
+  const logs=[
+    openRow(9,"complete",{open_retry_scheduled:false,replayed:true}),
+    current(1,"retry",{open_failure_detail:"capacity",open_cooldown_ms:5000}),
+    current(1,"complete",{model_send_attempts:1,connection_retries:1}),
+    current(2,"failure",{open_failure_detail:"private",same_run_recovery:true}),
+    current(3,"complete",{model_send_attempts:2}),
+    current(4,"failure",{started_at_ms:101000,open_failure_detail:"capacity"})]
+  const out=await streamHealth([],[...logs,...logs],100000,101000)
+  assert.deepEqual(out.recovery_activity,{requests:3,connection_retried:1,same_run:1,model_replayed:1,cooldown:1,
+    first_open_rejections:{capacity:1,unknown:1}})
+  assert.doesNotMatch(JSON.stringify(out),/private|cr_|chatcmpl/)
+})

@@ -88,7 +88,9 @@ async function invokeShare(client, peer, channel, args, timeoutMs) {
   if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
     { code: result.error?.code ?? "REMOTE_ERROR",
       ...(channel === REMOTE_AGENT_CHANNEL && args[0]?.op === "open"
-        ? { upstreamStatus: result.error?.upstreamStatus ?? result.error?.status ?? result.error?.statusCode } : {}) });
+        ? { upstreamStatus: result.error?.upstreamStatus ?? result.error?.status ?? result.error?.statusCode,
+            ...(result.error?.retryable === false ? { retryable: false } : {}),
+            ...(result.error?.inFlight === true ? { inFlight: true } : {}) } : {}) });
   return result.result;
 }
 

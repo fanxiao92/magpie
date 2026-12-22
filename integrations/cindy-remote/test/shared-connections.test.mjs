@@ -174,6 +174,9 @@ test("an open rejection keeps the upstream status even without a code", async t 
   lease.client.invoke = async () => ({ ok:false, error:{ status:403, message:"private" } })
   await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL, [{ op:"open" }]),
     error => error.code === "REMOTE_ERROR" && error.upstreamStatus === 403)
+  lease.client.invoke = async () => ({ok:false,error:{code:"SERVER_BUSY",inFlight:true,retryable:false,message:"private"}})
+  await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL,[{op:"open"}]),
+    error => error.code === "SERVER_BUSY" && error.inFlight === true && error.retryable === false)
   lease.close()
 })
 

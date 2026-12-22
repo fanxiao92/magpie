@@ -4,7 +4,7 @@ import { promisify, isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError, clientError } from "../diagnostics.js";
-import { createPollRecovery, openFailureKind, validGroupSwitchToken } from "../recovery.js";
+import { createPollRecovery, describeOpenFailure, validGroupSwitchToken } from "../recovery.js";
 
 const compress = promisify(gzip);
 
@@ -102,7 +102,7 @@ function pendingRequest(request) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history }) {
+  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
   let nativeId = prior?.nativeId;
@@ -136,7 +136,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       // Opening also includes local encoding and possible chunk uploads.
       // Only a failure of the actual open RPC can authorize an open retry.
       if (operation.op === "open" && agentKind === "pi" && recovery) {
-        recovery.openFailure = { kind: openFailureKind(error), closed: false };
+        recovery.openFailure = describeOpenFailure(error);
       }
       throw error;
     }
@@ -145,6 +145,13 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   const invoke = async operation => {
     if (operation.payload?.json && (operation.op === "open" || operation.op === "reply")) {
       operation.payload = await preparePayload(operation.payload.json, caps, dispatch, signal, diagnostics);
+    }
+    if (operation.op === "open" && openGate) {
+      if (recovery) recovery.openBlocked = true;
+      return openGate(() => {
+        if (recovery) recovery.openBlocked = false;
+        return dispatch(operation);
+      });
     }
     return dispatch(operation);
   };
@@ -417,7 +424,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       const began = performance.now();
       try {
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
-        const closed = result !== false && result?.ok !== false;
+        const closed = result !== false && result?.ok !== false && result?.closed !== false;
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
         if (closed && history) {
           history.closed = true;
@@ -425,7 +432,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
         }
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
       if (recovery?.openFailure) {
-        diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_cleanup_ok: recovery.openFailure.closed });
+        diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_failure_detail: recovery.openFailure.detail, open_cleanup_ok: recovery.openFailure.closed });
       }
       diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
     }

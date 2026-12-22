@@ -1,22 +1,26 @@
+import { safeOpenDetail } from "./open-failure.js"
 import { randomUUID, createHash } from "node:crypto"
 
 // All emitted strings except the generated id are closed vocabularies. Never
 // serialize an error, remote event, request, account selector, or tool payload.
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
-  "context_check", "model_lookup", "capabilities", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "reply_resume_wait", "completed", "unknown"])
+  "context_check", "model_lookup", "capabilities", "open_wait", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "reply_resume_wait", "completed", "unknown"])
 const operations = new Set(["caps", "upload", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
-const reasons = new Set(["context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
+const reasons = new Set(["open_queue_full", "open_wait_timeout", "context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
   "usage_limit", "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
   "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
 export const safeReason = reason => reasons.has(reason) ? reason : "unknown"
-const sourceCodes = new Set(["INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+const sourceCodes = new Set(["DIRECT_CAPACITY_FULL", "DIRECT_QUEUE_FULL", "ACCESS_REVOKED", "REMOTE_AGENT_INVALID",
+  "LINK_OPEN_LOST", "PEER_RESET", "IPC_ERROR", "PLATFORM_UNSUPPORTED", "TOO_MANY_RUNS", "MAX_RUNS_EXCEEDED",
+  "CONCURRENCY_LIMIT_EXCEEDED", "SERVER_BUSY", "HOST_BUSY", "TEMPORARILY_UNAVAILABLE", "SERVICE_UNAVAILABLE",
+  "INVOKE_TIMEOUT", "TIMEOUT", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NOT_CONNECTED", "DEVICE_OFFLINE", "LINK_NOT_OPEN",
   "BACKPRESSURE", "BAD_REQUEST", "CHANNEL_NOT_ALLOWED", "INTERNAL", "PAYLOAD_TOO_LARGE", "REMOTE_DISABLED", "VERSION_MISMATCH",
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
-const numbers = new Set(["local_rebuild_tokens", "local_rebuild_limit", "handoff_estimate", "summary_parts", "summary_part", "summary_target_tokens", "summary_output_tokens", "remote_epoch", "remote_context_tokens", "remote_window", "remote_pre_tokens", "remote_post_tokens", "remote_compact_at", "rebuild_estimate", "rebuild_limit", "rebuild_saved_tokens", "upload_bytes", "upload_chunks", "requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
+const numbers = new Set(["open_queue_wait_ms", "open_queue_depth", "open_inflight", "open_cooldown_ms", "local_rebuild_tokens", "local_rebuild_limit", "handoff_estimate", "summary_parts", "summary_part", "summary_target_tokens", "summary_output_tokens", "remote_epoch", "remote_context_tokens", "remote_window", "remote_pre_tokens", "remote_post_tokens", "remote_compact_at", "rebuild_estimate", "rebuild_limit", "rebuild_saved_tokens", "upload_bytes", "upload_chunks", "requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
-const flags = new Set(["local_rebuild_error", "handoff_estimate_error", "checkpoint_saved", "checkpoint_restored", "checkpoint_duplicate", "checkpoint_error", "open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
+const flags = new Set(["open_cooldown", "open_probe", "local_rebuild_error", "handoff_estimate_error", "checkpoint_saved", "checkpoint_restored", "checkpoint_duplicate", "checkpoint_error", "open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
   "summary_over_target", "pi_summary", "remote_compacted", "remote_auto", "history_resumed", "history_fallback", "history_cached", "session_scoped", "open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const summaryEfforts = new Set(["none", "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
@@ -76,6 +80,11 @@ function handoffReporter(write, diagnostic_id, started_at_ms) {
 
 export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal } = {}) {
   const diagnostic_id = "cr_" + randomUUID(), began = now(), started_at_ms = wallNow()
+  // A retry may reconnect without sending. Count distinct outer attempts
+  // that reached send, excluding an explicit not-in-flight receipt. Summary
+  // segments on the same attempt are separate work, never replays.
+  let priorSends = 0
+  const sends = () => priorSends + Number(state.send_dispatched)
   let stage = "accepted", stageAt = began, finished, activeSignal = signal
   const history = [], rpc = [], meta = {}, stageTotals = {}, rpcTotals = {}, milestones = {}
   const elapsed = () => Math.max(0, Math.round(now() - began))
@@ -85,7 +94,8 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     ...(state.poll_batch_reasons ? { poll_batch_reasons: { ...state.poll_batch_reasons } } : {}),
     stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },
     rpc_totals: Object.fromEntries(Object.entries(rpcTotals).map(([key, value]) => [key, { ...value }])),
-    stages: history.slice(-16), operations: rpc.slice(-8), replayed: (meta.retry_count || 0) > 0 })
+    stages: history.slice(-16), operations: rpc.slice(-8), model_send_attempts: sends(),
+    replayed: sends() > 1, same_run_recovery: !!(state.run_resumed || state.poll_resume_count || state.reply_resume_count) })
   const emit = record => { try { write("[cindy-remote] " + JSON.stringify(record)) } catch { /* Logging cannot fail or replay a model request. */ } }
   let streamStarted = false
   const finish = (event, error, aborted = false) => {
@@ -120,6 +130,8 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     beginAttempt(attempt, max, mode) {
       if (finished) return
       if (attempt > 1) {
+        priorSends = sends()
+        if (mode === "open_retry" || mode === "reconnect") meta.connection_retries = (meta.connection_retries || 0) + 1
         state = { ...Object.fromEntries(["pi_summary", "summary_kind", "summary_effort", "summary_target_tokens", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "poll_resume_count", "poll_resume_successes", "reply_resume_count", "reply_resume_successes"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
@@ -182,6 +194,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           if (key === "open_acknowledged" && value && meta.recovery_mode === "open_retry") meta.open_retry_acknowledged = true
         }
         else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
+        else if (key === "open_failure_detail") state[key] = safeOpenDetail(value)
         else if (key === "open_failure_kind") {
           state[key] = ["unclassified", "remote_error", "http_rejection", "other_rejection"].includes(value) ? value : safeReason(value)
         }

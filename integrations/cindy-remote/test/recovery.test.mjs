@@ -35,6 +35,8 @@ test("a connection failure before send retries without changing model or thinkin
   assert.equal(f.seen[1].request.effort, "max")
   assert.deepEqual(f.waits, [5000])
   assert.equal(f.logs.find(r => r.event === "retry").recovery_mode, "reconnect")
+  assert.equal(f.logs.at(-1).connection_retries,1)
+  assert.equal(f.logs.at(-1).replayed,false)
 })
 
 function protocol(attempt, opens, operations, options = {}) {
@@ -122,6 +124,7 @@ test("failed group attempts stop at the fixed budget and report actual recovery"
   assert.equal(text.includes("No replay was attempted"), false)
   assert.equal(f.logs.at(-1).retry_count, 2)
   assert.equal(f.logs.at(-1).replayed, true)
+  assert.equal(f.logs.at(-1).model_send_attempts,3)
   assert.equal(text.includes(token), false)
 })
 

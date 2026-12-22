@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
+import { openDetail } from "./open-failure.js"
 import { classifyFailure } from "./diagnostics.js"
 
 // Application recovery floors, not TCP retransmission timers. Positive jitter
@@ -69,8 +70,12 @@ export function createPollRecovery(options = {}) {
 
 // Only a rejected open RPC may use this exception. Unknown codes can be
 // policy or input errors. Never infer a transport fault from the error text.
-export function openFailureKind(error) {
+export function describeOpenFailure(error) {
   const failure = classifyFailure(error, false)
+  return { kind: openFailureKind(error, failure), detail: openDetail(error, failure), closed:false }
+}
+
+function openFailureKind(error, failure) {
   if (failure.reason !== "unknown") return failure.reason
   if (failure.upstream_status) return "http_rejection"
   if (failure.source_code || error?.cause || error?.name !== "Error") return "other_rejection"
@@ -86,8 +91,11 @@ function modeFor(error, recovery, exposed, signal) {
   // A generic Pi startup error gets one chance on the initial, unsent
   // request. It cannot extend another retry chain or borrow a send receipt.
   if (recovery.retryOpen && !recovery.sendDispatched) return undefined
-  if (failure.reason === "unknown" && recovery.openFailure?.closed && !recovery.sendDispatched &&
-      ["unclassified", "remote_error"].includes(recovery.openFailure.kind)) return "open_retry"
+  const rejected = recovery.openFailure
+  if (rejected && (!rejected.closed || recovery.sendDispatched || ["policy","request","rate_limit","ambiguous"].includes(rejected.detail))) return undefined
+  if (failure.reason === "unknown" && rejected?.closed &&
+      (["capacity","temporary"].includes(rejected.detail) ||
+        (rejected.detail === "generic" && ["unclassified","remote_error"].includes(rejected.kind)))) return "open_retry"
   // O issues this only for a machine-scoped failure with another authorized
   // member. Reopening keeps the task id so O can exclude failed members.
   if (validGroupSwitchToken(recovery.nextGroupSwitchToken)) return "group_switch"
@@ -126,8 +134,7 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
       // A transport retry of a handoff keeps O's still-valid exclusions.
       nextToken = nextMode === "group_switch" ? recovery.nextGroupSwitchToken : recovery.groupSwitchToken
       mode = nextMode
-      if (wait) await wait(ms, { signal })
-      else await delay(ms, undefined, { signal })
+      await untilCancelled(() => wait ? wait(ms, { signal }) : delay(ms, undefined, { signal }), signal)
       signal?.throwIfAborted()
     }
   }

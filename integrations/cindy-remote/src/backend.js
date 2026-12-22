@@ -1,3 +1,4 @@
+import { createOpenGate } from "./open-gate.js"
 import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
@@ -34,6 +35,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
   const session = signal => list(account, null, { region, signal })
   const cache = createMetadataCache(), parked = createContinuations({ holdReload }), sessions = createHistory()
   const checkpoints = createCheckpoints({directory:checkpointDir})
+  const opens = createOpenGate()
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
@@ -178,6 +180,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           request.rebuildLimit = selected.context
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
         }
+        const openGate = route.agentKind !== "pi" ? undefined : open =>
+          opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
         const run = (prompt, attempt = recovery) => {
           if (continuation && request.tools?.length) {
             const prior = continuation.state
@@ -188,7 +192,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           return askCindyShare(connection, { providerId: row.providerId, model: route.model,
             agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
             prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-            signal, diagnostics, recovery: attempt, caps, continuation, history, applicationId: "magpie-cindy-remote" })
+            signal, diagnostics, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
         }
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
@@ -200,7 +204,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             yield* run(binding.suffix ?? transcript.at(-1).text)
           } catch (error) {
             // No second paid operation, even if the send receipt was lost.
-            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || error.status === 422) throw error
+            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.openBlocked || error.status === 422) throw error
             if (recovery.openFailure) {
               if (history.checkpoint && !history.closed) recovery.resumed = true
               request.retryBinding = { key, binding }
@@ -251,7 +255,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         throw error
       } finally { if (!retained) connection.close() }
     },
-    close: () => { parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { opens.close(); parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
   }
 }
 

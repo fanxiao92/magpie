@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createPlugin } from "../src/plugin.js"
-import { diagnosticError as modelFailure } from "../src/diagnostics.js"
+import { createDiagnostics, diagnosticError as modelFailure } from "../src/diagnostics.js"
 import { askCindyShare } from "../src/core/cindy-agent.js"
 
 const secret = "private-token-and-prompt-must-never-be-logged"
@@ -314,4 +314,30 @@ for (const [label,patch,status,reason,expected] of [
   assert.equal(f.calls.length,1)
   assert.equal(!!f.lines.at(-1).rebuild_hint,!!expected)
   safe(f,text)
+})
+
+test("retry flags count outer sends, including ambiguous delivery but excluding rejected writes and summary parts",()=>{
+  function series(flags){
+    const d=createDiagnostics({write(){}})
+    for(const [i,flag] of flags.entries()){
+      d.beginAttempt(i+1,4,i?"reconnect":"initial")
+      d.mark({send_dispatched:true})
+      d.mark({send_dispatched:flag})
+    }
+    return d.complete()
+  }
+  for(const [flags,expected] of [[[false,false,true],1],[[true,false,false],1],[[false,true,true],2],[[false,false],0]]){
+    const row=series(flags)
+    assert.equal(row.model_send_attempts,expected)
+    assert.equal(row.replayed,expected>1)
+  }
+  const d=createDiagnostics({write(){}})
+  for(let i=1;i<=4;i++)d.mark({summary_part:i,send_dispatched:true})
+  assert.equal(d.complete().replayed,false)
+  const other=createDiagnostics({write(){}})
+  other.mark({open_failure_detail:"arbitrary-sensitive-data",open_queue_depth:"private",open_probe:1})
+  const result=other.complete()
+  assert.equal(result.open_failure_detail,"unknown")
+  assert.equal(result.open_queue_depth,undefined)
+  assert.equal(result.open_probe,undefined)
 })

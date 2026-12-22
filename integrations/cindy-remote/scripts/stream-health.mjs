@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs"
 import { resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
+import { safeOpenDetail } from "../src/open-failure.js"
 import { safeReason } from "../src/diagnostics.js"
 
 // Defer opening the second stream until the usage index is complete.
@@ -33,7 +34,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
   if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw Error("invalid interval")
   const out = { requests:0, succeeded:0, failed:0, cancelled:0, unconfirmed:0,
     http_200_failed:0, http_200_reasons:{}, malformed:0 }
-  const rows = [], wanted = new Map(), reopens = new Map()
+  const rows = [], wanted = new Map(), reopens = new Map(), recovery = new Map()
   for await (const line of usage) {
     let row
     try { row = JSON.parse(line) } catch { out.malformed++; continue }
@@ -52,6 +53,20 @@ export async function streamHealth(usage, diagnostics, from, to) {
     let d
     try { d = JSON.parse(line.slice(offset)) } catch { out.malformed++; continue }
     if (d?.schema !== 1) continue
+    // Older releases called every retry a replay. Only count records with
+    // the new send counter, including failures without usage response IDs.
+    if (Number.isSafeInteger(d.model_send_attempts) && d.model_send_attempts >= 0 &&
+        Number.isSafeInteger(d.started_at_ms) && from <= d.started_at_ms && d.started_at_ms < to &&
+        typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id) &&
+        ["retry","complete","failure"].includes(d.event)) {
+      const item = recovery.get(d.diagnostic_id) || {}
+      item.connection ||= d.connection_retries > 0
+      item.same ||= d.same_run_recovery === true
+      item.replay ||= d.model_send_attempts > 1
+      item.cooldown ||= d.open_cooldown === true || d.open_cooldown_ms > 0
+      if (d.open_failure_detail) item.first ||= safeOpenDetail(d.open_failure_detail)
+      recovery.set(d.diagnostic_id,item)
+    }
     if (d.open_retry_scheduled === true && Number.isSafeInteger(d.started_at_ms) &&
         from <= d.started_at_ms && d.started_at_ms < to && typeof d.diagnostic_id === "string" &&
         diagnosticId.test(d.diagnostic_id) && ["retry","complete","failure"].includes(d.event)) {
@@ -84,6 +99,17 @@ export async function streamHealth(usage, diagnostics, from, to) {
     else out.unconfirmed++
   }
   if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
+  if (recovery.size) {
+    const counts = {requests:recovery.size, connection_retried:0, same_run:0, model_replayed:0, cooldown:0, first_open_rejections:{}}
+    for (const item of recovery.values()) {
+      if (item.connection) counts.connection_retried++
+      if (item.same) counts.same_run++
+      if (item.replay) counts.model_replayed++
+      if (item.cooldown) counts.cooldown++
+      if (item.first) counts.first_open_rejections[item.first] = (counts.first_open_rejections[item.first] || 0) + 1
+    }
+    out.recovery_activity = counts
+  }
   return out
 }
 

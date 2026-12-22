@@ -266,6 +266,8 @@ for (const mode of ["permission", undefined]) {
       assert.equal(log.source_code,"NOT_CONNECTED")
       assert.equal(log.failed_rpc_in_flight,true)
       assert.equal(f.logs.at(-1).reply_resume_successes,1)
+      assert.equal(f.logs.at(-1).same_run_recovery,true)
+      assert.equal(f.logs.at(-1).model_send_attempts,0)
       assert.equal(f.logs.at(-1).replayed,false)
       assert.equal(f.logs.at(-1).poll_resume_count,undefined)
       assert.ok(!/local answer|sensitive|00000000-0000/.test(JSON.stringify(f.logs)))
