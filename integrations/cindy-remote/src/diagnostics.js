@@ -25,6 +25,29 @@ const flags = new Set(["cancelled_checkpoint_saved", "cancelled_checkpoint_resto
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const summaryEfforts = new Set(["none", "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
 const pollReasons = new Set(["warmup", "batched", "slow", "metadata", "control", "tools", "idle", "partial", "backlog", "terminal"])
+// Only the category crosses the diagnostic boundary. Arbitrary remote text,
+// SDK objects, request IDs and raw run identifiers stay out of the log.
+function remoteClass(data) {
+  const status = [data?.errorStatus, data?.status].find(n => Number.isInteger(n) && n >= 400 && n <= 599)
+  if (status === 401 || status === 403) return "access"
+  if (status === 429) return "rate_limit"
+  if (status === 408 || status === 504) return "timeout"
+  if (status >= 500) return "upstream_5xx"
+  if (status >= 400) return "upstream_4xx"
+  for (const key of ["code", "reason", "sdkError", "codexErrorInfo"]) {
+    const value = data?.[key]
+    if (typeof value !== "string" || value.length > 64) continue
+    switch (value.toLowerCase()) {
+      case "rate_limited": case "rate_limit_exceeded": return "rate_limit"
+      case "unauthorized": case "forbidden": case "authentication_error": return "access"
+      case "timeout": case "etimedout": case "request_timeout": return "timeout"
+      case "overloaded": case "overloaded_error": case "server_overloaded": return "overloaded"
+      case "econnreset": case "connection_lost": case "stream_disconnected": return "transport"
+    }
+  }
+  return "unknown"
+}
+
 const details = new WeakMap()
 
 export function diagnosticError(reason, cause) {
@@ -124,6 +147,17 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   return {
     id: diagnostic_id,
     get handoffEnd() { return handoffReporter(write, diagnostic_id, started_at_ms) },
+    remoteRun(id) {
+      if (finished) return
+      delete state.run_ref
+      delete state.remote_error_class
+      if (typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+        state.run_ref = createHash("sha256").update("magpie:run:v1:" + id.toLowerCase()).digest("hex").slice(0, 24)
+      }
+    },
+    remoteError(data) {
+      if (!finished) state.remote_error_class = remoteClass(data)
+    },
     milestone(name) {
       if (!finished && ["first_remote_event_ms", "first_content_ms"].includes(name)) milestones[name] ??= elapsed()
     },

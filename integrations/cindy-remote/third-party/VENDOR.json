@@ -5,7 +5,7 @@
   "files": {
     "cindy-account.js": "9f6ee6d065e0a5d47431c6aa3599507105d5633e6574397a079c1bccb82e6bf9",
     "cindy-shares.js": "8d8b6bc31adc0222de2454d1883dec89423a55d102147a0b243b01d2cfae5f44",
-    "cindy-agent.js": "1bfd062863e72c0b9f98ca28aa664fda009fcece561b70b2ded943dc703f5c45",
+    "cindy-agent.js": "3e72293095832bcce3f74270ffa78912f6e6bac2b696ca50e21b9b3efed62f30",
     "cindy-session.js": "7f303a7bb09c7523b54a4a612e4750ccbbaa5aee4b8b10fc126bb806939c1a4a",
     "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",

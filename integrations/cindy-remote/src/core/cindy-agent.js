@@ -105,6 +105,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  diagnostics?.remoteRun?.(runId);
   let nativeId = prior?.nativeId;
   const remember = value => {
     if (typeof value === "string" && value.trim() && value.length <= 4096) nativeId = value;
@@ -394,6 +395,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
                   (typeof message === "string" && /\b(?:context_length_exceeded|context window exceeded|maximum context length (?:is|exceeded)|exceeds the context window)\b/i.test(message))) {
                 throw clientError("Context window exceeded", 400, "context_length_exceeded");
               }
+              if (usageLimit !== true) diagnostics?.remoteError?.(event.data);
               throw diagnosticError(usageLimit === true ? "usage_limit" : "remote_model_error", { code, status: httpStatus });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
