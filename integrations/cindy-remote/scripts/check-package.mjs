@@ -9,7 +9,7 @@ export function assertPublicPackage(files) {
     const path = typeof file === "string" ? file : file.path
     const name = basename(path.replaceAll("\\", "/")).toLowerCase()
     if ([...privateNames].some(privateName => name === privateName || name.startsWith(privateName + ".") || name === privateName + "~") || name.endsWith(".enc") ||
-        path.split(/[\\/]/).some(part => ["safe-storage", "magpie-profile", "auto-backups", ".git"].includes(part.toLowerCase()))) {
+        path.split(/[\\/]/).some(part => ["safe-storage", "magpie-profile", "compact-v1", "auto-backups", ".git"].includes(part.toLowerCase()))) {
       throw new Error(`Private configuration cannot be distributed: ${path}`)
     }
   }

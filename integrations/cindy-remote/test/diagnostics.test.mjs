@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createPlugin } from "../src/plugin.js"
+import { diagnosticError as modelFailure } from "../src/diagnostics.js"
 import { askCindyShare } from "../src/core/cindy-agent.js"
 
 const secret = "private-token-and-prompt-must-never-be-logged"
@@ -259,4 +260,58 @@ test("SSE metadata distinguishes an early failure from a successful stream", asy
   await (await ok.ask({stream:true})).text()
   assert.equal(ok.lines.at(-1).stream_outcome,"complete")
   assert.equal(ok.lines.at(-1).stream_http_status,200)
+})
+
+for (const stream of [false,true]) test("a near-full Pi rebuild reports headroom on 409 without changing retry semantics, stream="+stream,async()=>{
+  const f=fixture(async function*(_route,_request,_signal,d){
+    d.stage("waiting_completion")
+    d.mark({send_dispatched:true,send_acknowledged:true,rebuild_estimate:264958,rebuild_limit:272000})
+    d.event("thinking")
+    if(stream) yield {type:"text",data:{text:"already visible"}}
+    d.event("error")
+    throw modelFailure("remote_model_error",new Error(secret))
+  })
+  const res=await f.ask({stream})
+  const text=await res.text()
+  const {error}=stream ? JSON.parse(text.split("\n").find(line=>line.startsWith("data: {") && line.includes('"error":')).slice(6)) : JSON.parse(text)
+  assert.equal(res.status,stream?200:409)
+  assert.equal(error.code,"remote_turn_incomplete")
+  assert.equal(error.reason,"remote_model_error")
+  assert.match(error.message,/264958.*272000.*97\.4%.*7042/)
+  assert.match(error.message,/\/compact/)
+  assert.doesNotMatch(error.message,/context window exceeded|context_length_exceeded/i)
+  assert.equal(f.calls.length,1)
+  const row=f.lines.at(-1)
+  assert.equal(row.replayed,false)
+  assert.equal(row.rebuild_headroom,7042)
+  assert.equal(row.rebuild_permille,974)
+  assert.equal(row.rebuild_pressure,true)
+  assert.equal(row.rebuild_hint,true)
+  safe(f,text)
+})
+
+for (const [label,patch,status,reason,expected] of [
+  ["exactly 90%",{},undefined,"remote_model_error",true],
+  ["under 90%",{rebuild_estimate:244799}],
+  ["missing limit",{rebuild_limit:undefined}],
+  ["no send acknowledgement",{send_acknowledged:false}],
+  ["resumed native",{history_resumed:true}],
+  ["resumed tool",{run_resumed:true}],
+  ["summary",{pi_summary:true}],
+  ["new remote compaction",{remote_compacted:true}],
+  ["rate limited",{},429],["upstream failure",{},503],["auth",{},401],
+  ["disconnect",{},undefined,"connection_lost"]
+]) test("rebuild advice remains scoped: "+label,async()=>{
+  const f=fixture(async function*(_route,_request,_signal,d){
+    d.stage("waiting_completion")
+    d.mark({send_dispatched:true,send_acknowledged:true,rebuild_estimate:244800,rebuild_limit:272000,...patch})
+    d.event("error")
+    throw modelFailure(reason??"remote_model_error",{status,message:secret})
+  })
+  const res=await f.ask()
+  const text=await res.text()
+  assert.equal(text.includes("/compact"),!!expected)
+  assert.equal(f.calls.length,1)
+  assert.equal(!!f.lines.at(-1).rebuild_hint,!!expected)
+  safe(f,text)
 })

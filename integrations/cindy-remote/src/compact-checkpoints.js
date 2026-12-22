@@ -1,0 +1,184 @@
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto"
+import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { diagnosticError } from "./diagnostics.js"
+import { transcriptKey } from "./continuations.js"
+import { remoteContext } from "./remote-context.js"
+
+// A remote compaction event contains no summary text. Store only the native
+// resume handle and a commitment to the exact client branch. Never persist
+// a tool payload, permission, reply credential, cursor or client message.
+const maxAge = 2 * 60 * 60_000
+const capacity = 64
+const validId = id => typeof id === "string" && id.length > 0 && id.length <= 4096
+function discard(file) {
+  try { unlinkSync(file) } catch { /* already claimed or inaccessible */ }
+}
+
+function directoryKey(directory) {
+  const path = join(directory,"checkpoint-key.enc")
+  try { return readFileSync(path) } catch (e) { if (e.code !== "ENOENT") throw e }
+  const temp = join(directory,randomUUID()+".tmp")
+  try {
+    writeFileSync(temp,randomBytes(32),{mode:0o600,flag:"wx"})
+    // Publish atomically without replacing another plugin host's key.
+    try { linkSync(temp,path) } catch (e) { if (e.code !== "EEXIST") throw e }
+    return readFileSync(path)
+  } finally { discard(temp) }
+}
+
+export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
+  const memory = new Map(), pending = new Map(), receipts = new Map()
+  let secret, nextPrune = 0, writes = 0
+  const key = () => secret ??= directoryKey(directory)
+  const nameOf = (scope,tool) => tool
+    ? transcriptKey(["tool-v1",scope,tool]) + ".tool.bin"
+    : transcriptKey(["compact-v1",scope]) + ".bin"
+  function remember(cache,name,value) {
+    cache.delete(name)
+    if (cache.size >= capacity) cache.delete(cache.keys().next().value)
+    cache.set(name,value)
+  }
+  function prune(clear=false) {
+    if (!directory) return
+    // A flood of finished sessions cannot evict an outstanding tool.
+    const groups = {complete:[], pending:[], receipts:[]}
+    for (const name of readdirSync(directory)) {
+      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.used|\.lock)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
+      const file = join(directory,name)
+      let modified
+      try { modified = statSync(file).mtimeMs } catch { continue }
+      // A completed-claim guard only spans synchronous local I/O. Recover
+      // from a crashed process without waiting out the full session TTL.
+      const ageLimit = name.endsWith(".lock") ? Math.min(ttl,60_000) : ttl
+      if (clear || now()-modified > ageLimit) discard(file)
+      else if (!name.endsWith(".tmp") && !name.endsWith(".lock")) {
+        const group = name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
+        group.push({file,modified})
+      }
+    }
+    for (const group of Object.values(groups)) {
+      for (const item of group.sort((a,b)=>b.modified-a.modified).slice(capacity)) discard(item.file)
+    }
+  }
+  function duplicate(diagnostics) {
+    diagnostics?.mark({checkpoint_duplicate:true})
+    throw diagnosticError("session_closed")
+  }
+  function take(scope,digest,diagnostics,tool,liveRun) {
+    if (!scope) return
+    const name = nameOf(scope,tool)
+    let record
+    if (!directory) {
+      const cache = tool ? pending : memory
+      record = cache.get(name)
+      cache.delete(name)
+      if (tool && !record && receipts.get(name) > now()) duplicate(diagnostics)
+    } else {
+      const path = join(directory,name)
+      const claim = tool ? path : join(directory,randomUUID()+".tmp")
+      const guard = join(directory,name.slice(0,64)+(tool ? ".used" : ".lock"))
+      try {
+        // On Windows concurrent renames can all report success even for
+        // different destinations. Create the guard exclusively before
+        // moving a completed handle or consuming this exact tool result.
+        statSync(path)
+        writeFileSync(guard,"",{flag:"wx",mode:0o600})
+        if (!tool) {
+          try { renameSync(path,claim) }
+          finally { discard(guard) }
+        }
+      } catch (e) {
+        if (e.code === "EEXIST") {
+          if (tool) duplicate(diagnostics)
+          return
+        }
+        if (e.code !== "ENOENT") {
+          diagnostics?.mark({checkpoint_error:true})
+          if (tool) throw diagnosticError("session_closed")
+        }
+        if (tool) {
+          // A missing record can also mean that a competing host already
+          // claimed it. Do not fall through to a paid history rebuild.
+          let age
+          try { age = now()-statSync(guard).mtimeMs }
+          catch (err) { if (err.code !== "ENOENT") throw diagnosticError("session_closed") }
+          if (age <= ttl) duplicate(diagnostics)
+        }
+        return
+      }
+      try {
+        if (statSync(claim).size>65536) throw Error("Invalid checkpoint")
+        const data=readFileSync(claim)
+        const decipher=createDecipheriv("aes-256-gcm",key(),data.subarray(0,12))
+        decipher.setAAD(Buffer.from(scope))
+        decipher.setAuthTag(data.subarray(12,28))
+        record=JSON.parse(Buffer.concat([decipher.update(data.subarray(28)),decipher.final()]).toString())
+      } catch { diagnostics?.mark({checkpoint_error:true}); return }
+      finally { discard(claim) }
+    }
+    if (!record || record.expires<=now() || record.digest!==digest()) return
+    if (tool && !directory) remember(receipts,name,now()+ttl)
+    if (liveRun && record.runId !== liveRun) return
+    return {...record,fromCheckpoint:true}
+  }
+  function clearMemory() { memory.clear(); pending.clear(); receipts.clear() }
+  return {
+    save(scope,digest,native,diagnostics) {
+      if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) || !(native.context?.epoch > 0)) return false
+      const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
+      if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
+      if (native.runId) {
+        record.runId=native.runId
+        record.pending=native.awaiting.map(row=>row.index)
+      }
+      const name = nameOf(scope,native.runId && digest)
+      if (!directory) {
+        remember(native.runId ? pending : memory,name,record)
+        return true
+      }
+      const temp=join(directory,randomUUID()+".tmp")
+      try {
+        mkdirSync(directory,{recursive:true,mode:0o700})
+        const iv=randomBytes(12), cipher=createCipheriv("aes-256-gcm",key(),iv)
+        cipher.setAAD(Buffer.from(scope))
+        const body=Buffer.concat([cipher.update(JSON.stringify(record)),cipher.final()])
+        writeFileSync(temp,Buffer.concat([iv,cipher.getAuthTag(),body]),{flag:"wx",mode:0o600})
+        renameSync(temp,join(directory,name))
+        // A cleanup failure cannot unpublish the record. The live host
+        // must still compete with other readers before replying.
+        if (++writes >= capacity || now() >= nextPrune) {
+          writes=0
+          nextPrune=now()+60_000
+          try { prune() } catch { diagnostics?.mark({checkpoint_error:true}) }
+        }
+        return true
+      } catch {
+        diagnostics?.mark({checkpoint_error:true})
+        return false
+      } finally { discard(temp) }
+    },
+    take(scope,digest,diagnostics) { return take(scope,digest,diagnostics) },
+    takeTool(scope,fingerprint,diagnostics,liveRun) {
+      if (fingerprint) return take(scope,()=>fingerprint,diagnostics,fingerprint,liveRun)
+    },
+    clear() { clearMemory(); nextPrune=0; try { prune(true) } catch { /* cache may not exist */ } },
+    close() { clearMemory(); secret?.fill(0); secret=undefined },
+  }
+}
+
+// The authenticated prefix includes all prior calls and output. Reconstruct
+// only the results that the closed run had not yet consumed, in client order.
+export function resultSuffix(record,transcript) {
+  const result=[]
+  let prior=0
+  for (const index of [...record.pending,transcript.length-1]) {
+    if (!Number.isSafeInteger(index) || index<=prior) return
+    const call=transcript[index-1], reply=transcript[index]
+    if (call?.role!=="assistant" || call.tool_calls?.length!==1 ||
+        reply?.role!=="tool" || call.tool_calls[0].id!==reply.tool_call_id) return
+    result.push(call,reply)
+    prior=index
+  }
+  return result
+}

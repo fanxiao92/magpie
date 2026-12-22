@@ -40,7 +40,9 @@ async function ask({ options, route = model, text = history, instructions = syst
 }
 
 for (const stream of [true,false]) test("Pi summary is isolated, measured and never cut short, stream=" + stream, async () => {
-  const {request,log,bytes,status} = await ask({stream})
+  const {request,log,bytes,status} = await ask({stream,route:{...model,context:272000}})
+  assert.equal(log.local_rebuild_tokens,undefined)
+  assert.doesNotMatch(bytes,/rebuild_tokens/)
   assert.equal(status,200)
   assert.equal(request.effort,"medium")
   assert.equal(request.sessionKey,undefined)

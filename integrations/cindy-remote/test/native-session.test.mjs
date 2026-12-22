@@ -21,6 +21,9 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
         const id = (!mismatch && payload.options.resumeSessionId) || "native-" + opens.length
         runs.set(op.runId, [{t:"started",handle:{id}}])
       }
+      if (op.op === "call" && op.method === "getContextUsage") {
+        runs.get(op.runId).push({t:"result",callId:op.callId,ok:true,value:{totalTokens:34000,maxTokens:contextWindow}})
+      }
       if (op.op === "call" && op.method === "send") {
         sends.push(op.payload.json[0].content[0].text)
         onSend?.(sends.length)
@@ -119,6 +122,8 @@ test("/tree on the same session sends only the selected branch once, then resume
   const {message, marks, records} = await ask()
   assert.ok(marks.rebuild_saved_tokens > 0)
   assert.ok(marks.rebuild_estimate <= 3408)
+  assert.ok(marks.local_rebuild_tokens > 3408)
+  assert.equal(marks.local_rebuild_limit,3408)
   assert.ok(!JSON.stringify(records).includes("continue from here"))
   assert.equal(opens[1].options.resumeSessionId, undefined)
   assert.notEqual(opens[1].sessionId,opens[0].sessionId)
@@ -152,6 +157,7 @@ Do NOT continue the conversation. Do NOT respond to any questions in the convers
   assert.equal(fit.marks.pi_summary,true)
   assert.equal(fit.marks.session_scoped,false)
   assert.ok(fit.marks.rebuild_saved_tokens > 0)
+  assert.equal(fit.marks.local_rebuild_tokens,undefined)
   assert.equal(opens[1].options.resumeSessionId,undefined)
   assert.match(sends[1],/\[User\]: do not commit/)
   assert.doesNotMatch(sends[1],/Continue this conversation/)

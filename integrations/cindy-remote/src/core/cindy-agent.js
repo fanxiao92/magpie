@@ -306,7 +306,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
           } else if (!sent && ((item.t === "started" && !budgetCall) ||
               (budgetCall && item.t === "result" && item.callId === budgetCall))) {
             signal?.throwIfAborted();
-            if (contextWindowBudget && !budgetCall) {
+            if ((contextWindowBudget || history?.checkpoint) && !budgetCall) {
               budgetCall = randomUUID();
               diagnostics?.stage("context_check");
               diagnostics?.mark({ requested_context: contextWindowBudget });
@@ -317,7 +317,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               const actual = item.ok && Number.isSafeInteger(item.value?.maxTokens) && item.value.maxTokens > 0
                 ? item.value.maxTokens : 0;
               diagnostics?.mark({ verified_context: actual });
-              if (actual < contextWindowBudget) {
+              if (history?.checkpoint && !item.ok) throw diagnosticError("remote_call_failed", item.error);
+              if (history?.checkpoint && (!actual || !Number.isSafeInteger(item.value?.totalTokens) || item.value.totalTokens <= 0)) {
+                throw diagnosticError("session_missing");
+              }
+              if (history?.checkpoint) history.checkedTokens = item.value.totalTokens;
+              if (contextWindowBudget && actual < contextWindowBudget) {
                 throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
                   (actual || "no verified window") + ". No inference sent. Use /magpie context default.", 422, "context_budget_unavailable");
               }
@@ -325,6 +330,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
             if (history?.resume) {
               recovery.resumed = true;
               diagnostics?.mark({ history_resumed: true });
+              if (history.checkpoint) diagnostics?.mark({ checkpoint_restored: true });
             }
             const sendPayload = await preparePayload([
                 { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
@@ -405,14 +411,18 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
     }
   } finally {
     // Cleanup must not replace the last failed operation in the diagnostic.
-    if (history && done && returned && nativeId) history.completed = { nativeId, task: sessionId };
     cleaning = true;
     signal?.removeEventListener("abort", abort);
     if (opened && !parked) {
       const began = performance.now();
       try {
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
-        if (recovery?.openFailure) recovery.openFailure.closed = result !== false && result?.ok !== false;
+        const closed = result !== false && result?.ok !== false;
+        if (recovery?.openFailure) recovery.openFailure.closed = closed;
+        if (closed && history) {
+          history.closed = true;
+          if (done && returned && nativeId) history.completed = { nativeId, task: sessionId };
+        }
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
       if (recovery?.openFailure) {
         diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_cleanup_ok: recovery.openFailure.closed });

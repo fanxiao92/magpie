@@ -243,3 +243,36 @@ test("path reload holds span every parked reply and release once on every exit",
   store.clear()
   assert.equal(pending, 0)
 })
+
+test("24 long tools tolerate intermittent heartbeat failures, release and expire once", async()=>{
+  const events=[]
+  const {park,store,advance,closed}=fixture((outcome,elapsed,holds,failures)=>events.push({outcome,elapsed,holds,failures}))
+  const calls=new Map()
+  for (let i=1;i<=24;i++) {
+    assert.ok(park(i,state=>{
+      assert.equal(state.cursor,18)
+      const count=(calls.get(i) || 0)+1
+      calls.set(i,count)
+      if (count%9===0) throw Error("temporary loss")
+      return true
+    }))
+  }
+  for (const minutes of [12,13,20,14]) {
+    await advance(minutes*60000)
+    const id=events.length+1
+    assert.equal(store.take(id,"exact")?.id,id)
+    assert.equal(store.take(id,"exact"),undefined)
+  }
+  assert.equal(closed.length,0)
+  await advance(60000)
+  assert.equal(closed.length,20)
+  assert.equal(new Set(closed).size,20)
+  assert.equal(events.length,24)
+  assert.ok(events.every(e=>e.failures>0 && e.holds>=10))
+  assert.equal(events.filter(e=>e.outcome==="claimed").length,4)
+  assert.ok(events.filter(e=>e.outcome==="expired").every(e=>e.elapsed===3600000))
+  const ticks=[...calls]
+  await advance(60*60000)
+  assert.deepEqual([...calls],ticks)
+  assert.equal(events.length,24)
+})

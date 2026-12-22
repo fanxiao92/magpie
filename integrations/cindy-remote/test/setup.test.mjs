@@ -96,7 +96,7 @@ test("package metadata has no publisher-specific account, owner or region defaul
 })
 test("distribution rejects private configs even when accidentally selected by a package glob", () => {
   assertPublicPackage(["src/plugin.js", "README.md", "setup.ps1"])
-  for (const name of ["providers.json", "providers.json.bak", "PLUGIN-AUTH.JSON", "plugin-auth.json", "caller-keys.json", "auth.json", "local.env", ".env", ".env.local", "local-credentials.json", "cindy-remote-device.json", "key.enc", "MAGPIE-PROFILE/state.json", "safe-storage/record", "auto-backups/provider-data"]) {
+  for (const name of ["providers.json", "providers.json.bak", "PLUGIN-AUTH.JSON", "plugin-auth.json", "caller-keys.json", "auth.json", "local.env", ".env", ".env.local", "local-credentials.json", "cindy-remote-device.json", "key.enc", "MAGPIE-PROFILE/state.json", "safe-storage/record", "COMPACT-v1/scope/record.bin", "auto-backups/provider-data"]) {
     assert.throws(() => assertPublicPackage(["src/" + name]), /Private configuration/)
   }
 })

@@ -1,0 +1,454 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createCheckpoints } from "../src/compact-checkpoints.js"
+import { shareBackend } from "../src/backend.js"
+import { chatResponse } from "../src/chat.js"
+import { createDiagnostics } from "../src/diagnostics.js"
+
+function fixture(t, {stream=false, compact=true, park=true} = {}) {
+  const dir = mkdtempSync(join(tmpdir(),"mp-checkpoint-"))
+  const share = {shareId:"share",providerId:"p",hostDeviceId:"host",owner:{displayName:"owner"},status:"active"}
+  const native = "private-remote-native-path"
+  const ops = [], logs = [], runs = new Map()
+  const tools = [{type:"function",function:{name:"read",parameters:{type:"object"}}}]
+  const messages = [{role:"user",content:"private initial history " + " a".repeat(1300)}]
+  const f = {dir,ops,logs,messages,share,tools,native,session:["client","child"],compact,park,
+    opens:()=>ops.filter(o=>o.op==="open"), sends:()=>ops.filter(o=>o.method==="send")}
+  const frame = (type,data) => ({t:"event",event:{type,data}})
+  function callback(n) {
+    if (f.http) return {t:"request",requestId:"00000000-0000-0000-0000-" + String(n).padStart(12,"0"),
+      request:{type:"http",method:"POST",path:"/mcp/pi_client",headers:[],body:Buffer.from(JSON.stringify(
+        {id:n,method:"tools/call",params:{name:"read",arguments:{path:"private-tool-"+n}}})).toString("base64")}}
+    const id = "permission-" + n
+    return {t:"request",requestId:"00000000-0000-0000-0000-" + String(n).padStart(12,"0"),
+      request:{type:"interaction",request:{kind:"permission",requestId:id,toolUseId:id,
+        toolName:"mcp__pi_client__read",input:{path:"private-tool-" + n}}}}
+  }
+  function connect() {
+    return {close(){},async reconnect(){},async invoke(channel,[op]) {
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow:272000}]}}]}
+      ops.push(op)
+      if (op.op==="caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
+        localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
+      if (op.op==="open") runs.set(op.runId,[{t:"started",handle:{id:f.mismatch ? "other" : native}}])
+      const queue = runs.get(op.runId)
+      if (op.method==="getContextUsage" && f.timeout) throw Object.assign(Error("timeout"),{code:"INVOKE_TIMEOUT"})
+      if (op.method==="getContextUsage" && f.denied) {
+        queue.push({t:"result",callId:op.callId,ok:false,error:{code:"FORBIDDEN",message:"private"}})
+        return {}
+      }
+      if (op.method==="getContextUsage") queue.push({t:"result",callId:op.callId,ok:true,value:{totalTokens:f.empty ? 0 : 32750,maxTokens:272000}})
+      if (op.method==="send") {
+        if (f.sendFail) throw Object.assign(new Error("private"),{code:"INVOKE_TIMEOUT"})
+        queue.push({t:"result",callId:op.callId,ok:true})
+        if (f.sends().length===1) {
+          queue.push(frame("status",{contextWindow:272000}))
+          if (f.compact) queue.push(frame("compact_boundary",{trigger:"auto",preTokens:245675,postTokens:32000}))
+          if (!f.unmeasured) queue.push(frame("account_usage",{usage:{inputTokens:32500,outputTokens:250}}))
+          if (f.park) {queue.push(callback(1));return {}}
+        }
+        queue.push(frame("done",{result:"finished"}))
+      }
+      if (op.op==="reply") {
+        if (f.boundary) queue.push(frame("compact_boundary",f.boundary))
+        if (f.receipt) queue.push(frame("account_usage",{usage:f.receipt}))
+        if (f.more) queue.push(callback(f.more))
+        else queue.push(frame("done",{result:"finished"}))
+      }
+      if (op.op==="close" && f.failClose) throw Error("close failed")
+      if (op.op==="poll") {
+        const {runId,cursor}=op.runs[0], frames=runs.get(runId).splice(0)
+        assert.ok(frames.length)
+        const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
+        return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+      }
+      return {}
+    }}
+  }
+  f.restart=()=>{
+    f.backend?.close()
+    f.backend=shareBackend({bridge:{close(){}},account:{},region:"cn",connect,checkpointDir:dir,list:async()=>({shares:[share]})})
+    f.backend.recovery.wait=async()=>{}
+  }
+  f.restart()
+  t.after(()=>{f.backend.close();rmSync(dir,{recursive:true,force:true})})
+  f.ask=async(backend=f.backend)=>{
+    const route=f.route ??= (await backend.catalog())[0]
+    const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+    const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,undefined,d,f.session)
+    const text=await res.text()
+    if (!res.ok) return {error:JSON.parse(text).error}
+    if (!stream) return JSON.parse(text)
+    const frames=text.split("\n").filter(l=>l.startsWith("data: {")).map(l=>JSON.parse(l.slice(6)))
+    const calls=frames.find(r=>r.choices?.[0]?.delta.tool_calls)?.choices[0].delta.tool_calls
+    return {...frames.at(-1),choices:[{message:{role:"assistant",content:null,tool_calls:calls}}]}
+  }
+  f.result=async(text="private actual output")=>{
+    const res=await f.ask(), msg=res.choices[0].message
+    messages.push(msg,{role:"tool",tool_call_id:msg.tool_calls[0].id,content:text})
+    return res
+  }
+  return f
+}
+
+for (const stream of [false,true]) test("restore only the completed tool suffix after losing a compacted run, stream="+stream,async t=>{
+  const f=fixture(t,{stream})
+  await f.result()
+  f.restart()
+  const before=f.ops.length
+  const reply=await f.ask()
+  assert.equal(reply.cindy_context.epoch,1)
+  assert.equal(f.opens()[1].payload.json.options.resumeSessionId,f.native)
+  assert.equal(f.opens()[1].payload.json.sessionId,f.opens()[0].payload.json.sessionId)
+  assert.notEqual(f.opens()[1].runId,f.opens()[0].runId)
+  const after=f.ops.slice(before)
+  assert.ok(after.findIndex(o=>o.op==="close")>=0 && after.findIndex(o=>o.op==="close")<after.findIndex(o=>o.op==="open"))
+  assert.equal(after.filter(o=>o.op==="reply").length,0)
+  assert.equal(f.sends().length,2)
+  const sent=f.sends()[1].payload.json[0].content[0].text
+  assert.match(sent,/private actual output/)
+  assert.match(sent,/private-tool-1/)
+  assert.doesNotMatch(sent,/private initial history/)
+  assert.equal(f.logs.at(-1).checkpoint_restored,true)
+  assert.doesNotMatch(JSON.stringify(f.logs),/private|permission-1/)
+})
+
+test("a finished compacted session survives backend replacement without storing transcript or plain handles",async t=>{
+  const f=fixture(t,{park:false})
+  const first=await f.ask()
+  f.messages.push(first.choices[0].message,{role:"user",content:"next question"})
+  f.restart()
+  const files=readdirSync(f.dir)
+  assert.ok(files.some(name=>name.endsWith(".bin")))
+  for (const name of files) assert.doesNotMatch(readFileSync(join(f.dir,name)).toString(),/private|finished/)
+  await f.ask()
+  assert.equal(f.sends()[1].payload.json[0].content[0].text,"next question")
+  assert.equal(f.logs.at(-1).checkpoint_restored,true)
+  assert.equal(f.opens()[1].payload.json.options.resumeSessionId,f.native)
+})
+
+for (const mode of ["empty","denied"]) test("a completed checkpoint verifies the restored context before dispatch: "+mode,async t=>{
+  const f=fixture(t,{park:false})
+  const first=await f.ask()
+  f.messages.push(first.choices[0].message,{role:"user",content:"follow up"})
+  f.restart()
+  f[mode]=true
+  const r=await f.ask()
+  if (mode==="denied") {
+    assert.ok(r.error)
+    assert.equal(f.sends().length,1)
+  } else {
+    assert.equal(f.sends().length,2)
+    assert.match(f.sends()[1].payload.json[0].content[0].text,/private initial history/)
+    assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+  }
+})
+
+test("an old backend cannot approve the same call after another backend claimed its checkpoint",async t=>{
+  const f=fixture(t)
+  await f.result()
+  const original=f.backend
+  f.backend=undefined
+  f.restart()
+  const replacement=f.backend
+  t.after(()=>replacement.close())
+  const resumed=await f.ask()
+  assert.equal(resumed.choices[0].message.content,"finished")
+  f.backend=original
+  assert.ok((await f.ask()).error)
+  assert.equal(f.sends().length,2)
+  assert.equal(f.ops.some(o=>o.op==="reply"),false)
+  f.backend=replacement
+  original.close()
+  f.messages.push(resumed.choices[0].message,{role:"user",content:"current turn"})
+  await f.ask()
+  assert.equal(f.sends().at(-1).payload.json[0].content[0].text,"current turn")
+})
+
+test("a live compacted handoff always uses the pending request once",async t=>{
+  const f=fixture(t)
+  await f.result()
+  await f.ask()
+  assert.equal(f.opens().length,1)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
+  assert.equal(f.ops.filter(o=>o.method==="getContextUsage").length,0)
+})
+
+for (const mode of ["edited","subagent","tools","corrupt","uncompacted","missing","empty"]) {
+  test("checkpoint cannot replace current history on "+mode,async t=>{
+    const f=fixture(t,{compact:mode!=="uncompacted"})
+    await f.result()
+    f.restart()
+    if (mode==="edited") f.messages[0].content+=" changed"
+    if (mode==="subagent") f.session[1]="other"
+    if (mode==="tools") f.tools[0].function.description="changed declaration"
+    if (mode==="missing") f.mismatch=true
+    if (mode==="empty") f.empty=true
+    if (mode==="corrupt") writeFileSync(join(f.dir,readdirSync(f.dir).find(n=>n.endsWith(".bin"))),"invalid")
+    await f.ask()
+    assert.equal(f.sends().length,2)
+    const prompt=f.sends()[1].payload.json[0].content[0].text
+    assert.match(prompt,/private initial history/)
+    assert.match(prompt,/private actual output/)
+    assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+    assert.equal(f.ops.some(o=>o.op==="reply"),false)
+  })
+}
+
+test("a lost close receipt prevents reopening an active tool checkpoint",async t=>{
+  const f=fixture(t)
+  await f.result(); f.restart(); f.failClose=true
+  assert.ok((await f.ask()).error)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.opens().length,1)
+})
+
+test("a send without a receipt after restoring does not replay the prompt",async t=>{
+  const f=fixture(t)
+  await f.result(); f.restart(); f.sendFail=true
+  assert.ok((await f.ask()).error)
+  assert.equal(f.sends().length,2)
+  assert.equal(f.opens().length,2)
+})
+
+test("queued permission receipts survive a restart without approving or repeating a tool",async t=>{
+  const f=fixture(t)
+  await f.result("first result")
+  f.more=2; await f.result("second result")
+  f.restart()
+  const replies=f.ops.filter(o=>o.op==="reply").length
+  await f.ask()
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,replies)
+  const prompt=f.sends()[1].payload.json[0].content[0].text
+  assert.doesNotMatch(prompt,/private initial history/)
+  for(const value of ["first result","second result"]) assert.equal(prompt.split(value).length,2)
+})
+
+for (const stream of [true,false]) test("unmeasured permission handoffs accumulate only new results until the next receipt, stream="+stream,async t=>{
+  const f=fixture(t,{stream})
+  const first=await f.result("x ".repeat(5000))
+  assert.equal(first.cindy_context.tokens,32750)
+  f.more=2
+  const second=await f.result("second result")
+  assert.equal(second.usage,undefined)
+  assert.equal(second.cindy_context.tokens,undefined)
+  assert.equal(second.cindy_context.epoch,1)
+  assert.equal(second.cindy_context.post_tokens,32000)
+  assert.ok(second.cindy_context.rebuild_tokens>first.cindy_context.rebuild_tokens+4900)
+  assert.ok(second.cindy_context.rebuild_tokens<7000)
+  assert.equal(second.cindy_context.rebuild_limit,272000)
+  const n=second.cindy_context.estimated_tokens
+  assert.ok(n>37740 && n<37930,String(n))
+  assert.equal(f.logs.at(-1).handoff_estimate,n)
+  assert.equal(f.logs.at(-1).remote_context_tokens,undefined)
+  f.more=3
+  const third=await f.result()
+  assert.ok(third.cindy_context.estimated_tokens>n && third.cindy_context.estimated_tokens<n+150)
+  assert.equal(third.usage,undefined)
+  f.more=4; f.receipt={inputTokens:41000,outputTokens:122}
+  const fourth=await f.ask()
+  assert.equal(fourth.usage.total_tokens,41122)
+  assert.equal(fourth.cindy_context.tokens,41122)
+  assert.equal(fourth.cindy_context.estimated_tokens,undefined)
+  assert.equal(f.sends().length,1)
+})
+
+test("no handoff estimate crosses a compaction without a watermark",async t=>{
+  const f=fixture(t)
+  await f.result("previous result")
+  f.more=2; f.boundary={trigger:"auto",preTokens:237000}
+  const second=await f.result()
+  assert.equal(second.cindy_context.epoch,2)
+  assert.equal(second.cindy_context.estimated_tokens,undefined)
+  assert.equal(second.cindy_context.tokens,undefined)
+  f.more=3; f.boundary={trigger:"auto",preTokens:190000,postTokens:9821}
+  const third=await f.ask()
+  assert.equal(third.cindy_context.tokens,9821)
+  assert.equal(third.cindy_context.estimated_tokens,undefined)
+})
+
+test("a fresh tool turn with no receipt has a separate estimate and no billing tokens",async t=>{
+  const f=fixture(t,{compact:false})
+  f.unmeasured=true
+  const out=await f.ask()
+  assert.equal(out.usage,undefined)
+  assert.equal(out.cindy_context.tokens,undefined)
+  assert.ok(out.cindy_context.estimated_tokens>1300)
+  assert.doesNotMatch(JSON.stringify(f.logs),/private/)
+})
+
+test("a retired tool checkpoint skips over 300k tokens already compacted by the peer",async t=>{
+  const f=fixture(t)
+  f.http=true
+  await f.result(" z".repeat(310000))
+  f.more=2
+  f.boundary={trigger:"auto",preTokens:247533,postTokens:28786}
+  await f.result("latest only")
+  f.restart()
+  const out=await f.ask()
+  assert.equal(out.cindy_context.epoch,2)
+  assert.equal(f.logs.at(-1).rebuild_estimate,undefined)
+  assert.ok(out.cindy_context.rebuild_tokens > 310000)
+  assert.equal(out.cindy_context.rebuild_limit,272000)
+  assert.equal(out.cindy_context.tokens,undefined)
+  assert.equal(f.logs.at(-1).local_rebuild_tokens,out.cindy_context.rebuild_tokens)
+  assert.equal(f.logs.at(-1).local_rebuild_limit,272000)
+  assert.equal(f.sends().length,2)
+  const tail=f.sends()[1].payload.json[0].content[0].text
+  assert.ok(tail.length<2000)
+  assert.match(tail,/latest only/)
+  assert.doesNotMatch(tail,/private-tool-1| z z z/)
+})
+
+test("revoking share access invalidates the compacted checkpoint",async t=>{
+  const f=fixture(t)
+  await f.result()
+  f.restart()
+  f.share.status="paused"
+  assert.ok((await f.ask()).error)
+  assert.equal(f.opens().length,1)
+  assert.equal(readdirSync(f.dir).filter(n=>n.endsWith(".bin")).length,0)
+  f.share.status="active"
+  await f.ask()
+  assert.equal(f.opens()[1].payload.json.options.resumeSessionId,undefined)
+})
+
+for (const failure of ["timeout","denied"]) test("a failed usage query must not authorize a fresh send: "+failure,async t=>{
+  const f=fixture(t)
+  await f.result(); f.restart(); f[failure]=true
+  assert.ok((await f.ask()).error)
+  assert.equal(f.sends().length,1)
+})
+
+test("a completed checkpoint is published only after confirmed cleanup",async t=>{
+  const f=fixture(t,{park:false})
+  f.failClose=true
+  const r=await f.ask()
+  assert.equal(r.choices[0].message.content,"finished")
+  assert.equal(readdirSync(f.dir).some(n=>n.endsWith(".bin")),false)
+})
+
+test("a checkpoint expires and only one backend can claim a matching prefix",t=>{
+  const dir=mkdtempSync(join(tmpdir(),"mp-once-"))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  let clock=Date.now()
+  const opts={directory:dir,now:()=>clock,ttl:30000}
+  const a=createCheckpoints(opts), b=createCheckpoints(opts)
+  const native={task:"task",nativeId:"native",context:{epoch:2,post_tokens:31000}}
+  assert.ok(a.save("scope","d",native))
+  assert.equal(b.take("scope",()=>"d").nativeId,"native")
+  assert.equal(a.take("scope",()=>"d"),undefined)
+  assert.ok(a.save("scope","d",native))
+  clock+=30001
+  assert.equal(b.take("scope",()=>"d"),undefined)
+  a.close(); b.close()
+})
+
+for (const winner of ["live","replacement","two replacements"]) {
+  test("a competing "+winner+" tool return cannot fall through to a fresh model send",async t=>{
+    const f=fixture(t)
+    f.http=true
+    await f.result()
+    if (winner==="two replacements") f.restart()
+    const first=f.backend
+    f.backend=undefined
+    f.restart()
+    t.after(()=>first.close())
+    await f.backend.catalog()
+    const peers=winner==="replacement" ? [f.backend,first] : [first,f.backend]
+    const results=await Promise.all(peers.map(peer=>f.ask(peer)))
+    const actions=f.sends().length-1+f.ops.filter(op=>op.op==="reply").length
+    assert.equal(actions,1,"one HTTP result or one verified suffix, no new history")
+    assert.equal(results.filter(r=>r.error).length,1)
+    assert.equal(f.sends().some(op=>op.payload.json[0].content[0].text.includes("private actual output") &&
+      op.payload.json[0].content[0].text.includes("private initial history")),false)
+  })
+}
+
+for (const directory of [false,true]) test("completed history pressure preserves a still-live tool claim, disk="+directory,t=>{
+  const dir=mkdtempSync(join(tmpdir(),"mp-pressure-"))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  let clock=Date.now()
+  const cache=createCheckpoints({directory:directory?dir:undefined,now:()=>clock})
+  const base={task:"t",nativeId:"n",context:{epoch:1}}
+  assert.ok(cache.save("waiting","before",{...base,runId:"old",awaiting:[]}))
+  for (let i=0;i<95;i++) assert.ok(cache.save("item"+i,"complete",base))
+  clock+=61000
+  assert.ok(cache.save("last","complete",base))
+  assert.equal(cache.takeTool("waiting","before",undefined,"old")?.runId,"old")
+  cache.close()
+})
+
+test("64 consecutive backend replacements keep exactly one compacted tip and the latest instruction",async t=>{
+  const f=fixture(t,{park:false})
+  let reply=await f.ask()
+  for(let i=1;i<=64;i++){
+    const content="new instruction "+i
+    f.messages.push(reply.choices[0].message,{role:"user",content})
+    f.restart()
+    reply=await f.ask()
+    assert.equal(reply.cindy_context.epoch,1)
+    assert.equal(f.sends().at(-1).payload.json[0].content[0].text,content)
+    assert.equal(f.logs.at(-1).checkpoint_restored,true)
+    assert.equal(readdirSync(f.dir).filter(n=>n.endsWith(".bin")).length,1)
+  }
+  assert.equal(f.opens().length,65)
+  assert.equal(f.sends().length,65)
+  assert.equal(f.ops.filter(op=>op.method==="getContextUsage").length,64)
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,0)
+  assert.doesNotMatch(JSON.stringify(f.logs),/private|instruction [0-9]/)
+})
+
+test("a repeated result is rejected before another open, including after restart",async t=>{
+  const f=fixture(t)
+  f.http=true
+  await f.result()
+  await f.ask()
+  f.restart()
+  const replay=await f.ask()
+  assert.equal(replay.error?.reason,"session_closed")
+  assert.equal(f.logs.at(-1).checkpoint_duplicate,true)
+  assert.equal(f.logs.at(-1).retry_count ?? 0,0)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
+  assert.equal(f.opens().length,1)
+  assert.equal(f.sends().length,1)
+  assert.equal(readdirSync(f.dir).filter(n=>n.endsWith(".used")).length,1)
+})
+
+test("clearing expired receipts leaves unrelated files and the active key untouched",t=>{
+  const dir=mkdtempSync(join(tmpdir(),"mp-expiry-"))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  let clock=Date.now()
+  const cache=createCheckpoints({directory:dir,now:()=>clock,ttl:90000})
+  const native={nativeId:"n",task:"t",context:{epoch:1},runId:"wait",awaiting:[]}
+  writeFileSync(join(dir,"notes.txt"),"untouched")
+  assert.ok(cache.save("scope","call",native))
+  assert.ok(cache.takeTool("scope","call"))
+  assert.throws(()=>cache.takeTool("scope","call"))
+  clock+=100000
+  assert.equal(cache.takeTool("scope","call"),undefined)
+  cache.clear()
+  assert.deepEqual(readdirSync(dir).sort(),["checkpoint-key.enc","notes.txt"])
+  cache.close()
+})
+
+test("a stale completed-session guard is recovered on cleanup after a simulated process crash",t=>{
+  const dir=mkdtempSync(join(tmpdir(),"mp-lock-"))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  let clock=Date.now()
+  const cache=createCheckpoints({directory:dir,now:()=>clock})
+  const native={task:"task",nativeId:"native",context:{epoch:1}}
+  assert.ok(cache.save("first","tip",native))
+  const path=readdirSync(dir).find(name=>name.endsWith(".bin")).replace(/\.bin$/,".lock")
+  writeFileSync(join(dir,path),"",{flag:"wx"})
+  assert.equal(cache.take("first",()=>"tip"),undefined)
+  clock+=61000
+  assert.ok(cache.save("second","tip",native))
+  assert.equal(cache.take("first",()=>"tip").nativeId,"native")
+  assert.equal(readdirSync(dir).some(name=>name.endsWith(".lock")),false)
+  cache.close()
+})

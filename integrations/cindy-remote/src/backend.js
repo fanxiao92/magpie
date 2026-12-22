@@ -1,3 +1,5 @@
+import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
+import { renderHistory } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
@@ -11,7 +13,7 @@ import { receivedShares, connectShare, closeSharedConnections } from "./core/cin
 import { askCindyShare } from "./core/cindy-agent.js"
 import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult } from "./core/cindy-upstream/link.js"
-import { diagnosticError } from "./diagnostics.js"
+import { classifyFailure, diagnosticError } from "./diagnostics.js"
 
 export async function createBackend(config, { directory, share, shareRegion, holdReload }) {
   const bridge = createCindySessionBridge(config)
@@ -21,14 +23,17 @@ export async function createBackend(config, { directory, share, shareRegion, hol
       ...(bridge.region === "cn" ? { endpoints: CINDY_CN } : {}) })
     const region = shareRegion || bridge.region
     if (!["cn", "global"].includes(region)) throw new Error("shareRegion must be cn or global")
-    return shareBackend({ bridge, account, region, share, holdReload })
+    const checkpointDir = bridge.accountKey && join(directory, "cindy-remote", "compact-v1",
+      transcriptKey([bridge.accountKey, bridge.profile, bridge.sourceDeviceId, device.id, region]))
+    return shareBackend({ bridge, account, region, share, holdReload, checkpointDir })
   } catch (error) { bridge.close(); throw error }
 }
 
-export function shareBackend({ bridge, account, region, share, holdReload, list = receivedShares, connect = connectShare }) {
+export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, list = receivedShares, connect = connectShare }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
   const session = signal => list(account, null, { region, signal })
   const cache = createMetadataCache(), parked = createContinuations({ holdReload }), sessions = createHistory()
+  const checkpoints = createCheckpoints({directory:checkpointDir})
   let revision = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
@@ -80,7 +85,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
       const current = await session(signal)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
-      if (!row) { revision++; cache.clear(); parked.clear(); sessions.clear(); throw diagnosticError("authorization_revoked") }
+      if (!row) { revision++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
       diagnostics?.stage("share_connect")
       const connection = await connect(account, current, row, { signal, shared: true })
       let retained = false
@@ -106,20 +111,28 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
         const transcript = request.transcript
-        let continuation
+        let continuation, fingerprint
         if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
           const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
           const assistant = transcript.at(-2), result = transcript.at(-1)
           const call = assistant?.tool_calls?.[0]
-          const state = !recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id
-            ? parked.take(call.id, continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)) : undefined
+          if (!recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id) {
+            fingerprint = continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)
+          }
+          const state = fingerprint && parked.take(call.id, fingerprint)
           state?.release()
           continuation = { state, transcript, result: result.text, park(call, text, pending) {
             if (signal?.aborted) return false
             const hold = /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined
-            retained = parked.park(call.id, continuationKey(scope, transcriptKey(transcript), call, text),
-              { ...pending, context: remoteContext(request.remoteContext), release: connection.close }, releaseParked(connection, pending.runId),
+            const digest = continuationKey(scope, transcriptKey(transcript), call, text)
+            const saved = { ...pending, context: remoteContext(request.remoteContext),
+              baseTokens:request.remoteContext.tokens ?? request.remoteContext.estimated_tokens, release:connection.close }
+            retained = parked.park(call.id, digest, saved, releaseParked(connection, pending.runId),
               hold, hold && diagnostics?.handoffEnd)
+            if (retained && key && saved.context.epoch && pending.nativeId) {
+              saved.checkpoint = checkpoints.save(key, digest, { ...saved, task:pending.nativeTask }, diagnostics)
+              diagnostics?.mark({checkpoint_saved:saved.checkpoint})
+            }
             return retained
           } }
         }
@@ -129,16 +142,54 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         // A native binding is single-use. An open retry must keep its own
         // binding and must never claim a newer history or parked tool.
         if (recovery?.retryOpen && request.retryBinding && request.retryBinding.key !== key) throw diagnosticError("authorization_revoked")
-        const binding = recovery?.retryOpen ? request.retryBinding?.binding : sessions.take(key, transcript)
+        let binding
+        if (recovery?.retryOpen) binding = request.retryBinding?.binding
+        else if (continuation?.state) {
+          // After publishing a shadow, the live host and its replacement
+          // must compete for the same claim before either can continue.
+          const live = continuation.state
+          if (live.checkpoint && !checkpoints.takeTool(key, fingerprint, diagnostics, live.runId)) {
+            recovery.resumed = true
+            throw diagnosticError("session_closed")
+          }
+        } else if (key) {
+          const checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
+            checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,-1)), diagnostics)
+          if (checkpoint?.runId && fingerprint) {
+            const suffix = resultSuffix(checkpoint,transcript)
+            if (suffix) {
+              // close is idempotent, including a run already expired on the host.
+              // Do not fork a live writer or retry an uncertain reply.
+              recovery.resumed = true
+              signal?.throwIfAborted()
+              const result = await connection.invoke(REMOTE_AGENT_CHANNEL,
+                [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}])
+              if (result === false || result?.ok === false) throw diagnosticError("session_closed")
+              signal?.throwIfAborted()
+              recovery.resumed = false
+              binding = {...checkpoint, suffix:renderHistory(suffix)}
+            }
+          } else if (checkpoint && !fingerprint) binding = checkpoint
+          if (!binding) binding = sessions.take(key, transcript)
+        }
         delete request.retryBinding
-        let history = binding ? {task:binding.task, resume:binding.nativeId} : {}
+        let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint} : {}
         if (route.agentKind === "pi") {
+          request.rebuildLimit = selected.context
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
         }
-        const run = (prompt, attempt = recovery) => askCindyShare(connection, { providerId: row.providerId, model: route.model,
-          agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
-          prompt, instructions: request.instructions, tools: request.tools, ...thinking,
-          signal, diagnostics, recovery: attempt, caps, continuation, history, applicationId: "magpie-cindy-remote" })
+        const run = (prompt, attempt = recovery) => {
+          if (continuation && request.tools?.length) {
+            const prior = continuation.state
+            request.handoff = {epoch:request.remoteContext.epoch, history,
+              fresh:!prior && !history.resume, base:prior?.baseTokens ?? binding?.context?.baseTokens,
+              increment:prior ? continuation.result : prompt}
+          }
+          return askCindyShare(connection, { providerId: row.providerId, model: route.model,
+            agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
+            prompt, instructions: request.instructions, tools: request.tools, ...thinking,
+            signal, diagnostics, recovery: attempt, caps, continuation, history, applicationId: "magpie-cindy-remote" })
+        }
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
         }
@@ -146,13 +197,24 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         request.saveSession = undefined
         if (binding) {
           try {
-            yield* run(transcript.at(-1).text)
+            yield* run(binding.suffix ?? transcript.at(-1).text)
           } catch (error) {
             // No second paid operation, even if the send receipt was lost.
             if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || error.status === 422) throw error
             if (recovery.openFailure) {
+              if (history.checkpoint && !history.closed) recovery.resumed = true
               request.retryBinding = { key, binding }
               throw error
+            }
+            if (history.checkpoint) {
+              const failure = classifyFailure(error,false)
+              if (!history.closed || failure.upstream_status || failure.source_code ||
+                  !["session_missing","remote_start_failed"].includes(failure.reason)) {
+                // A transport retry would lose the claimed binding, then send
+                // a fresh history without ever verifying the restored peer.
+                recovery.resumed = true
+                throw error
+              }
             }
             diagnostics?.mark({history_fallback:true})
             history = {}
@@ -174,7 +236,12 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         }
         if (key && history.completed && !signal?.aborted) {
           request.saveSession = text => {
-            const cached = sessions.save(key, transcript, text, {...history.completed, context:remoteContext(request.remoteContext)})
+            const native = {...history.completed, context:{...remoteContext(request.remoteContext),
+              baseTokens:request.remoteContext.tokens}}
+            const stored = !!text && native.context.epoch > 0 && checkpoints.save(key,
+              transcriptKey([...transcript,{role:"assistant",text}]), native, diagnostics)
+            if (native.context.epoch) diagnostics?.mark({checkpoint_saved:stored})
+            const cached = stored || sessions.save(key, transcript, text, native)
             diagnostics?.mark({history_cached:cached})
             if (cached) request.rebuildTokens = undefined
           }
@@ -184,7 +251,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, list 
         throw error
       } finally { if (!retained) connection.close() }
     },
-    close: () => { parked.clear(); sessions.clear(); cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
   }
 }
 
