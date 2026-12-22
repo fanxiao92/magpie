@@ -121,7 +121,7 @@ function ui() {
 }
 test("warn on approaching and reaching the rebuild limit without flooding tool loops",()=>{
   const {events,ctx,notes,send}=ui()
-  send(899)
+  send(799)
   assert.equal(notes.length,0)
   for(const n of [900,915,935,899,985,999]) send(n)
   assert.equal(notes.length,1)
@@ -155,4 +155,31 @@ test("never warn on unrelated models, failed turns or noninteractive traffic",()
   assert.equal(notes.length,0)
   send(1001)
   assert.equal(notes.length,1)
+})
+
+test("80% early warning and distinct 90% admission guard leave native continuations alone",()=>{
+  const {notes,send}=ui()
+  send(799)
+  assert.equal(notes.length,0)
+  for (const n of [800,801,899]) send(n)
+  assert.equal(notes.length,1)
+  assert.match(notes[0][0],/80\.0%.*\/magpie usage/)
+  send(900)
+  assert.equal(notes.length,2)
+  assert.match(notes[1][0],/90\.0%.*\/compact/)
+  const status=usageStatus(model,[entry({epoch:1,tokens:76721,window:272000,rebuild_limit:272000,rebuild_tokens:263648})])
+  assert.match(status,/76721.*272000/)
+  assert.match(status,/244800/)
+  assert.match(status,/\/compact/)
+})
+
+test("remote thresholds warn independently of rebuild estimates and rearm only after a drop",()=>{
+  const {events,ctx,notes}=ui()
+  for (const tokens of [799,800,798,802,900,999,1000,740,800]) {
+    events.message_end({message:entry({epoch:0,window:1000,tokens,rebuild_tokens:50,rebuild_limit:1000}).message},ctx)
+  }
+  assert.equal(notes.length,4)
+  assert.ok(notes.every(([note])=>note.startsWith("远端上下文")))
+  events.message_end({message:entry({epoch:1,window:1000,tokens:500,rebuild_tokens:950,rebuild_limit:1000}).message},ctx)
+  assert.match(notes.at(-1)[0],/本地完整重建.*95\.0%/)
 })

@@ -14,14 +14,17 @@ import { chatResponse } from "../../cindy-remote/src/chat.js"
 import { askCindyShare } from "../../cindy-remote/src/core/cindy-agent.js"
 import { createDiagnostics } from "../../cindy-remote/src/diagnostics.js"
 
-const { cli, sdk } = await loadPi()
+import { runSummaryParts } from "../../cindy-remote/src/summary-parts.js"
+import { checkRebuild } from "../../cindy-remote/src/rebuild.js"
+
+const { cli, sdk, ai } = await loadPi()
 const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url))
 const key = "fixture-only-magpie-gateway-key"
 
 function run(args, directory) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cli, "--agent-dir", directory, "--no-extensions", "-e", extension,
-      "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve", "--no-session", ...args],
+      "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve", ...(args.includes("--session") ? [] : ["--no-session"]), ...args],
     { cwd: directory, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PI_CODING_AGENT_DIR: directory,
       PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1", PI_OFFLINE: "0" } })
     let stdout = "", stderr = ""
@@ -223,4 +226,82 @@ test("Pi's own branch selection and local compaction invalidate stale rebuild wa
   emit.session_compact({},ctx)
   assert.match(usageStatus(model,manager.getBranch()),/本地压缩/)
   assert.doesNotMatch(usageStatus(model,manager.getBranch()),/52400|379424/)
+})
+
+test("real Pi detects the gateway preflight as overflow before any inference",async()=>{
+  const route={agentKind:"pi",id:"cindy-remote/local/pi/fixture",context:272000}
+  let calls=0
+  const backend={async *stream(model,request) {
+    await checkRebuild(model,request)
+    calls++
+    yield {type:"done",data:{result:"unexpected"}}
+  }}
+  const body={model:route.id,messages:[{role:"user",content:" word".repeat(263648)}],stream:true}
+  const res=await chatResponse(body,route,backend,undefined,createDiagnostics({write(){}}),"fixture")
+  assert.equal(res.status,400)
+  const failure=await res.json()
+  assert.equal(failure.error.code,"context_length_exceeded")
+  assert.equal(ai.isContextOverflow({role:"assistant",stopReason:"error",errorMessage:"400: "+JSON.stringify(failure.error)}),true)
+  assert.equal(calls,0)
+})
+
+for (const toolCapable of [false,true]) test("Pi CLI compacts an oversized local branch and completes the original prompt once, tool capable="+toolCapable, {timeout:60000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"pi-magpie-compact-"))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const route={id:"cindy-remote/fixture/pi/model",model:"fixture",agentKind:"pi",context:32768,output:4096}
+  const manager=sdk.SessionManager.create(dir,dir)
+  // A small remote receipt after a long local branch must not mask a fresh rebuild.
+  for (const n of [30000,500,500,500]) {
+    manager.appendMessage({role:"user",content:" item".repeat(n),timestamp:Date.now()})
+    manager.appendMessage({role:"assistant",content:[{type:"text",text:"ok"}],model:route.id,provider:"magpie",
+      stopReason:"stop",timestamp:Date.now(),api:"openai-completions",usage:{input:750,output:10,
+        totalTokens:760,cacheRead:0,cacheWrite:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}})
+  }
+  const statuses=[],sends=[]
+  let failure
+  const backend={async *stream(model,req,signal,d) {
+    await checkRebuild(model,req,undefined,d)
+    async function* run(prompt) {
+      sends.push({summary:req.piSummary,prior:prompt.includes("CHECKPOINT_MARKER"),fresh:prompt.includes("CURRENT_MARKER")})
+      yield {type:"done",data:{result:req.piSummary ? "CHECKPOINT_MARKER" : "RESUMED_ONCE"}}
+    }
+    if (req.summaryPlan) yield* runSummaryParts(req.summaryPlan,req,run,async()=>{},undefined,signal,d)
+    else yield* run(req.prompt)
+  }}
+  const server=createServer(async (req,res)=>{
+    try {
+      assert.equal(req.headers.authorization,"Bearer "+key)
+      if (req.url==="/v1/models" || req.url==="/v1/magpie/accounts?models=full") {
+        const data=req.url==="/v1/models" ? [{id:route.id,owned_by:"cindy-remote",context_window:route.context,
+          max_output_tokens:route.output,tool_call:toolCapable,reasoning:false}] : []
+        res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({data}))
+        return
+      }
+      const chunks=[]
+      for await (const chunk of req) chunks.push(chunk)
+      const body=JSON.parse(Buffer.concat(chunks))
+      const r=await chatResponse(body,route,backend,undefined,createDiagnostics({write(){}}),"isolated-branch")
+      statuses.push(r.status)
+      res.writeHead(r.status,Object.fromEntries(r.headers))
+      for await (const chunk of r.body) res.write(chunk)
+      res.end()
+    } catch (e) { failure=e;res.writeHead(500).end() }
+  })
+  server.listen(0,"127.0.0.1")
+  await once(server,"listening")
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve)}))
+  const base="http://127.0.0.1:"+server.address().port+"/v1"
+  await writeFile(join(dir,"auth.json"),JSON.stringify({magpie:{type:"api_key",key,env:{MAGPIE_BASE_URL:base}}}))
+  await writeFile(join(dir,"settings.json"),JSON.stringify({quietStartup:true,retry:{enabled:false},
+    compaction:{enabled:true,keepRecentTokens:900,reserveTokens:4096}}))
+  const result=await run(["--provider","magpie","--model",route.id,"--session",manager.getSessionFile(),
+    "--no-tools","--print","CURRENT_MARKER"],dir)
+  assert.ifError(failure)
+  assert.equal(result.code,0,JSON.stringify({statuses,sends,stderr:result.stderr.slice(-280)}))
+  assert.match(result.stdout,/RESUMED_ONCE/,JSON.stringify({statuses,sends,stderr:result.stderr.slice(-380)}))
+  assert.deepEqual(statuses,[400,200,200])
+  const summaries=sends.filter(s=>s.summary)
+  assert.ok(summaries.length>=2)
+  assert.equal(summaries.at(-1).prior,true)
+  assert.deepEqual(sends.filter(s=>!s.summary),[{summary:undefined,prior:true,fresh:true}])
 })

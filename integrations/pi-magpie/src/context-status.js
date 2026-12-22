@@ -65,6 +65,9 @@ export function usageStatus(model,branch) {
     "本地完整重建（估算） " + gauge(tokens,limit)]
   if (tokens !== undefined) {
     if (live !== undefined) lines.push("重建与远端差值 " + (tokens > live ? "+" : "") + (tokens-live) + " tokens")
+    const threshold = limit - Math.floor(limit / 10)
+    lines.push("重建保护线 " + threshold + " tokens（90%）" +
+      (tokens >= threshold ? "。优先续接，无法安全重建时先用 /compact。" : ""))
     const left = limit-tokens
     lines.push(left > 0 ? "重建剩余 " + left + " tokens" : left === 0 ? "完整重建已达到窗口上限" :
       "完整重建预计超出 " + (-left) + " tokens")
@@ -81,23 +84,32 @@ export function usageStatus(model,branch) {
   return lines.join("\n")
 }
 
-// Warn once per level, even across a long sequence of unmetered callbacks.
-// Crossing back below 85% rearms the warning without flapping near 90%.
+// Keep native remote usage and the projected local branch independent.
+// Only the gateway knows whether the live run or an exact checkpoint can
+// continue. Pi handles its explicit preflight overflow with native compaction.
 export function installRebuildWarning(pi) {
-  let peak = 0
-  const reset = () => { peak = 0 }
+  let peaks = [0,0]
+  const reset = () => { peaks = [0,0] }
   function observe(message,ctx) {
     if (!ctx.hasUI || ctx.mode !== "tui") return
     const info = current(message,ctx.model)
-    if (!info?.rebuild_limit) return
-    const {rebuild_tokens:tokens,rebuild_limit:limit} = info
-    if (tokens * 100 < limit * 85) reset()
-    const level = tokens >= limit ? 2 : tokens * 10 >= limit * 9 ? 1 : 0
-    if (level <= peak) return
-    peak = level
-    const status = level === 2 ? "已达到或超过窗口上限" : "接近窗口上限"
-    ctx.ui.notify("本地完整重建预计占用 " + percent(tokens,limit) + "，" + status +
-      "。断线或切换分支时可能需要压缩。可用 /magpie usage 查看，工具结束后可用 /compact。","warning")
+    if (!info) return
+    const warnings = []
+    function check(index,tokens,limit) {
+      if (!positive(limit) || !count(tokens)) return
+      const level = tokens >= limit ? 3 : tokens*10 >= limit*9 ? 2 : tokens*10 >= limit*8 ? 1 : 0
+      if (tokens*100 < limit*75) peaks[index] = 0
+      else if (tokens*100 < limit*85) peaks[index] = Math.min(1,peaks[index])
+      if (level <= peaks[index]) return
+      peaks[index] = level
+      const status = level === 3 ? "已达到或超过窗口上限" : level === 2 ? "已达到保护线" : "接近保护线"
+      const label = index === 0 ? "本地完整重建预计占用 " : "远端上下文占用" + (info.estimated_tokens ? "（估算）" : " ")
+      warnings.push(label + percent(tokens,limit) + "，" + status)
+    }
+    check(0,info.rebuild_tokens,info.rebuild_limit)
+    check(1,info.tokens ?? info.estimated_tokens,info.window)
+    if (warnings.length) ctx.ui.notify(warnings.join("。") +
+      "。可用 /magpie usage 查看。正常续接不受重建预算影响，工具结束后可用 /compact。","warning")
   }
   pi.on("message_end",({message},ctx) => observe(message,ctx))
   for (const event of ["session_compact","session_shutdown","model_select"]) pi.on(event,reset)

@@ -79,10 +79,10 @@ Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前
 
 ### 查看两种上下文占用
 
-`/magpie usage` 使用当前分支、当前模型最近一次成功回复的数据。远端上下文反映正在使用的会话。本地完整重建估算来自 `cindy_context.rebuild_tokens` 和 `rebuild_limit`，包含当前分支的指令、消息、已回传的工具结果和本次回复。尚未发给网关的工具结果会在下一次回复中计入。差值按本地重建估算减去远端占用计算。两者各自按对应窗口计算百分比。远端与 Pi 本地的最近压缩时间均按本机时区显示。
+`/magpie usage` 使用当前分支、当前模型最近一次成功回复的数据。远端上下文反映正在使用的会话。本地完整重建估算来自 `cindy_context.rebuild_tokens` 和 `rebuild_limit`，包含当前分支的指令、工具定义、消息、已回传的工具结果和本次回复。尚未发给网关的工具结果会在下一次回复中计入。差值按本地重建估算减去远端占用计算。两者各自按对应窗口计算百分比。远端与 Pi 本地的最近压缩时间均按本机时区显示。
 
 远端压缩后，Pi 的完整分支仍可能很长。网关按未经缩短的历史估算重建开销。实际重建有时可以复用重复的工具输出，供应商也可能增加额外开销。这个数值只用于提醒，不会写入 Pi 的 `usage.totalTokens` 或计费分项。旧版网关没有完整数据时显示未知。
 
-交互终端在预计重建占用达到 90% 和 100% 时各提醒一次。降至 85% 以下后重新允许提醒。切换会话、模型、`/tree` 分支或 Pi 本地压缩时重置提醒状态。长工具运行期间可先查看 `/magpie usage`，等工具结束后再按需使用 `/compact`。插件不会自动切换模型、扩大窗口或主动压缩。
+0.1.12 的交互终端分别跟踪本地重建和远端占用，在 80%、90% 和 100% 分级提醒。降至 85% 以下后可再次提醒高档位，低于 75% 后重置全部档位。切换会话、模型、`/tree` 分支或 Pi 本地压缩时重置提醒状态。长工具运行期间可先查看 `/magpie usage`，等工具结束后再按需使用 `/compact`。插件不会自动切换模型、扩大窗口或主动压缩。网关 0.1.42 在有效续接不可用且无损缩短后仍达到 90% 时，会在完整重建发送前返回超限信号。Pi 按自己的自动压缩设置处理，未开启时可手动使用 `/compact`。
 
 In the Pi 1.10 interactive terminal the extension temporarily wraps the assistant renderer and bug-report suggestion for identified, empty Cindy Remote context overflow 400 messages. Native recovery still owns cancellation, compaction, retry and failure reporting. No session data is changed. If recovery never starts, the error is reported at settlement. Other clients and disabled compaction keep normal errors.
