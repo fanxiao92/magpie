@@ -478,6 +478,9 @@ type host struct {
 	dead     chan struct{}
 	err      error
 	loaded   []Loaded
+	handed   map[string]map[string]bool
+	listKey  string       // plugins and installed packages at startup
+	recovery loadRecovery // under hostMu
 	// renewing is how many sign-ins the host is renewing: stop lets them
 	// end, their new tokens saved, before it kills the host
 	renewing   atomic.Int32
@@ -631,8 +634,9 @@ type writeReq struct {
 
 // Loaded is how a plugin fared when the host loaded it.
 type Loaded struct {
-	Spec  string `json:"spec"`
-	Error string `json:"error,omitempty"`
+	CindyReady bool   `json:"cindyReady,omitempty"`
+	Spec       string `json:"spec"`
+	Error      string `json:"error,omitempty"`
 	// Provides are the provider ids its auth hooks sign in to
 	Provides []string `json:"provides,omitempty"`
 	// ServedBy is, for each of them another plugin signs in to and
@@ -1114,23 +1118,7 @@ func get(ctx context.Context) (*host, error) {
 // getLocked requires hostMu. Gateway hooks bound both the lock wait and
 // startup with their request-hook budget.
 func getLocked(ctx context.Context) (*host, error) {
-	if hostStale.Swap(false) && current != nil {
-		go current.retire()
-		current = nil
-	}
-	if current != nil && current.alive() && current.proxyMoved() {
-		go current.retire()
-		current = nil
-	}
-	if current != nil && current.alive() {
-		return current, nil
-	}
-	h, err := start(ctx)
-	if err != nil {
-		return nil, err
-	}
-	current = h
-	return h, nil
+	return selectHost(ctx, start)
 }
 
 func start(ctx context.Context) (*host, error) {
@@ -1286,13 +1274,11 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		output.ErrRead()
 	}()
 
-	forgetTags() // a tag is what the running plugin says, before it says any
 	go h.read(output.Out)
 	go h.reap()
 	go h.writerLoop()
 	go h.ctrlLoop()
-	generation.Add(1)
-
+	h.listKey = listStamp()
 	l := Load()
 	type item struct {
 		Spec    string         `json:"spec"`
@@ -1355,10 +1341,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	}
 	res.Plugins = append(res.Plugins, held...)
 	h.loaded = res.Plugins
-	noteLoaded(res.Plugins)
-	noteHanded(opts)
-	noteTools(res.Plugins)
-	noteSearches(res.Plugins)
+	h.handed = opts
 	for _, p := range res.Plugins {
 		if p.Error != "" {
 			log.Printf("plugin %s didn't load: %s", p.Spec, p.Error)
@@ -1453,10 +1436,18 @@ var (
 // recycle replaces h, when it is still the host calls go to, as a plugin
 // update does (Restart): the calls h is answering finish on it, and the
 // next call starts a new host. recycles counts the hosts it replaced.
-func (h *host) recycle() {
+func (h *host) recycle(mb int) {
 	hostMu.Lock()
 	if current != h {
 		hostMu.Unlock()
+		return
+	}
+	// Soft recycling may prepare a replacement before releasing a working
+	// private transport. A hard memory limit still takes precedence.
+	if mb < heavyHardMB && h.cindyReady() {
+		hostStale.Store(true)
+		hostMu.Unlock()
+		changed()
 		return
 	}
 	current = nil
@@ -1618,7 +1609,7 @@ func (h *host) dispatch(m message) {
 			log.Printf("plugin [%s]: %s", m.Level, m.Message)
 		case "heavy":
 			log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
-			go h.recycle()
+			go h.recycle(m.Count)
 		}
 		return
 	}

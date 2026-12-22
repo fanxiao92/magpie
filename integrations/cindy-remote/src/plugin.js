@@ -3,6 +3,7 @@ import { readChat, chatResponse, errorResponse } from "./chat.js"
 import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
 
 export const PROVIDER = "cindy-remote"
+let announced = false
 const MARKER = "cindy-encrypted-local-session"
 
 export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
@@ -97,6 +98,10 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url)
               const method = init?.method || (input instanceof Request ? input.method : "GET")
               if (method !== "POST" || !url.pathname.endsWith("/chat/completions")) return Response.json({ error: { message: "Unsupported Cindy endpoint" } }, { status: 404 })
+              if (!announced && !deps.diagnosticLog) {
+                announced = true
+                try { console.error('[cindy-remote] {"schema":1,"event":"adapter_serving"}') } catch { /* Optional diagnostics. */ }
+              }
               diagnostic = createDiagnostics({ write: deps.diagnosticLog })
               diagnostic.stage("validation")
               let body

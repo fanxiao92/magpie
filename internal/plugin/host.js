@@ -408,7 +408,7 @@ function watchHeavy(heavy) {
   const after = Math.max(Number(heavy.afterMillis) || 0, 0)
   const hard = Math.max(mb, Number(heavy.hardMB) || mb)
   const grace = Math.max(0, Number(heavy.graceMillis) || 0)
-  let deadline = 0
+  let deadline = 0, softSent = false
   const rss = () => process.memoryUsage().rss / 1048576
   const timer = setInterval(() => {
     const now = process.uptime() * 1000
@@ -428,8 +428,12 @@ function watchHeavy(heavy) {
       deadline ||= now + grace
       if (now < deadline) return
     }
-    clearInterval(timer)
-    send({ event: "heavy", count: Math.round(held) })
+    // A rejected soft replacement can leave this host running. Keep its
+    // hard limit armed without requesting a fresh replacement every minute.
+    if (held < hard && softSent) return
+    if (held >= hard) clearInterval(timer)
+    softSent = true
+    send({ event: "heavy", count: Math.floor(held) })
   }, every)
   timer.unref?.()
 }
@@ -1988,7 +1992,9 @@ function withProviders(l) {
   if (!ids.length) return l
   const a = auths()
   const servedBy = Object.fromEntries(ids.filter((id) => a.get(id) && a.get(id).spec !== l.spec).map((id) => [id, a.get(id).spec]))
-  return { ...l, provides: ids, ...(Object.keys(servedBy).length ? { servedBy } : {}) }
+  const remote = a.get("cindy-remote")
+  const cindyReady = remote?.spec === l.spec && typeof remote.auth.loader === "function"
+  return { ...l, provides: ids, ...(cindyReady ? { cindyReady } : {}), ...(Object.keys(servedBy).length ? { servedBy } : {}) }
 }
 
 // ---- tools ----------------------------------------------------------------
@@ -4056,6 +4062,19 @@ function callerOf(headers) {
   return { agent, name: dec(headers["x-magpie-caller-name"]) || agent, via }
 }
 
+// A private transport has no HTTP upstream. A missed hook (including an
+// import that finished after loadWait) must never send its payload to a proxy.
+function providerFetch(provider, url, options) {
+  if (typeof options.fetch === "function") return options.fetch
+  let host
+  try { host = new URL(url).hostname.toLowerCase().replace(/\.+$/, "") } catch { /* Bun validates other providers' URLs. */ }
+  if (provider !== "cindy-remote" && host !== "cindy-remote.invalid") return fetch
+  return () => Response.json({ error: {
+    code: "cindy_adapter_unavailable", type: "invalid_request_error",
+    message: "Cindy Remote adapter is unavailable. No network fetch was attempted. Check plugin registration."
+  } }, { status: 409 })
+}
+
 async function fetchAs(id, record, key, params) {
   const { controller: ctl, gate } = record
   const { provider, model, npm, url, method, headers, body, session } = params
@@ -4104,7 +4123,7 @@ async function fetchAs(id, record, key, params) {
       checkFetch(record)
       for (const [k, v] of Object.entries(out.headers)) h.set(k, String(v))
     }
-    const f = typeof o.fetch === "function" ? o.fetch : fetch
+    const f = providerFetch(provider, url, o)
     // the fetch is owned since its message was read: an abort that came while
     // this setup was awaiting must not let the upstream start
     checkFetch(record)

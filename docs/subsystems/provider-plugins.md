@@ -543,6 +543,16 @@ The GUI's plugin integration includes `subOf`, `pluginSubs`, and `startPluginSig
 
 A plugin provider's editor names its credential field Keys, with an Add another key row, only when the plugin has at least one saved account and every one has type `api` (`pluginSubJSON.Keys`, #7819, zwenooo). OAuth, mixed, untyped and empty account lists keep Accounts. The plugin's routing note says the gateway tries the ticked accounts that list the model first, in order, and moves on to the next when one is out of quota or fails, as `provider.AccountsFor` orders them. Switch-only, single-account and Routing notes keep their own words. `TestPluginSubscriptionsNameOnlyActualKeys` and `tests/plugin-account-words.test.cjs` cover the field and the note.
 
+## Private transports and replacement hosts
+
+The [Bun host](../../internal/plugin/host.js) requires a custom fetch for Cindy Remote. A missing hook for that provider or its reserved host returns a local 409 with code `cindy_adapter_unavailable`. The default HTTP client never receives the request. Other providers keep their normal fallback.
+
+The [host selector](../../internal/plugin/host_recovery.go) publishes the selected host's generation, tools, searches and loaded providers together. Path reloads and soft recycling retain an eligible Cindy host if the candidate fails initialization or the selected auth loader is missing. A disabled or removed plugin, a changed installation or proxy, an explicit restart and the hard memory limit take precedence. Existing streams drain under the usual retirement rules.
+
+A failed replacement or a missing bundled transport gets at most two additional initialization attempts on subsequent work after 2 and 8 seconds. An active stream or parked handoff defers a probe. There is no timer replaying requests. A new configuration change starts a fresh budget. The three registration signals and correlation fields are described in [Cindy Remote](cindy-remote.md).
+
+Run `go test -tags nogui ./internal/plugin -run TestCindy` with Bun available to exercise both the registration and network boundary.
+
 ## Verification
 
 Plugins may also declare a provider-independent `magpie.hooks` entry, including pure gateway packages and mixed provider/Pi packages. Its asynchronous request contract and verification are documented in [Gateway request hooks](gateway-request-hooks.md). Existing provider hooks still use their normal entry path.
