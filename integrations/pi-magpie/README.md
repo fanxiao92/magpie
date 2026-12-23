@@ -86,3 +86,11 @@ Cindy Remote 的 JSON 或 SSE 结束帧中，`cindy_context.tokens` 表示当前
 0.1.12 的交互终端分别跟踪本地重建和远端占用，在 80%、90% 和 100% 分级提醒。降至 85% 以下后可再次提醒高档位，低于 75% 后重置全部档位。切换会话、模型、`/tree` 分支或 Pi 本地压缩时重置提醒状态。长工具运行期间可先查看 `/magpie usage`，等工具结束后再按需使用 `/compact`。插件不会自动切换模型、扩大窗口或主动压缩。网关 0.1.42 在有效续接不可用且无损缩短后仍达到 90% 时，会在完整重建发送前返回超限信号。Pi 按自己的自动压缩设置处理，未开启时可手动使用 `/compact`。
 
 In the Pi 1.10 interactive terminal the extension temporarily wraps the assistant renderer and bug-report suggestion for identified, empty Cindy Remote context overflow 400 messages. Native recovery still owns cancellation, compaction, retry and failure reporting. No session data is changed. If recovery never starts, the error is reported at settlement. Other clients and disabled compaction keep normal errors.
+
+### Cindy image tool results (0.1.13)
+
+On image-capable Cindy routes, the Pi adapter binds the SDK's synthetic
+image envelope to its originating tool replies before invoking any custom
+payload hook. Both call IDs and every image must match the original Pi
+tool group in order. Unknown layouts and actual user messages stay intact.
+This requires a gateway with Cindy image tool support (0.1.44 or newer).

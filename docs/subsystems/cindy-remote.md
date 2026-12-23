@@ -186,3 +186,12 @@ is retried by this policy. Windows helpers and encrypted file reads yield
 to the plugin event loop. The bridge rechecks the active account even on
 cache hits. Diagnostics separate credential, refresh, list and backoff
 time and retain the active step on expiry. See the [budget tests](../../integrations/cindy-remote/test/access-budget.test.mjs).
+
+## Pi tool attachment provenance
+
+[Pi Magpie](../../integrations/pi-magpie/src/tool-images.js) checks the
+original tool results against Pi Chat Completions' generated image envelope.
+It preserves each call ID across all turns, including parallel tool groups.
+Duplicate IDs, different bytes and unrecognized layouts keep the original
+messages. The gateway never infers ownership from a user-supplied label.
+See the [Pi adapter tests](../../integrations/pi-magpie/test/tool-images.test.mjs).

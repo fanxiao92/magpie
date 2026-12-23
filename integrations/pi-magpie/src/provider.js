@@ -1,3 +1,4 @@
+import { withToolImages } from "./tool-images.js"
 import { withRemoteContext } from "./remote-context.js"
 import { gatewayURL, DEFAULT_URL, fetchCatalog } from "./catalog.js"
 import { credentialScope } from "./storage.js"
@@ -65,7 +66,8 @@ export function createMagpieProvider({ connection = {}, initialCache, readCreden
     return normalizeContext({ systemPrompt: getCurrentSystemPrompt(context.messages) + "\nThis model is in text mode. Local tool execution is unavailable for this request.", tools: [], messages })
   }
   function stream(method, model, context, options) {
-    const start = given => streams[method](model, contextFor(model, context), given)
+    const normalized = contextFor(model, context)
+    const start = given => streams[method](model, normalized, withToolImages(model, normalized, given))
     if (!model.id.startsWith("cindy-remote/")) return start(options)
     const scoped = withSession(model, context, options, getTurnSessionId)
     const run = given => withRemoteContext(start, given)
