@@ -123,6 +123,7 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               try { body = JSON.parse(typeof init?.body === "string" ? init.body : input instanceof Request ? await untilCancelled(() => input.text(), signal) : "null") }
               catch { signal.throwIfAborted(); throw clientError("Invalid JSON request", 400, "invalid_json") }
               const inputChat = parseChat(body)
+              if (inputChat.transcript.at(-1)?.role === "tool") diagnostic.mark({tool_result_pending:true})
               diagnostic.stage("authorization")
               const auth = await untilCancelled(() => getAuth(), signal)
               const backend = await untilCancelled(() => backendOf(auth), signal)

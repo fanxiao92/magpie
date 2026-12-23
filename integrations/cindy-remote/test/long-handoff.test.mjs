@@ -276,3 +276,20 @@ test("24 long tools tolerate intermittent heartbeat failures, release and expire
   assert.deepEqual([...calls],ticks)
   assert.equal(events.length,24)
 })
+
+test("failed holds report only their closed reason and HTTP status",async()=>{
+  const logs=[]
+  const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const {park,advance}=fixture(d.handoffEnd)
+  let calls=0
+  park("private-name",()=>{
+    if(++calls===1) throw Object.assign(Error("private-data"),{upstreamStatus:403})
+    return false
+  })
+  await advance(76000)
+  const last=logs.at(-1)
+  assert.equal(last.handoff_outcome,"unavailable")
+  assert.equal(last.hold_failure_reason,"authorization_revoked")
+  assert.equal(last.hold_failure_status,403)
+  assert.doesNotMatch(JSON.stringify(logs),/private/)
+})

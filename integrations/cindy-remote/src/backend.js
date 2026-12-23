@@ -1,3 +1,4 @@
+import { accessFailure } from "./share-access.js"
 import { imageAllowance } from "./images.js"
 import { createOpenGate } from "./open-gate.js"
 import { untilCancelled } from "./recovery.js"
@@ -32,9 +33,16 @@ export async function createBackend(config, { directory, share, shareRegion, hol
   } catch (error) { bridge.close(); throw error }
 }
 
-export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, list = receivedShares, connect = connectShare }) {
+export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, list = receivedShares, connect = connectShare, authWait }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
-  const session = signal => untilCancelled(() => list(account, null, { region, signal }), signal)
+  async function session(signal, diagnostics) {
+    try {
+      return await untilCancelled(() => list(account, null, {region, signal, diagnostics, wait:authWait}), signal)
+    } catch (error) {
+      signal?.throwIfAborted()
+      throw accessFailure(error, "share_session", diagnostics)
+    }
+  }
   async function leaseFor(current, row, signal) {
     signal?.throwIfAborted()
     const pending = Promise.resolve(connect(account, current, row, { signal, shared: true }))
@@ -51,17 +59,18 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
   let revision = 0, checkpointGeneration = 0
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
-  const holdFor = key => async ({ runId, cursor }, signal) => {
+  const holdFor = key => async ({ runId, cursor }, parent) => {
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(20_000)])
     const current = await session(signal)
     const row = current.shares.find(item => matches(item) && keyOf(item) === key)
     if (!row) return false
-    const lease = await connect(account, current, row, { shared: true, signal })
+    const lease = await leaseFor(current, row, signal)
     try {
       signal.throwIfAborted()
       // Poll is a read by byte offset, not an acknowledgement. The client
       // must still consume the entire buffered tail when the tool returns.
-      const result = await lease.invoke(REMOTE_AGENT_CHANNEL,
-        [{ op: "poll", runs: [{ runId, cursor, hold: true }], waitMs: 0, maxBytes: 64 * 1024 }], 10_000)
+      const result = await untilCancelled(() => lease.invoke(REMOTE_AGENT_CHANNEL,
+        [{ op: "poll", runs: [{ runId, cursor, hold: true }], waitMs: 0, maxBytes: 64 * 1024 }], 10_000), signal)
       const run = parseRemoteAgentPollResult(result).runs.find(item => item.runId === runId)
       return run && !run.missing && !run.done
     } finally { lease.close() }
@@ -84,7 +93,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
     authorize: signal => bridge.getAccessToken({ signal }),
     async catalog(signal, diagnostics, force) {
       diagnostics?.stage("authorization")
-      const current = await session(signal)
+      const current = await session(signal, diagnostics)
       const result = []
       const shares = current.shares.filter(matches), aliases = shareRouteAliases(shares)
       for (const row of shares) {
@@ -96,7 +105,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
     },
     async *stream(route, request, signal, diagnostics, recovery) {
       diagnostics?.stage("authorization")
-      const current = await session(signal)
+      const current = await session(signal, diagnostics)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
       if (!row) { revision++; checkpointGeneration++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
@@ -128,6 +137,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
         const transcript = request.transcript
+        if (transcript?.at(-1)?.role === "tool") diagnostics?.mark({tool_result_pending:false})
         let continuation, fingerprint
         if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
           const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]

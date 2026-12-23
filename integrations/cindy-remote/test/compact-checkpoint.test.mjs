@@ -91,7 +91,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
   }
   f.restart=()=>{
     f.backend?.close()
-    f.backend=shareBackend({bridge:{close(){}},account:{},region:"cn",connect,checkpointDir:dir,list:async()=>({shares:[share]})})
+    f.backend=shareBackend({bridge:{close(){}},account:{},region:"cn",connect,checkpointDir:dir,list:async()=>{if(f.authFail) throw f.authFail; return {shares:[share]}}})
     f.backend.recovery.wait=async()=>{}
   }
   f.restart()
@@ -550,4 +550,17 @@ for (const disk of [false,true]) test("a late cancellation cannot overwrite a co
   assert.equal(cache.save("scope","old",{...native,nativeId:"old",cancelled:true}),false)
   assert.equal(cache.take("scope",()=>"new").nativeId,"new")
   assert.equal(cache.take("scope",()=>"old"),undefined)
+})
+
+test("a failed authorization leaves a live result claim available",async t=>{
+  const f=fixture(t)
+  f.http=true
+  await f.result()
+  f.authFail=Object.assign(Error("temporarily offline"),{upstreamStatus:502})
+  assert.equal((await f.ask()).error.reason,"upstream_unavailable")
+  f.authFail=undefined
+  assert.ok(!(await f.ask()).error)
+  assert.equal(f.opens().length,1)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.logs.at(-1).run_resumed,true)
 })

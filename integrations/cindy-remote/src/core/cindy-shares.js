@@ -20,10 +20,10 @@ async function responseJson(response, label) {
   return response.json();
 }
 
-export async function receivedShares(account, runtime, { region = account.endpoints.region, signal } = {}) {
+export async function receivedShares(account, runtime, { region = account.endpoints.region, signal, diagnostics, wait } = {}) {
   if (region === account.endpoints.region && !account.guestOnly) {
     const api = createProviderShareApi({ captureScope: () => ({ isCurrent: () => !signal?.aborted }),
-      request: (path, options) => cindyRequest(account, runtime, path, { ...options, signal }) });
+      request: (path, options) => cindyRequest(account, runtime, path, { ...options, signal, shareList:true, diagnostics, wait }) });
     return { shares: await api.listReceived(), endpoints: account.endpoints,
       authorizationScheme: "Bearer", getToken: async () => (await resolveCindyAuthorization(account, runtime, { signal }))?.auth.apiKey ?? null };
   }

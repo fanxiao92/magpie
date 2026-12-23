@@ -164,3 +164,7 @@ Diagnostics distinguish client cancellation from deadline expiry and record
 the budget, stage totals and timer lag without payloads. These limits depend
 on local scheduling. A suspended event loop cannot execute a timer until it
 runs again. See [deadline tests](../../integrations/cindy-remote/test/turn-deadline.test.mjs).
+
+## Share authorization and interrupted tool recovery in 0.1.46
+
+[Share access](../../integrations/cindy-remote/src/share-access.js) preserves a numeric upstream status and a fixed failure category. Only an authenticated GET of the same-region received-share list can retry. It makes at most three reads, with waits of one and three seconds under the existing deadline. A longer Retry-After takes precedence up to five seconds. Longer waits end the attempt. Connection loss, timeout, backpressure and HTTP 408, 429, 500, 502, 503 or 504 qualify. Account changes, access denial, credential exchange and cross-region POSTs never take this path. Each read rechecks current authority. Exhaustion stops outer recovery. The enclosing authorization failure does not claim a parked tool or send its result.

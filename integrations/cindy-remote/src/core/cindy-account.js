@@ -1,3 +1,4 @@
+import { accessFailure, readShares } from "../share-access.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -184,14 +185,33 @@ export async function bootstrapCindyDevice(account, runtime, { signal = new Abor
   throw new Error("Device handoff has not completed; no second handoff was created");
 }
 
-export async function cindyRequest(account, runtime, path, { method = "GET", body, signal } = {}) {
-  const auth = await resolveCindyAuthorization(account, runtime, { signal });
-  if (!auth?.auth.apiKey) throw new Error("Sign in first: /login cindy-sharing");
+export async function cindyRequest(account, runtime, path, options = {}) {
+  if (options.shareList && (options.method ?? "GET") === "GET" && options.body === undefined) {
+    return readShares(() => requestOnce(account, runtime, path, options), options);
+  }
+  return requestOnce(account, runtime, path, options);
+}
+
+async function requestOnce(account, runtime, path, { method = "GET", body, signal, diagnostics } = {}) {
+  let auth;
+  try {
+    auth = await resolveCindyAuthorization(account, runtime, { signal });
+    if (!auth?.auth.apiKey) throw Object.assign(new Error("Sign in first: /login cindy-sharing"), {code:"UNAUTHORIZED"});
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw accessFailure(error, "credential", diagnostics);
+  }
   const response = await account.fetch(account.endpoints.link + path, {
     method, redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     headers: { Authorization: `Bearer ${auth.auth.apiKey}`, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!response.ok) { await response.body?.cancel(); throw new Error(`Cindy sharing request failed: HTTP ${response.status}`); }
+  if (!response.ok) {
+    const header = response.headers?.get("retry-after")?.trim();
+    const retryAfterMs = !header ? 0 : /^\d+$/.test(header) ? Number(header) * 1000 :
+      Math.max(0, (Date.parse(header) || Infinity) - Date.now());
+    try { await response.body?.cancel(); } catch { /* Preserve the response status. */ }
+    throw Object.assign(new Error("Cindy share request failed"), { upstreamStatus:response.status, retryAfterMs });
+  }
   return response.json();
 }

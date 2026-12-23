@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { classifyFailure } from "./diagnostics.js"
 
 export const transcriptKey = transcript => createHash("sha256").update(JSON.stringify(transcript)).digest("hex")
 export const continuationKey = (scope, prefixHash, call, text) =>
@@ -23,7 +24,7 @@ export function createContinuations({ now = () => performance.now(), schedule = 
     if (entry.pulse) cancel(entry.pulse)
     entry.controller?.abort()
     if (entry.onEnd && (outcome !== "claimed" || entry.holds || now() - entry.started >= shortReplyMs)) {
-      try { entry.onEnd(outcome, Math.round(now() - entry.started), entry.holds, entry.failures) } catch {}
+      try { entry.onEnd(outcome, Math.round(now() - entry.started), entry.holds, entry.failures, entry.lastFailure) } catch {}
     }
     if (outcome === "claimed") return entry.state
     try { Promise.resolve(entry.cleanup(entry.state)).catch(() => {}) } catch {}
@@ -67,8 +68,9 @@ export function createContinuations({ now = () => performance.now(), schedule = 
               // rechecks this deadline, even when callbacks were suspended.
               if (live === true) entry.expires = Math.min(started + maxReplyMs, Math.max(entry.expires, at + renewalMs))
               retryAvailable = true
-            } catch {
+            } catch (error) {
               entry.failures++
+              entry.lastFailure = classifyFailure(error,false)
               // Leave room for another read before the host expires the run.
               // Only one early retry per outage, never overlapping a hold.
               if (retryAvailable) {

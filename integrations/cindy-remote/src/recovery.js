@@ -1,3 +1,4 @@
+import { shareReadFailed } from "./share-access.js"
 import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { openDetail } from "./open-failure.js"
@@ -84,7 +85,7 @@ function openFailureKind(error, failure) {
 }
 
 function modeFor(error, recovery, exposed, signal) {
-  if (signal?.aborted || exposed) return undefined
+  if (signal?.aborted || exposed || shareReadFailed(error)) return undefined
   const failure = classifyFailure(error, false)
   if (["context_length_exceeded", "cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
     "model_unavailable", "capability_unsupported", "protocol_invalid", "text_prefix_changed"].includes(failure.reason)) return undefined
