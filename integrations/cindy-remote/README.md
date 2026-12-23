@@ -310,3 +310,5 @@ remote cleanup. It cannot undo work the supplier already performed.
 A temporary share-list failure can retry twice before the remote turn opens. Status codes and retry counts appear in diagnostics. The adapter checks permission again before delivering a pending result. Keep the tool result in the current branch. When a matching compacted checkpoint survives, follow-up messages and outstanding results travel together without repeating the tool.
 
 If a fresh Pi text branch still exceeds the safe threshold after exact repacking, up to eight extra tools-disabled summary calls may add latency and cost. The last exchange and new instructions stay verbatim. A summary failure stops the chain. Images, an oversized current exchange or too many segments still require client compaction. Use /compact before continuing if the client reports overflow.
+
+Look for authorization_step, authorization_retries, tool_result_pending, hold_failure_reason, followup_checkpoint_hit, branch_parts, branch_summary_sends and branch_input_tokens. The stream health report includes a branch_recovery section when these cases occur.

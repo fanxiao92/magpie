@@ -80,3 +80,18 @@ test("health distinguishes reconnects, same-run resume and model replay without 
     first_open_rejections:{capacity:1,unknown:1}})
   assert.doesNotMatch(JSON.stringify(out),/private|cr_|chatcmpl/)
 })
+
+test("branch recovery diagnostics count a failed authorization without a usage ID once",async()=>{
+  const record=(n,fields)=>JSON.stringify({schema:1,diagnostic_id:id(n),started_at_ms:100000,private:"secret",...fields})
+  const fail=record(1,{event:"failure",stage:"authorization",authorization_retries:2,tool_result_pending:true})
+  const report=await streamHealth([], [fail,fail,
+    record(2,{event:"complete",authorization_retries:1,authorization_recovered:true,followup_checkpoint_hit:true,checkpoint_restored:true}),
+    record(3,{event:"complete",branch_parts:2,branch_compacted:true}),
+    record(4,{event:"handoff_end",hold_failures:7}),
+    record(5,{event:"failure",rebuild_blocked:true}),
+    record(6,{event:"failure",stage:"authorization",started_at_ms:101000}),
+  ],100000,101000)
+  assert.deepEqual(report.branch_recovery,{auth_retry:2,auth_recovered:1,auth_failed:1,pending:1,restored:1,
+    compacted:1,blocked:1,handoffs_with_failed_holds:1})
+  assert.doesNotMatch(JSON.stringify(report),/private|secret|cr_/)
+})

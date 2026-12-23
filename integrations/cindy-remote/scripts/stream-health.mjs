@@ -35,6 +35,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
   const out = { requests:0, succeeded:0, failed:0, cancelled:0, unconfirmed:0,
     http_200_failed:0, http_200_reasons:{}, malformed:0 }
   const rows = [], wanted = new Map(), reopens = new Map(), recovery = new Map()
+  const access = new Map(), holds = new Set()
   for await (const line of usage) {
     let row
     try { row = JSON.parse(line) } catch { out.malformed++; continue }
@@ -53,6 +54,20 @@ export async function streamHealth(usage, diagnostics, from, to) {
     let d
     try { d = JSON.parse(line.slice(offset)) } catch { out.malformed++; continue }
     if (d?.schema !== 1) continue
+    if (Number.isSafeInteger(d.started_at_ms) && from <= d.started_at_ms && d.started_at_ms < to &&
+        typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id)) {
+      if (d.event === "handoff_end" && d.hold_failures > 0) holds.add(d.diagnostic_id)
+      if (["complete","failure"].includes(d.event) &&
+          (d.authorization_retries || d.authorization_step || d.followup_checkpoint_hit !== undefined ||
+            d.branch_parts || d.tool_result_pending || d.rebuild_blocked || d.stage === "authorization")) {
+        access.set(d.diagnostic_id, {
+          auth_retry: d.authorization_retries > 0, auth_recovered:d.authorization_recovered === true,
+          auth_failed:d.event === "failure" && d.stage === "authorization" && d.reason !== "cancelled",
+          pending:d.tool_result_pending === true, restored:d.followup_checkpoint_hit === true && d.checkpoint_restored === true,
+          compacted:d.branch_compacted === true, blocked:d.rebuild_blocked === true,
+        })
+      }
+    }
     // Older releases called every retry a replay. Only count records with
     // the new send counter, including failures without usage response IDs.
     if (Number.isSafeInteger(d.model_send_attempts) && d.model_send_attempts >= 0 &&
@@ -99,6 +114,11 @@ export async function streamHealth(usage, diagnostics, from, to) {
     else out.unconfirmed++
   }
   if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
+  if (access.size || holds.size) {
+    const totals = {auth_retry:0,auth_recovered:0,auth_failed:0,pending:0,restored:0,compacted:0,blocked:0,handoffs_with_failed_holds:holds.size}
+    for (const item of access.values()) for (const key of Object.keys(item)) if (item[key]) totals[key]++
+    out.branch_recovery = totals
+  }
   if (recovery.size) {
     const counts = {requests:recovery.size, connection_retried:0, same_run:0, model_replayed:0, cooldown:0, first_open_rejections:{}}
     for (const item of recovery.values()) {
