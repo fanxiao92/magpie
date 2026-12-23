@@ -552,6 +552,38 @@ for (const disk of [false,true]) test("a late cancellation cannot overwrite a co
   assert.equal(cache.take("scope",()=>"old"),undefined)
 })
 
+for (const stream of [false,true]) for (const restart of [false,true]) {
+  test("interrupted tool plus two user messages, streaming="+stream+" restart="+restart,async t=>{
+    const f=fixture(t,{stream})
+    await f.result("preserved-output")
+    f.authFail=Object.assign(Error("private auth"),{upstreamStatus:503})
+    const interrupted=await f.ask()
+    assert.equal(interrupted.error.reason,"upstream_unavailable")
+    assert.equal(f.sends().length,1)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+    assert.equal(f.logs.at(-1).model_send_attempts,0)
+    f.authFail=undefined
+    if (restart) f.restart()
+    f.messages.push({role:"user",content:"first correction"},{role:"user",content:"latest constraint"})
+    const reply=await f.ask()
+    assert.equal(reply.cindy_context.epoch,1)
+    assert.equal(f.opens()[1].payload.json.options.resumeSessionId,f.native)
+    assert.equal(f.sends().length,2)
+    const text=f.sends()[1].payload.json[0].content[0].text
+    assert.doesNotMatch(text,/initial history/)
+    assert.match(text,/preserved-output[\s\S]*first correction[\s\S]*latest constraint/)
+    assert.equal(text.split("preserved-output").length,2)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+    assert.equal(f.logs.at(-1).followup_messages,2)
+    assert.equal(f.logs.at(-1).followup_checkpoint_hit,true)
+    assert.equal(f.logs.at(-1).checkpoint_restored,true)
+    assert.doesNotMatch(JSON.stringify(f.logs),/preserved-output|private|correction|latest constraint/)
+    f.restart()
+    assert.equal((await f.ask()).error.reason,"session_closed")
+    assert.equal(f.sends().length,2)
+  })
+}
+
 test("a failed authorization leaves a live result claim available",async t=>{
   const f=fixture(t)
   f.http=true
@@ -564,3 +596,27 @@ test("a failed authorization leaves a live result claim available",async t=>{
   assert.equal(f.sends().length,1)
   assert.equal(f.logs.at(-1).run_resumed,true)
 })
+
+for(const mode of ["changed prefix","different session","window","lost close","different call"]) {
+  test("follow-up cannot bypass "+mode,async t=>{
+    const f=fixture(t)
+    await f.result()
+    f.restart()
+    if(mode==="changed prefix") f.messages[0].content+=" changed"
+    if(mode==="different session") f.session=["client","other"]
+    if(mode==="window") f.window=436000
+    if(mode==="lost close") f.failClose=true
+    if(mode==="different call") f.messages[1].tool_calls[0].function.arguments='{"path":"other"}'
+    f.messages.push({role:"user",content:"next task"})
+    const reply=await f.ask()
+    assert.notEqual(f.logs.at(-1).checkpoint_restored,true)
+    if(mode==="lost close") {
+      assert.ok(reply.error)
+      assert.equal(f.sends().length,1)
+    } else {
+      assert.equal(f.sends().length,2)
+      assert.match(f.sends()[1].payload.json[0].content[0].text,/private initial history/)
+    }
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+  })
+}

@@ -65,7 +65,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     diagnostics?.mark({checkpoint_duplicate:true})
     throw diagnosticError("session_closed")
   }
-  function take(scope,digest,diagnostics,tool,liveRun) {
+  function take(scope,digest,diagnostics,tool,liveRun,followup=false) {
     if (!scope) return
     const name = nameOf(scope,tool)
     let record
@@ -73,7 +73,10 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       const cache = tool ? pending : memory
       record = cache.get(name)
       cache.delete(name)
-      if (tool && !record && receipts.get(name) > now()) duplicate(diagnostics)
+      if (tool && !record && receipts.get(name)?.until > now()) {
+        if (followup && !receipts.get(name).followup) return
+        duplicate(diagnostics)
+      }
     } else {
       const path = join(directory,name)
       const claim = tool ? path : join(directory,randomUUID()+".tmp")
@@ -83,7 +86,9 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         // different destinations. Create the guard exclusively before
         // moving a completed handle or consuming this exact tool result.
         statSync(path)
-        writeFileSync(guard,"",{flag:"wx",mode:0o600})
+        // A follow-up has no RPC reply to send. Distinguish a competing
+        // restore from a normal result that has already been consumed.
+        writeFileSync(guard,followup ? "1" : "",{flag:"wx",mode:0o600})
         if (!tool) {
           try { renameSync(path,claim) }
           finally { discard(guard) }
@@ -101,7 +106,11 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
           // A missing record can also mean that a competing host already
           // claimed it. Do not fall through to a paid history rebuild.
           let age
-          try { age = now()-statSync(guard).mtimeMs }
+          try {
+            const receipt = statSync(guard)
+            if (followup && !receipt.size) return
+            age = now()-receipt.mtimeMs
+          }
           catch (err) { if (err.code !== "ENOENT") throw diagnosticError("session_closed") }
           if (age <= ttl) duplicate(diagnostics)
         }
@@ -118,7 +127,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       finally { discard(claim) }
     }
     if (!record || record.expires<=now() || record.digest!==digest()) return
-    if (tool && !directory) remember(receipts,name,now()+ttl)
+    if (tool && !directory) remember(receipts,name,{until:now()+ttl,followup})
     if (liveRun && record.runId !== liveRun) return
     return {...record,fromCheckpoint:true}
   }
@@ -166,6 +175,9 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     takeTool(scope,fingerprint,diagnostics,liveRun) {
       if (fingerprint) return take(scope,()=>fingerprint,diagnostics,fingerprint,liveRun)
     },
+    takeFollowup(scope,fingerprint,diagnostics) {
+      if (fingerprint) return take(scope,()=>fingerprint,diagnostics,fingerprint,undefined,true)
+    },
     clear() { clearMemory(); nextPrune=0; try { prune(true) } catch { /* cache may not exist */ } },
     close() { clearMemory(); secret?.fill(0); secret=undefined },
   }
@@ -173,16 +185,20 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
 
 // The authenticated prefix includes all prior calls and output. Reconstruct
 // only the results that the closed run had not yet consumed, in client order.
-export function resultSuffix(record,transcript) {
+export function resultSuffix(record,transcript,end=transcript.length-1) {
   const result=[]
   let prior=0
-  for (const index of [...record.pending,transcript.length-1]) {
+  for (const index of [...record.pending,end]) {
     if (!Number.isSafeInteger(index) || index<=prior) return
     const call=transcript[index-1], reply=transcript[index]
     if (call?.role!=="assistant" || call.tool_calls?.length!==1 ||
         reply?.role!=="tool" || call.tool_calls[0].id!==reply.tool_call_id) return
     result.push(call,reply)
     prior=index
+  }
+  for (const row of transcript.slice(end+1)) {
+    if (row.role !== "user") return
+    result.push(row)
   }
   return result
 }

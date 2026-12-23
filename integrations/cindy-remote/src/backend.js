@@ -138,13 +138,17 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
         const transcript = request.transcript
         if (transcript?.at(-1)?.role === "tool") diagnostics?.mark({tool_result_pending:false})
-        let continuation, fingerprint
+        let continuation, fingerprint, followup, resultIndex
         if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
           const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
-          const assistant = transcript.at(-2), result = transcript.at(-1)
+          resultIndex = transcript.length - 1
+          while (resultIndex > 0 && transcript[resultIndex].role === "user") resultIndex--
+          const assistant = transcript[resultIndex-1], result = transcript[resultIndex]
           const call = assistant?.tool_calls?.[0]
           if (!recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id) {
-            fingerprint = continuationKey(scope, transcriptKey(transcript.slice(0, -2)), call, assistant.text)
+            const digest = continuationKey(scope, transcriptKey(transcript.slice(0, resultIndex-1)), call, assistant.text)
+            if (resultIndex === transcript.length - 1) fingerprint = digest
+            else followup = digest
           }
           const state = fingerprint && parked.take(call.id, fingerprint)
           const generation = checkpointGeneration
@@ -192,28 +196,41 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             throw diagnosticError("session_closed")
           }
         } else if (key) {
-          const checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
+          // Prefer a verified closed history after cancellation. Otherwise
+          // look only immediately before the trailing user messages.
+          let checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
             checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,-1)), diagnostics)
-          if (checkpoint?.runId && fingerprint) {
-            const suffix = resultSuffix(checkpoint,transcript)
-            if (suffix) {
-              // close is idempotent, including a run already expired on the host.
-              // Do not fork a live writer or retry an uncertain reply.
-              recovery.resumed = true
-              signal?.throwIfAborted()
-              const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
-                [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
-              if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
-              signal?.throwIfAborted()
-              recovery.resumed = false
-              binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix}
+          if (!checkpoint && followup) {
+            checkpoint = checkpoints.takeFollowup(key, followup, diagnostics)
+            diagnostics?.mark({followup_checkpoint_hit:!!checkpoint})
+          }
+          if (checkpoint?.runId && (fingerprint || followup)) {
+            const suffix = resultSuffix(checkpoint,transcript,resultIndex)
+            if (!suffix) throw diagnosticError("session_closed")
+            // close is idempotent, including a run already expired on the host.
+            // Do not fork a live writer or retry an uncertain reply.
+            recovery.resumed = true
+            signal?.throwIfAborted()
+            if (followup) {
+              parked.releaseCheckpoint(transcript[resultIndex].tool_call_id, followup, checkpoint.runId)
+              diagnostics?.mark({followup_messages:transcript.length-resultIndex-1})
             }
+            const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
+              [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
+            if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
+            signal?.throwIfAborted()
+            recovery.resumed = false
+            binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
           } else if (checkpoint && !fingerprint) binding = checkpoint
           if (!binding) binding = sessions.take(key, transcript)
         }
         delete request.retryBinding
         let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint,
           cancelled:binding.cancelled, expectedWindow:binding.context?.window ?? selected.context} : {}
+        if (binding?.followup) {
+          const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
+          history.followupTokens = countTokens(binding.suffix,{disallowedSpecial:new Set()}) + imageAllowance(binding.suffixRows)
+        }
         if (route.agentKind === "pi") {
           request.rebuildLimit = selected.context
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)

@@ -92,6 +92,11 @@ export function createContinuations({ now = () => performance.now(), schedule = 
       if (now() >= entry.expires) return remove(id, entry, "expired")
       return remove(id, entry, entry.fingerprint === fingerprint ? "claimed" : "mismatch")
     },
+    releaseCheckpoint(id, fingerprint, runId) {
+      const entry = parked.get(id)
+      if (entry?.fingerprint !== fingerprint || entry.state.runId !== runId) return
+      remove(id, entry, "claimed").release()
+    },
     clear() {
       for (const [id, entry] of parked) remove(id, entry, "cleared")
     }

@@ -357,6 +357,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               }
               if (history?.cancelled && (nativeId !== history.resume || actual !== history.expectedWindow ||
                   item.value.totalTokens >= actual)) throw diagnosticError("session_missing");
+              if (history?.followupTokens && (actual !== history.expectedWindow ||
+                  item.value.totalTokens + history.followupTokens >= actual - Math.floor(actual / 10))) {
+                throw diagnosticError("session_missing");
+              }
               if (history?.checkpoint) history.checkedTokens = item.value.totalTokens;
               if (contextWindowBudget && actual < contextWindowBudget) {
                 throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
