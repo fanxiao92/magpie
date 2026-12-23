@@ -75,18 +75,6 @@ func heldFreshLocked(look bool) {
 
 var environSeed = maphash.MakeSeed()
 
-// environSum is a hash of this process's environment: the folders every
-// file and account is read from are named by it.
-func environSum() uint64 {
-	var h maphash.Hash
-	h.SetSeed(environSeed)
-	for _, kv := range os.Environ() {
-		h.WriteString(kv)
-		h.WriteByte(0)
-	}
-	return h.Sum64()
-}
-
 type heldValue struct {
 	v  any
 	at time.Time
@@ -271,7 +259,7 @@ func heldOf[T any](key string, build func() T) T {
 			break
 		}
 		held.Unlock()
-		if round == heldRounds || !c.wait(heldWait) {
+		if round == heldRounds || !waitForBuild(key, c) {
 			return build()
 		}
 		if c.fresh {
@@ -331,11 +319,54 @@ func (c *heldCall) wait(d time.Duration) bool {
 	}
 }
 
+// CatalogWork is process-wide. Waits and builds may overlap.
+// Durations count only operations that have finished.
+type CatalogWork struct {
+	Builds, Active, Waits, Waiting, Timeouts int64
+	Building, WaitingTime                    time.Duration
+}
+
+var entryWork struct {
+	active, waits, waiting, timeouts, buildNS, waitNS atomic.Int64
+}
+
+func CatalogActivity() CatalogWork {
+	return CatalogWork{
+		Builds: EntriesBuilt(), Active: entryWork.active.Load(),
+		Waits: entryWork.waits.Load(), Waiting: entryWork.waiting.Load(),
+		Timeouts:    entryWork.timeouts.Load(),
+		Building:    time.Duration(entryWork.buildNS.Load()),
+		WaitingTime: time.Duration(entryWork.waitNS.Load()),
+	}
+}
+
+func waitForBuild(key string, c *heldCall) bool {
+	if key != "entries" {
+		return c.wait(heldWait)
+	}
+	start := time.Now()
+	entryWork.waits.Add(1)
+	entryWork.waiting.Add(1)
+	ok := c.wait(heldWait)
+	entryWork.waiting.Add(-1)
+	entryWork.waitNS.Add(int64(time.Since(start)))
+	if !ok {
+		entryWork.timeouts.Add(1)
+	}
+	return ok
+}
+
 func heldEntries(build func() []Entry) []Entry {
 	// clipped: a caller's append copies
 	return heldOf("entries", func() []Entry {
 		return keptOf("entries", func() []Entry {
+			start := time.Now()
 			entriesBuilt.Add(1)
+			entryWork.active.Add(1)
+			defer func() {
+				entryWork.buildNS.Add(int64(time.Since(start)))
+				entryWork.active.Add(-1)
+			}()
 			return slices.Clip(build())
 		})
 	})

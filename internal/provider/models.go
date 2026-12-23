@@ -4582,6 +4582,17 @@ func Resolve(id string) (Provider, string, bool) {
 		}
 		return Provider{}, "", false
 	}
+	// Entries are keyed by p.ID + "/" + m.ID. An exact provider and
+	// resolveIn's unlisted fallback give the same provider and suffix.
+	// Names, former IDs and bare IDs retain catalog precedence.
+	if pid, model, ok := strings.Cut(id, "/"); ok && pid != "" {
+		if p := lookIn(sharedAll(), pid); p != nil && p.ID == pid {
+			if !p.On() || p.ServesNone() {
+				return Provider{}, "", false
+			}
+			return p.clone(), model, true
+		}
+	}
 	return resolveIn(providerEntries(), id)
 }
 
