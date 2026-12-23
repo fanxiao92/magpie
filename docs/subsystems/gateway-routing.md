@@ -4979,6 +4979,13 @@ existing lookup order. The gateway still checks disabled models and key access.
 On Windows, the catalog stamp hashes the UTF-16 environment snapshot directly,
 including separators, to avoid allocating a string per variable under the lock.
 
+The held report separates this request's provider resolution interval from
+process-wide catalog build and wait activity. Counts and cumulative durations
+are deltas since the watch started. Active builds and current waiters are gauges.
+Durations only include completed operations and can overlap. Compare these with
+timer lag and CPU before attributing a stall to catalog work. Time spent in
+resolution still counts toward the unrouted limit.
+
 The [held report](../../internal/gateway/held_work.go) samples process CPU time since the watch started, Go heap objects and total runtime memory, GC cycle count, GOMAXPROCS and goroutines. CPU includes all process activity. The two watchdog timers measure delay independently. The unknown-wait timer's lag at cutoff and both lags at report time can differ while stacks are collected.
 
 For pre-routing JSON parsing, the report gives the call count, cumulative elapsed time including the current call, current phase and duration, and last completed phase. Phase names distinguish rules, effort selection, image checks and review. Elapsed time includes time off CPU. No request fields or parsed objects enter these measurements. Timing a parse never excuses it from the routing deadline. See `TestHeldWorkSnapshot` and the held report integration tests.
