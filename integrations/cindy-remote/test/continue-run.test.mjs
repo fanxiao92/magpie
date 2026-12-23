@@ -18,7 +18,7 @@ function fixture(mode, tool = "read") {
     list:async()=>{ checks++; return {shares:[share]} },
     connect:async()=>({close(){}, reconnect:async()=>api.reconnect?.(), async invoke(channel,[op]) {
       ops.push(op || {op:channel})
-      if (!op) return {providers:[{id:"p",models:{pi:[{id:"test"}]}}]}
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"test",supportsImageInput:true}]}}]}
       if (op.op==="caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op==="call") send=op
       if (op.op==="reply") api.onReply?.(op)
@@ -396,4 +396,18 @@ test("a resumed Pi tool can finish a multi-block response without another tool r
   assert.equal(f.count("call"),1)
   assert.equal(f.ops.filter(op=>op.op==="reply" && op.payload.json.type==="http").length,1)
   assert.ok(!/甲|乙|local answer/.test(JSON.stringify(f.logs)))
+})
+
+for (const mode of [undefined,"permission"]) test("an image tool result is delivered once on the parked run: "+(mode || "direct"), async t => {
+  const f=await start(t,mode)
+  const data="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRcsAAAAASUVORK5CYII="
+  f.body.messages.at(-1).content=[{type:"text",text:"read ok"},{type:"image_url",image_url:{url:"data:image/png;base64,"+data}}]
+  assert.equal((await f.ask()).choices[0].message.content,"finished")
+  assert.equal(f.count("open"),1)
+  assert.equal(f.count("call"),1)
+  const replies=f.ops.filter(op=>op.op==="reply" && op.payload.json.type==="http")
+  assert.equal(replies.length,1)
+  const rpc=JSON.parse(Buffer.from(replies[0].payload.json.body,"base64"))
+  assert.deepEqual(rpc.result.content,[{type:"text",text:"read ok"},{type:"image",data,mimeType:"image/png"}])
+  assert.ok(!JSON.stringify(f.logs).includes(data))
 })

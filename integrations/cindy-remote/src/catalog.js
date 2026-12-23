@@ -40,6 +40,9 @@ export function sharedModels(catalog, share, agents = ["pi", "codex", "claude-co
       rows.push({ id: `${alias}/${agentKind}/${agentKind === "pi" ? identity : model.id}`,
         legacyId: `${share.shareId}/${agentKind === "pi" ? model.id : `${agentKind}/${model.id}`}`,
         model: model.id, shareId: share.shareId, agentKind,
+        // A supplier override wins over the default modality list for this engine.
+        supportsImageInput: typeof model.supportsImageInput === "boolean" ? model.supportsImageInput :
+          Array.isArray(model.modalities?.input) && model.modalities.input.includes("image"),
         efforts, canDisableThinking,
         defaultEffort: efforts.includes(model.defaultEffort) || (canDisableThinking && model.defaultEffort === "none") ? model.defaultEffort : undefined,
         name: `${share.providerLabel} · ${share.owner?.displayName || "Shared"} · ${model.name || model.id}`,

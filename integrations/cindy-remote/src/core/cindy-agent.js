@@ -1,3 +1,4 @@
+import { userMessage, toolContent } from "../images.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gzip } from "node:zlib";
 import { promisify, isDeepStrictEqual } from "node:util";
@@ -14,6 +15,7 @@ async function preparePayload(json, caps, invoke, signal, diagnostics) {
   if (Buffer.byteLength(text) <= 64 * 1024) return { json };
   signal?.throwIfAborted();
   const data = await compress(text);
+  if (data.length > (caps.maxPayloadBytes ?? 64 * 1024 * 1024)) throw diagnosticError("payload_too_large");
   const size = Math.min(caps.uploadChunkBytes ?? 524288, 524288, Math.max(65536, Math.ceil(data.length / 128)));
   const chunks = Math.ceil(data.length / size);
   if (!Number.isSafeInteger(size) || size < 1 || chunks > 128) throw diagnosticError("payload_too_large");
@@ -81,8 +83,8 @@ function clientToolCall(request, tools) {
   return { id: "call_" + randomUUID().replaceAll("-", ""), name, arguments: args };
 }
 
-function mcpResult(id, text) {
-  const response = rpcResult(id, { content: [{ type: "text", text }] });
+function mcpResult(id, text, row) {
+  const response = rpcResult(id, { content: toolContent(row, text) });
   return { type: "http", status: 200, headers: [["content-type", "application/json"]],
     body: Buffer.from(JSON.stringify(response)).toString("base64") };
 }
@@ -101,7 +103,7 @@ function pendingRequest(request) {
 /** Existing remote-agent v1 protocol, isolated to client-declared tools.
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
-export async function* askCindyShare(connection, { providerId, model, prompt, instructions = "", signal,
+export async function* askCindyShare(connection, { providerId, model, prompt, imageRows, instructions = "", signal,
   effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
@@ -162,8 +164,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
   // Cindy v1 consumes a pending request ID once. Match runClient.deliverReply:
   // even if only the ACK was lost, reuse the identical upload reference or
   // inline payload on the original peer. Never retry approval, open or send.
-  const replyToTool = async (requestId, rpcId, result) => {
-    const payload = await preparePayload(mcpResult(rpcId, result), caps, dispatch, signal, diagnostics);
+  const replyToTool = async (requestId, rpcId, result, row) => {
+    const payload = await preparePayload(mcpResult(rpcId, result, row), caps, dispatch, signal, diagnostics);
     const operation = { op: "reply", runId, requestId, payload };
     const ack = agentKind !== "pi" || !connection.reconnect || !recovery?.deliverResult
       ? await dispatch(operation)
@@ -210,7 +212,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
       if (prior.permissionId) {
         const json = { type: "interaction", result: { kind: "permission", requestId: prior.permissionId, behavior: "allow" } };
         await invoke({ op: "reply", runId, requestId: prior.requestId, payload: { json } });
-      } else await replyToTool(prior.requestId, prior.rpcId, continuation.result);
+      } else await replyToTool(prior.requestId, prior.rpcId, continuation.result, continuation.transcript.at(-1));
       diagnostics?.stage("waiting_completion");
     } else {
       diagnostics?.stage("opening");
@@ -295,7 +297,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               const { rpcId } = pendingRequest(item.request);
               awaiting.splice(awaiting.indexOf(match), 1);
               answeredId = item.requestId;
-              await replyToTool(item.requestId, rpcId, continuation.transcript[match.index].text);
+              await replyToTool(item.requestId, rpcId, continuation.transcript[match.index].text, continuation.transcript[match.index]);
               diagnostics?.mark({ permission_result_delivered: true });
               continue;
             }
@@ -355,7 +357,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, in
               if (history.cancelled) diagnostics?.mark({ cancelled_checkpoint_restored: true });
             }
             const sendPayload = await preparePayload([
-                { type: "user", content: [{ type: "text", text: prompt }] }, { toolsDisabled: tools.length === 0 },
+                userMessage(prompt, imageRows), { toolsDisabled: tools.length === 0 },
               ], caps, dispatch, signal, diagnostics);
             sent = true;
             if (recovery) recovery.sendDispatched = true;

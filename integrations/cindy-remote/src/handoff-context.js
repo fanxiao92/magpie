@@ -16,7 +16,7 @@ export async function estimateHandoff(request, text, call, diagnostics) {
       total = request.rebuildTokens ?? (count(request.prompt) + fixedInput(request,count))
     } else {
       if (!Number.isSafeInteger(total) || total <= 0) return
-      total += count(turn.increment)
+      total += count(turn.increment) + (turn.imageTokens || 0)
     }
     // Metadata and tool arguments are part of the model input. Keep them
     // transient, even when the next HTTP request has no usage receipt either.

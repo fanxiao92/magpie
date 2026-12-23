@@ -38,3 +38,32 @@ for (const fail of [false,true]) test("large prompt upload; interrupted="+fail,a
   assert.equal(sends,fail?0:1)
   assert.equal(!!recovery.sendDispatched,!fail)
 })
+
+test("large inline image travels through acknowledged compressed chunks with no data in the text",async()=>{
+  const {readChat}=await import("../src/chat.js")
+  const bytes=Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d494844520000000100000001","hex"),randomBytes(235000)])
+  const encoded=bytes.toString("base64")
+  let imageRows
+  const {prompt}=readChat({messages:[{role:"user",content:[{type:"image_url",image_url:{url:"data:image/png;base64,"+encoded}}]}]},rows=>{imageRows=rows})
+  const uploads=[]
+  let sent=false,started=false,callId
+  const connection={async invoke(_, [op]){
+    if(op.op==="upload")uploads.push(Buffer.from(op.data,"base64"))
+    if(op.method==="send"){
+      assert.ok(!sent && uploads.length>1)
+      const [msg]=JSON.parse(gunzipSync(Buffer.concat(uploads)))
+      assert.deepEqual(msg.content,[{type:"image",attachment:0,mimeType:"image/png"}])
+      assert.equal(msg.attachments[0].data,encoded)
+      sent=true;callId=op.callId
+    }
+    if(op.op!=="poll") return {}
+    const {runId,cursor}=op.runs[0]
+    const frames=started?[{t:"result",callId,ok:true},{t:"event",event:{type:"done",data:{result:"ok"}}}]:[{t:"started",handle:{}}]
+    started=true
+    const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
+    return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+  }}
+  for await(const _ of askCindyShare(connection,{model:"test",providerId:"p",prompt,imageRows,
+    caps:{agents:[{kind:"pi",available:true}],localApplication:true,virtualWorkspace:true,uploadChunkBytes:65536}})){}
+  assert.ok(sent)
+})

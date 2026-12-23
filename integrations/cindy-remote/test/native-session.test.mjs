@@ -6,13 +6,14 @@ import { shareBackend } from "../src/backend.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 import { chatResponse } from "../src/chat.js"
 
-async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
+async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firstContent = "first input") {
+  const wire = []
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
     bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
     connect:async()=>({close(){}, async invoke(channel,[op]) {
-      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow}]}}]}
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow,supportsImageInput:true}]}}]}
       if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
         localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op === "open") {
@@ -25,6 +26,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true,value:{totalTokens:34000,maxTokens:contextWindow}})
       }
       if (op.op === "call" && op.method === "send") {
+        wire.push(op.payload.json[0])
         sends.push(op.payload.json[0].content[0].text)
         onSend?.(sends.length)
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
@@ -43,7 +45,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
   })
   t.after(()=>backend.close())
   const [route] = await backend.catalog()
-  const messages = [{role:"user",content:"first input"}]
+  const messages = [{role:"user",content:firstContent}]
   async function ask(session) {
     const res = await chatResponse({model:route.id,messages},route,backend,undefined,undefined,session)
     const data = await res.json()
@@ -54,7 +56,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend) {
   const first = await ask("stable-id")
   assert.equal(first.content,"answer-1")
   messages.push(first,{role:"user",content:"second input"})
-  return {ask,opens,sends,messages,backend,route}
+  return {ask,opens,sends,messages,backend,route,wire}
 }
 
 test("a completed native Pi session reopens with the same task identity and only the new user input",async t=>{
@@ -253,3 +255,25 @@ test("standalone tool schemas alone can cross the safe budget before open",async
   assert.equal(opens.length,1)
   assert.equal(sends.length,1)
 })
+
+const firstImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRcsAAAAASUVORK5CYII="
+const secondImage = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+const media = (type,data) => ({type:"image_url",image_url:{url:"data:image/"+type+";base64,"+data}})
+for (const scenario of ["restore","changed","different session","missing native"]) {
+  test("image history: "+scenario, async t=>{
+    const first=[{type:"text",text:"before"},media("png",firstImage),{type:"text",text:"after"}]
+    const f=await fixture(t,scenario==="missing native",272000,undefined,first)
+    assert.deepEqual(f.wire[0].content,[first[0],{type:"image",attachment:0,mimeType:"image/png"},first[2]])
+    assert.deepEqual(f.wire[0].attachments,[{ext:"png",data:firstImage}])
+    if(scenario==="changed") first[1]=media("gif",secondImage)
+    f.messages.at(-1).content=[{type:"text",text:"next"},media("gif",secondImage)]
+    await f.ask(scenario==="different session"?"new-id":"stable-id")
+    const latest=f.wire.at(-1)
+    const expected=scenario==="restore"?[secondImage]:[scenario==="changed"?secondImage:firstImage,secondImage]
+    assert.deepEqual(latest.attachments.map(a=>a.data),expected)
+    assert.equal(f.sends.length,2)
+    assert.ok(!JSON.stringify(latest.content).includes(firstImage))
+    if(scenario==="restore") assert.equal(f.opens.at(-1).options.resumeSessionId,"native-1")
+    else assert.equal(f.opens.at(-1).options.resumeSessionId,undefined)
+  })
+}

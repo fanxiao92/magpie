@@ -1,3 +1,4 @@
+import { readContent, imageAllowance } from "./images.js"
 import { observeRebuild, renderHistory } from "./rebuild-budget.js"
 import { estimateHandoff } from "./handoff-context.js"
 import { observeContext, remoteContext } from "./remote-context.js"
@@ -34,22 +35,21 @@ export function readChat(body, capture) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) fail("messages must be a nonempty array")
   const tools = readTools(body)
   if (body.response_format && body.response_format.type !== "text") fail("Structured output is not supported by the Cindy remote adapter")
+  const images = {count:0, bytes:0}
   const instructions = [], transcript = [], pending = new Set(), used = new Set()
   for (const message of body.messages) {
     if (!message || !["system", "developer", "user", "assistant", "tool"].includes(message.role) || message.function_call) fail("Unsupported conversation message")
     if (message.tool_calls !== undefined && (message.role !== "assistant" || !Array.isArray(message.tool_calls))) fail("tool_calls must belong to an assistant message")
     const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] :
       message.role === "assistant" && message.tool_calls?.length && message.content == null ? [] : message.content
-    if (!Array.isArray(blocks) || blocks.some(b => b?.type !== "text" || typeof b.text !== "string")) fail("Images and nontext content are not supported by the Cindy remote adapter")
-    const text = blocks.map(b => b.text).join("\n")
-    if (message.role === "system" || message.role === "developer") { instructions.push(text); continue }
+    const row = readContent(message.role, blocks, images, message.tool_call_id)
+    if (message.role === "system" || message.role === "developer") { instructions.push(row.text); continue }
     if (message.role === "tool") {
       if (!pending.delete(message.tool_call_id)) fail("Tool result has no matching pending call")
-      transcript.push({ role: "tool", tool_call_id: message.tool_call_id, text })
+      transcript.push(row)
       continue
     }
     if (pending.size) fail("Every tool call needs a result before the conversation continues")
-    const row = { role: message.role, text }
     if (message.tool_calls?.length) row.tool_calls = message.tool_calls.map(call => {
       if (call?.type !== "function" || typeof call.id !== "string" || !call.id || used.has(call.id) || !toolName(call.function?.name)) fail("Invalid assistant tool call")
       let args
@@ -230,12 +230,25 @@ export async function readCheckpoint(events) {
 
 /** The upstream is an isolated Agent turn, not a raw model API. Unknown
  * token usage is left out rather than presenting invented zero counts. */
-export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey, options = {}) {
-  if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
+export function parseChat(body) {
   let transcript
-  const { effort, ...parsed } = readChat(body, rows => { transcript = rows })
+  const parsed = readChat(body, rows => { transcript = rows })
+  return { parsed, transcript }
+}
+
+export async function chatResponse(body, route, backend, signal, diagnostics, sessionKey, options = {}, input = parseChat(body)) {
+  if (backend.recovery && !diagnostics) diagnostics = createDiagnostics({ signal })
+  const { transcript, parsed: { effort, ...parsed } } = input
   const request = { ...parsed, ...thinkingForModel(route, effort) }
-  const summary = applySummaryPolicy(body, route, request, options, diagnostics)
+  const imageTokens = imageAllowance(transcript)
+  if (imageTokens) {
+    if (!route.supportsImageInput) fail("The selected Cindy model does not accept images")
+    request.imageTokens = imageTokens
+    request.transcript = transcript
+  }
+  // Pi's segmented summarizer only understands text. Never split a caption
+  // away from an attachment or send every image with each segment.
+  const summary = !imageTokens && applySummaryPolicy(body, route, request, options, diagnostics)
   if (route.agentKind === "pi") {
     request.remoteContext = remoteContext()
     request.messageCount = transcript.length

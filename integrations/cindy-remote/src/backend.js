@@ -1,3 +1,4 @@
+import { imageAllowance } from "./images.js"
 import { createOpenGate } from "./open-gate.js"
 import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
@@ -14,7 +15,7 @@ import { receivedShares, connectShare, closeSharedConnections } from "./core/cin
 import { askCindyShare } from "./core/cindy-agent.js"
 import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult } from "./core/cindy-upstream/link.js"
-import { classifyFailure, diagnosticError } from "./diagnostics.js"
+import { classifyFailure, clientError, diagnosticError } from "./diagnostics.js"
 
 export async function createBackend(config, { directory, share, shareRegion, holdReload }) {
   const bridge = createCindySessionBridge(config)
@@ -100,6 +101,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         if (!selected) {
           throw diagnosticError("model_unavailable")
         }
+        if (request.imageTokens && !selected.supportsImageInput) {
+          throw clientError("The selected Cindy model no longer accepts images", 400, "unsupported_request")
+        }
         if (recovery?.retryOpen) {
           // Discovery has its own lease. Recheck this peer on the shared
           // relay after discovery and restore only a missing handshake.
@@ -181,7 +185,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
               signal?.throwIfAborted()
               recovery.resumed = false
-              binding = {...checkpoint, suffix:renderHistory(suffix)}
+              binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix}
             }
           } else if (checkpoint && !fingerprint) binding = checkpoint
           if (!binding) binding = sessions.take(key, transcript)
@@ -196,15 +200,19 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const openGate = route.agentKind !== "pi" ? undefined : open =>
           opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
         const run = (prompt, attempt = recovery) => {
+          // A native restore already has the prefix. On fallback rebuild
+          // the entire branch, using only this request's attachment bytes.
+          const rows = request.imageTokens ? (history.resume ? binding.suffixRows || transcript.slice(-1) : transcript) : undefined
           if (continuation && request.tools?.length) {
             const prior = continuation.state
             request.handoff = {epoch:request.remoteContext.epoch, history,
               fresh:!prior && !history.resume, base:prior?.baseTokens ?? binding?.context?.baseTokens,
+              imageTokens:imageAllowance(prior ? transcript.slice(-1) : rows),
               increment:prior ? continuation.result : prompt}
           }
           return askCindyShare(connection, { providerId: row.providerId, model: route.model,
             agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
-            prompt, instructions: request.instructions, tools: request.tools, ...thinking,
+            prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,
             signal, diagnostics, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
         }
         const rebuild = async () => {
@@ -244,7 +252,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         } else {
           // Byte length bounds the token count for short standalone inputs.
           // The native and parked paths above do not resend the transcript.
-          if (!continuation?.state && ((transcript?.length ?? request.messageCount) > 1 ||
+          if (!continuation?.state && (request.imageTokens || (transcript?.length ?? request.messageCount) > 1 ||
               Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") +
               (request.tools?.length ? Buffer.byteLength(JSON.stringify(request.tools)) : 0) >= rebuildThreshold(selected.context))) await rebuild()
           if (request.summaryPlan) {

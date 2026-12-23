@@ -5,13 +5,13 @@ import { createHash } from "node:crypto"
 export const rebuildThreshold = limit => limit - Math.floor(limit / 10)
 
 export function fixedInput(request, count) {
-  return count(request.instructions || "") + (request.tools?.length ? count(JSON.stringify(request.tools)) : 0)
+  return (request.imageTokens || 0) + count(request.instructions || "") + (request.tools?.length ? count(JSON.stringify(request.tools)) : 0)
 }
 
 // Choose a delimiter absent from all input, including embedded fake headers.
 // Encode only metadata as JSON; text remains verbatim, including empty lines.
 function* historyChunks(transcript) {
-  const records = transcript.map(({text, ...meta}) => JSON.stringify(meta) + "\n" + text)
+  const records = transcript.map(({text, imageKeys, ...meta}) => JSON.stringify(meta) + "\n" + text)
   let boundary = "---TURN---"
   while (records.some(record => record.includes(boundary))) boundary += "#"
   let block = "Continue the conversation below. Each record starts with role metadata, then verbatim text. " +

@@ -1,5 +1,5 @@
 import { createBackend } from "./backend.js"
-import { readChat, chatResponse, errorResponse } from "./chat.js"
+import { parseChat, chatResponse, errorResponse } from "./chat.js"
 import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
 
 export const PROVIDER = "cindy-remote"
@@ -107,7 +107,7 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               let body
               try { body = JSON.parse(typeof init?.body === "string" ? init.body : input instanceof Request ? await input.text() : "null") }
               catch { throw clientError("Invalid JSON request", 400, "invalid_json") }
-              readChat(body)
+              const inputChat = parseChat(body)
               diagnostic.stage("authorization")
               const backend = await backendOf(await getAuth())
               const signal = init?.signal || (input instanceof Request ? input.signal : undefined)
@@ -119,7 +119,7 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
               const session = headers.get("x-magpie-session")
               const sessionKey = session && session.length <= 256 ? [session, headers.get("x-magpie-subagent")] : undefined
-              return await chatResponse(body, route, backend, signal, diagnostic, sessionKey, options)
+              return await chatResponse(body, route, backend, signal, diagnostic, sessionKey, options, inputChat)
             } catch (error) { return errorResponse(error, false, diagnostic) }
           },
         }
@@ -135,7 +135,8 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
           limit: { context: row.context, output: row.output }, tool_call: true, reasoning: !!row.efforts?.length,
           variants: Object.fromEntries([...(row.efforts || []), ...(row.canDisableThinking ? ["none"] : [])].map(effort => [effort, { reasoningEffort: effort }])),
           capabilities: { toolcall: true }, tag: "Remote",
-          temperature: false, attachment: false, modalities: { input: ["text"], output: ["text"] } }]))
+          temperature: false, attachment: !!row.supportsImageInput,
+          modalities: { input: row.supportsImageInput ? ["text", "image"] : ["text"], output: ["text"] } }]))
       },
     },
   }
