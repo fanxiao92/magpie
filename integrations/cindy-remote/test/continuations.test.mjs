@@ -82,3 +82,31 @@ test("continuation binds every field including tool argument values and assistan
   assert.notEqual(key, continuationKey(scope, transcriptKey([]), call, "working"))
   assert.notEqual(key, continuationKey(["peer", "model", "low"], prefix, call, "working"))
 })
+
+test("a stale replacement cannot reap a claimed or re-parked tool",()=>{
+  const {store,park,closed}=fixture()
+  park("x")
+  const finish=store.replacement("x","match")
+  assert.equal(store.replacement("x","other"),undefined)
+  assert.ok(store.take("x","match"))
+  assert.ok(park("x"))
+  assert.equal(finish(),false)
+  assert.deepEqual(closed,[])
+  assert.ok(store.take("x","match"))
+})
+
+test("a superseded long tool stops its heartbeat and releases the reload hold once",()=>{
+  const events=[], jobs=[]
+  let holds=0,closed=0
+  const store=createContinuations({holdReload(){holds++;return ()=>holds--},
+    schedule(fn){const job={fn};jobs.push(job);return job},cancel(job){job.cancelled=true}})
+  store.park("x","match",{},()=>closed++,async()=>true,outcome=>events.push(outcome))
+  const finish=store.replacement("x","match")
+  assert.equal(holds,1)
+  assert.equal(finish(),true)
+  assert.equal(finish(),false)
+  assert.equal(holds,0)
+  assert.equal(closed,1)
+  assert.deepEqual(events,["superseded"])
+  assert.ok(jobs.every(j=>j.cancelled))
+})

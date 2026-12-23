@@ -105,6 +105,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       return result
     },
     async *stream(route, request, signal, diagnostics, recovery) {
+      request.retireSuperseded = undefined
       diagnostics?.stage("authorization")
       const current = await session(signal, diagnostics)
       diagnostics?.stage("share_lookup")
@@ -224,6 +225,12 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
           } else if (checkpoint && !fingerprint) binding = checkpoint
           if (!binding) binding = sessions.take(key, transcript)
+        }
+        if (key && followup && !binding) {
+          const retire = parked.replacement(transcript[resultIndex].tool_call_id, followup)
+          if (retire) request.retireSuperseded = tool => {
+            if (!signal?.aborted && (!tool || retained) && retire()) diagnostics?.mark({superseded_run_released:true})
+          }
         }
         delete request.retryBinding
         let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint,

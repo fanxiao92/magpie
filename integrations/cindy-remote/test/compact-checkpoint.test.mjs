@@ -50,7 +50,9 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
           if (!f.unmeasured) queue.push(frame("account_usage",{usage:{inputTokens:32500,outputTokens:250}}))
           if (f.park) {queue.push(callback(1));return {}}
         }
-        queue.push(frame("done",{result:"finished"}))
+        if (f.abortSuccessor) { f.ctl.abort(); throw f.ctl.signal.reason }
+        if (f.parkSuccessor) queue.push(callback(2))
+        else queue.push(frame("done",{result:"finished"}))
       }
       if (op.op==="reply" && f.abortMode) {
         if (op.payload.json?.type==="interaction") {
@@ -620,3 +622,58 @@ for(const mode of ["changed prefix","different session","window","lost close","d
     assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
   })
 }
+
+for (const stream of [false,true]) test("a successful fresh follow-up retires just its old parked run, stream="+stream,async t=>{
+  const f=fixture(t,{compact:false,stream})
+  await f.result()
+  const old=f.opens()[0].runId
+  f.messages.push({role:"user",content:"also verify"})
+  const answer=await f.ask()
+  assert.ok(!answer.error)
+  assert.equal(f.opens().length,2)
+  assert.equal(f.ops.filter(o=>o.op==="close" && o.runId===old).length,1)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+  assert.equal(f.logs.at(-1).superseded_run_released,true)
+})
+
+for(const cause of ["failed send","edited prefix","other child","unscoped"]) {
+  test("no takeover of pending tool on "+cause,async t=>{
+    const f=fixture(t,{compact:false})
+    if(cause==="unscoped") f.session=undefined
+    await f.result()
+    const old=f.opens()[0].runId
+    if(cause==="failed send") f.sendFail=true
+    if(cause==="edited prefix") f.messages[0].content+=" change"
+    if(cause==="other child") f.session=["client","sibling"]
+    f.messages.push({role:"user",content:"also verify"})
+    const answer=await f.ask()
+    assert.equal(!!answer.error,cause==="failed send")
+    assert.equal(f.ops.filter(o=>o.op==="close" && o.runId===old).length,0)
+    assert.equal(f.logs.at(-1).superseded_run_released,undefined)
+  })
+}
+
+test("a cancelled successor does not release the old tool",async t=>{
+  const f=fixture(t,{compact:false})
+  await f.result()
+  f.abortSuccessor=true
+  f.ctl=new AbortController()
+  f.messages.push({role:"user",content:"also verify"})
+  await f.ask().catch(error=>assert.equal(error.name,"AbortError"))
+  assert.equal(f.ctl.signal.aborted,true)
+  assert.equal(f.ops.filter(o=>o.op==="close" && o.runId===f.opens()[0].runId).length,0)
+})
+
+test("a replacement parked on another tool keeps its own lease",async t=>{
+  const f=fixture(t,{compact:false})
+  f.http=true
+  await f.result()
+  f.parkSuccessor=true
+  f.messages.push({role:"user",content:"also verify"})
+  await f.result()
+  assert.deepEqual(f.ops.filter(o=>o.op==="close").map(o=>o.runId),[f.opens()[0].runId])
+  assert.equal(f.logs.at(-1).superseded_run_released,true)
+  assert.ok(!(await f.ask()).error)
+  assert.equal(f.opens().length,2)
+  assert.equal(f.logs.at(-1).run_resumed,true)
+})

@@ -323,9 +323,11 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
       }
       if (!toolCalls) request.saveSession?.(text)
       const metadata = hint()
-      diagnostics?.complete()
-      return Response.json({ ...base, ...metadata, ...result, object: "chat.completion", choices: [{ index: 0,
+      const response = Response.json({ ...base, ...metadata, ...result, object: "chat.completion", choices: [{ index: 0,
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] }, { headers: headers() })
+      request.retireSuperseded?.(!!toolCalls)
+      diagnostics?.complete()
+      return response
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
   let first
@@ -371,10 +373,11 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
         const metadata = hint()
         ended = true
         detach()
-        diagnostics?.complete()
         controller.enqueue(sse({ ...chunk({}, finishReason), ...metadata, ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
+        request.retireSuperseded?.(finishReason === "tool_calls")
+        diagnostics?.complete()
       } catch (error) {
         if (ended) return
         ended = true

@@ -92,6 +92,18 @@ export function createContinuations({ now = () => performance.now(), schedule = 
       if (now() >= entry.expires) return remove(id, entry, "expired")
       return remove(id, entry, entry.fingerprint === fingerprint ? "claimed" : "mismatch")
     },
+    // Observing a follow-up is not a claim. Keep the old tool live until
+    // its exact successor finishes. Concurrent claims and reuse of an ID
+    // invalidate this ticket even when the replacement has the same digest.
+    replacement(id, fingerprint) {
+      const entry = parked.get(id)
+      if (!entry || entry.fingerprint !== fingerprint || entry.state.checkpoint) return
+      return () => {
+        if (parked.get(id) !== entry) return false
+        remove(id, entry, "superseded")
+        return true
+      }
+    },
     releaseCheckpoint(id, fingerprint, runId) {
       const entry = parked.get(id)
       if (entry?.fingerprint !== fingerprint || entry.state.runId !== runId) return

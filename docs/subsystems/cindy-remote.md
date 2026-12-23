@@ -195,3 +195,14 @@ It preserves each call ID across all turns, including parallel tool groups.
 Duplicate IDs, different bytes and unrecognized layouts keep the original
 messages. The gateway never infers ownership from a user-supplied label.
 See the [Pi adapter tests](../../integrations/pi-magpie/test/tool-images.test.mjs).
+
+## Retiring a replaced tool run
+
+A fresh Pi branch with a completed tool and a following user message
+can supersede one parked run. The [continuation store](../../integrations/cindy-remote/src/continuations.js)
+matches the scoped call and prefix digest and checks the original entry
+again at completion. A successful final reply or a newly parked tool
+releases the old heartbeat and reload hold and closes its run. A failed,
+cancelled, unscoped or edited branch cannot retire a run. A checkpoint
+claim retains its existing close protocol. Diagnostics use
+superseded_run_released on the successor and superseded on long holds.
