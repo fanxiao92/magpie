@@ -206,3 +206,14 @@ releases the old heartbeat and reload hold and closes its run. A failed,
 cancelled, unscoped or edited branch cannot retire a run. A checkpoint
 claim retains its existing close protocol. Diagnostics use
 superseded_run_released on the successor and superseded on long holds.
+
+## Large payloads
+
+[Indexed uploads](../../integrations/cindy-remote/src/chunk-upload.js)
+start with two in flight. Leases share at most four per client and peer.
+A receipt slower than ten seconds halves the window. The preferred size
+is 64 KiB, or 80 KiB above 256 KiB compressed, subject to the advertised
+limit and 128-part ceiling. The first failure or cancellation stops new
+chunks. Outstanding calls drain before returning. Only a fully acknowledged
+payload can be referenced by open, send or reply. Use upload_wall_ms for
+elapsed upload time since concurrent RPC durations overlap.

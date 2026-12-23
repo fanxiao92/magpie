@@ -67,3 +67,43 @@ test("large inline image travels through acknowledged compressed chunks with no 
     caps:{agents:[{kind:"pi",available:true}],localApplication:true,virtualWorkspace:true,uploadChunkBytes:65536}})){}
   assert.ok(sent)
 })
+
+for (const reject of [false,true]) test("Cindy waits for every indexed chunk before sending, rejection="+reject,async()=>{
+  const prompt=randomBytes(540000).toString("base64")
+  let first, timer, sends=0, started=false, callId, overlap=false
+  const parts=[]
+  const connection={async invoke(_, [op]){
+    if (op.op==="upload") {
+      parts[op.index]=Buffer.from(op.data,"base64")
+      if (!op.index) return new Promise(resolve=>{
+        first=resolve
+        timer=setTimeout(()=>{first=undefined;resolve({})},300)
+      })
+      if (op.index===1) {
+        if(first) {overlap=true;clearTimeout(timer);first({});first=undefined}
+        if(reject)return {ok:false}
+      }
+      return {}
+    }
+    if(op.method==="send") {
+      sends++
+      assert.equal(first,undefined)
+      assert.equal(op.payload.chunks,parts.length)
+      assert.equal(JSON.parse(gunzipSync(Buffer.concat(parts)))[0].content[0].text,prompt)
+      callId=op.callId
+    }
+    if(op.op!=="poll")return {}
+    const {runId,cursor}=op.runs[0]
+    const frames=started?[{t:"result",callId,ok:true},{t:"event",event:{type:"done",data:{result:"ok"}}}]:[{t:"started",handle:{}}]
+    started=true
+    const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
+    return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+  }}
+  const run=async()=>{for await(const _ of askCindyShare(connection,{model:"test",providerId:"p",prompt,
+    caps:{agents:[{kind:"pi",available:true}],localApplication:true,virtualWorkspace:true,uploadChunkBytes:524288}})){}}
+  if(reject) await assert.rejects(run)
+  else await run()
+  assert.equal(overlap,true)
+  assert.equal(sends,reject?0:1)
+  if(!reject)assert.ok(parts.length<=7)
+})

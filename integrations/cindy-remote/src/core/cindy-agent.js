@@ -1,3 +1,4 @@
+import { chunkSize, uploadChunks } from "../chunk-upload.js";
 import { userMessage, toolContent } from "../images.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gzip } from "node:zlib";
@@ -11,21 +12,20 @@ import { boundedOnAbort } from "../turn-deadline.js";
 const compress = promisify(gzip);
 
 // Mirror Cindy runClient: send a reference only after all gzip chunks are acknowledged.
-async function preparePayload(json, caps, invoke, signal, diagnostics) {
+async function preparePayload(json, caps, invoke, signal, diagnostics, connection) {
   const text = JSON.stringify(json);
   if (Buffer.byteLength(text) <= 64 * 1024) return { json };
   signal?.throwIfAborted();
   const data = await compress(text);
   if (data.length > (caps.maxPayloadBytes ?? 64 * 1024 * 1024)) throw diagnosticError("payload_too_large");
-  const size = Math.min(caps.uploadChunkBytes ?? 524288, 524288, Math.max(65536, Math.ceil(data.length / 128)));
+  const size = chunkSize(data.length, caps.uploadChunkBytes);
   const chunks = Math.ceil(data.length / size);
   if (!Number.isSafeInteger(size) || size < 1 || chunks > 128) throw diagnosticError("payload_too_large");
   const uploadId = randomUUID();
   diagnostics?.mark({ upload_bytes: data.length, upload_chunks: chunks });
-  for (let index = 0; index < chunks; index++) {
-    signal?.throwIfAborted();
-    await invoke({ op: "upload", uploadId, index, data: data.subarray(index * size, (index + 1) * size).toString("base64") });
-  }
+  await uploadChunks(connection, chunks, index => invoke({
+    op: "upload", uploadId, index, data: data.subarray(index * size, (index + 1) * size).toString("base64"),
+  }), signal, diagnostics);
   signal?.throwIfAborted();
   return { uploadId, chunks, bytes: data.length };
 }
@@ -163,7 +163,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   };
   const invoke = async operation => {
     if (operation.payload?.json && (operation.op === "open" || operation.op === "reply")) {
-      operation.payload = await preparePayload(operation.payload.json, caps, dispatch, signal, diagnostics);
+      operation.payload = await preparePayload(operation.payload.json, caps, dispatch, signal, diagnostics, connection);
     }
     if (operation.op === "open" && openGate) {
       if (recovery) recovery.openBlocked = true;
@@ -178,7 +178,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   // even if only the ACK was lost, reuse the identical upload reference or
   // inline payload on the original peer. Never retry approval, open or send.
   const replyToTool = async (requestId, rpcId, result, row) => {
-    const payload = await preparePayload(mcpResult(rpcId, result, row), caps, dispatch, signal, diagnostics);
+    const payload = await preparePayload(mcpResult(rpcId, result, row), caps, dispatch, signal, diagnostics, connection);
     const operation = { op: "reply", runId, requestId, payload };
     const ack = agentKind !== "pi" || !connection.reconnect || !recovery?.deliverResult
       ? await dispatch(operation)
@@ -375,7 +375,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             }
             const sendPayload = await preparePayload([
                 userMessage(prompt, imageRows), { toolsDisabled: tools.length === 0 },
-              ], caps, dispatch, signal, diagnostics);
+              ], caps, dispatch, signal, diagnostics, connection);
             diagnostics?.deadline?.check();
             signal?.throwIfAborted();
             sent = true;
