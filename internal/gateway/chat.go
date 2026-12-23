@@ -689,6 +689,19 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 				plain = false
 				content = append(content, chatImage(p))
 			case ToolResult:
+				// The private Cindy adapter can answer a pending MCP call
+				// with image blocks. Another user turn would orphan that call.
+				if r.signer == "cindy-remote" && len(p.Images) > 0 {
+					blocks := make([]map[string]any, 0, 1+len(p.Images))
+					if p.Text != "" {
+						blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
+					}
+					for _, im := range p.Images {
+						blocks = append(blocks, chatImage(im))
+					}
+					tools = append(tools, map[string]any{"role": "tool", "tool_call_id": provider.BoundCallID(p.CallID), "content": blocks})
+					continue
+				}
 				out := p.Text
 				if n := len(p.Images); n > 0 {
 					note := fmt.Sprintf("[The tool returned %d images; they follow in the next message.]", n)
