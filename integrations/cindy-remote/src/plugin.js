@@ -1,4 +1,6 @@
 import { createBackend } from "./backend.js"
+import { untilCancelled } from "./recovery.js"
+import { turnDeadline } from "./turn-deadline.js"
 import { parseChat, chatResponse, errorResponse } from "./chat.js"
 import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
 
@@ -18,9 +20,19 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
       throw clientError("Sign in to Cindy Remote in Magpie first", 401, "not_signed_in")
     }
     const key = keyOf(auth.metadata)
-    if (!backends.has(key)) backends.set(key, make(auth.metadata, settings))
-    try { return await backends.get(key) }
-    catch (error) { backends.delete(key); throw error }
+    if (!backends.has(key)) {
+      // Initialization belongs to all waiters. A single cancelled request
+      // cannot evict it, and a hung initializer cannot poison the cache.
+      const guard = turnDeadline(undefined, deps.deadlines)
+      const pending = untilCancelled(async () => {
+        const backend = await make(auth.metadata, settings)
+        if (guard.signal.aborted) { backend.close?.(); guard.signal.throwIfAborted() }
+        return backend
+      }, guard.signal).finally(guard.finish)
+      backends.set(key, pending)
+      pending.catch(() => { if (backends.get(key) === pending) backends.delete(key) })
+    }
+    return backends.get(key)
   }
   async function catalog(backend, force, signal, diagnostics, wanted) {
     signal?.throwIfAborted()
@@ -102,19 +114,22 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
                 announced = true
                 try { console.error('[cindy-remote] {"schema":1,"event":"adapter_serving"}') } catch { /* Optional diagnostics. */ }
               }
-              diagnostic = createDiagnostics({ write: deps.diagnosticLog })
+              const client = init?.signal || (input instanceof Request ? input.signal : undefined)
+              const deadline = turnDeadline(client, deps.deadlines)
+              const { signal } = deadline
+              diagnostic = createDiagnostics({ write: deps.diagnosticLog, signal, deadline })
               diagnostic.stage("validation")
               let body
-              try { body = JSON.parse(typeof init?.body === "string" ? init.body : input instanceof Request ? await input.text() : "null") }
-              catch { throw clientError("Invalid JSON request", 400, "invalid_json") }
+              try { body = JSON.parse(typeof init?.body === "string" ? init.body : input instanceof Request ? await untilCancelled(() => input.text(), signal) : "null") }
+              catch { signal.throwIfAborted(); throw clientError("Invalid JSON request", 400, "invalid_json") }
               const inputChat = parseChat(body)
               diagnostic.stage("authorization")
-              const backend = await backendOf(await getAuth())
-              const signal = init?.signal || (input instanceof Request ? input.signal : undefined)
-              diagnostic.signal(signal)
+              const auth = await untilCancelled(() => getAuth(), signal)
+              const backend = await untilCancelled(() => backendOf(auth), signal)
               diagnostic.stage("catalog_lookup")
               const wanted = row => row.id === body.model || row.legacyId === body.model
               const route = (await catalog(backend, false, signal, diagnostic, wanted)).find(wanted)
+              deadline.check()
               if (!route) throw Object.assign(diagnosticError("model_unavailable"), { status: 404 })
               const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
               const session = headers.get("x-magpie-session")
@@ -128,8 +143,14 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
     provider: { id: PROVIDER,
       async models(_provider, { auth, signal, refresh } = {}) {
         if (!auth) return {}
-        const backend = await backendOf(auth)
-        const rows = await catalog(backend, !!refresh, signal)
+        const guard = turnDeadline(signal, deps.deadlines)
+        let rows
+        try {
+          const backend = await untilCancelled(() => backendOf(auth), guard.signal)
+          guard.stage("catalog_lookup")
+          rows = await catalog(backend, !!refresh, guard.signal)
+          guard.check()
+        } finally { guard.finish() }
         return Object.fromEntries(rows.map(row => [row.id, { id: row.id, name: row.name,
           api: { id: row.id, npm: "@ai-sdk/openai-compatible", url: "https://cindy-remote.invalid/v1" },
           limit: { context: row.context, output: row.output }, tool_call: true, reasoning: !!row.efforts?.length,

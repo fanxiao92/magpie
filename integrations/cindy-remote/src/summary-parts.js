@@ -79,5 +79,6 @@ export async function* runSummaryParts(plan, request, run, reauthorize, recovery
     }
     previous = await readCheckpoint(events)
     if (!previous.trim()) throw diagnosticError("missing_completion")
+    diagnostics?.deadline?.checkpoint()
   }
 }

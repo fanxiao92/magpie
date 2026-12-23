@@ -101,7 +101,7 @@ function handoffReporter(write, diagnostic_id, started_at_ms) {
   }
 }
 
-export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal } = {}) {
+export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal, deadline } = {}) {
   const diagnostic_id = "cr_" + randomUUID(), began = now(), started_at_ms = wallNow()
   // A retry may reconnect without sending. Count distinct outer attempts
   // that reached send, excluding an explicit not-in-flight receipt. Summary
@@ -113,6 +113,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   const elapsed = () => Math.max(0, Math.round(now() - began))
   let state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }
   const snapshot = () => ({ schema: 1, diagnostic_id, started_at_ms, stage, elapsed_ms: elapsed(),
+    ...(deadline && { first_content_budget_ms: deadline.firstBudget }),
     stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones,
     ...(state.poll_batch_reasons ? { poll_batch_reasons: { ...state.poll_batch_reasons } } : {}),
     stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },
@@ -123,7 +124,9 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   let streamStarted = false
   const finish = (event, error, aborted = false) => {
     if (finished) return finished
+    deadline?.finish()
     finished = { ...snapshot(), event, ...(event === "failure" ? classifyFailure(error, aborted || activeSignal?.aborted) : {}) }
+    if (deadline?.expired) Object.assign(finished, deadline.expired, { reason: "timeout", event: "failure" })
     // Explain pressure on the actual fresh send, never turn an opaque
     // provider error into a confirmed overflow or a retriable response.
     const { rebuild_estimate: used, rebuild_limit: limit } = finished
@@ -146,6 +149,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   emit({ schema: 1, diagnostic_id, started_at_ms, event: "start", stage, replayed: false })
   return {
     id: diagnostic_id,
+    deadline,
     get handoffEnd() { return handoffReporter(write, diagnostic_id, started_at_ms) },
     remoteRun(id) {
       if (finished) return
@@ -207,6 +211,8 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       if (finished) return
       const next = stages.has(value) ? value : "unknown"
       if (next === stage) return
+      deadline?.stage(next)
+      if (deadline?.expired) return
       const at = now()
       stageTotals[stage] = (stageTotals[stage] || 0) + Math.max(0, Math.round(at - stageAt))
       stage = next; stageAt = at

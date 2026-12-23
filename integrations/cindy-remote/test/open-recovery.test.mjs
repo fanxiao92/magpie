@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
 import { createDiagnostics } from "../src/diagnostics.js"
+import { turnDeadline } from "../src/turn-deadline.js"
 
 const secret = "private-fixture-value"
 const fault = fields => Object.assign(new Error(secret), fields)
@@ -49,8 +50,10 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
   }}
   const [route] = await backend.catalog()
   const messages = [{role:"user",content:secret}]
-  async function ask(options = {}, signal = ctl.signal) {
-    const d = createDiagnostics({write:line => logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  async function ask(options = {}, signal = ctl.signal, limits) {
+    const deadline = limits && turnDeadline(signal, limits)
+    if (deadline) signal = deadline.signal
+    const d = createDiagnostics({deadline,write:line => logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
     const response = await chatResponse({model:route.id,messages,...options},route,backend,signal,d,"session")
     const text = await response.text()
     assert.doesNotMatch(text + JSON.stringify(logs), /private-fixture-value/)
@@ -60,6 +63,33 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
 }
 
 const firstOpenFails = (name,n) => name === "open" && n === 1 && fault()
+for (const phase of ["open","send","poll"]) test("stalled "+phase+" releases the gate and never replays",async t=>{
+  let sent = false
+  const f = await fixture(t,{fail: (name,n) => {
+    if (name === "send") sent = true
+    if (n === 1 && name === phase && (phase !== "poll" || sent)) return new Promise(()=>{})
+  }})
+  const result = await f.ask({stream:true},undefined,{opening:120,sending:120,first_content:450})
+  assert.equal(result.status,409)
+  const last = f.logs.at(-1)
+  assert.equal(last.reason,"timeout")
+  assert.equal(last.deadline_kind,phase === "open" ? "opening" : phase === "send" ? "sending" : "first_content")
+  assert.equal(f.opens.length,1)
+  assert.equal(f.sends.length,phase === "open" ? 0 : 1)
+  assert.equal(f.calls.filter(x=>x==="close").length,1)
+  assert.equal(f.calls.filter(x=>x==="abort").length,1)
+  assert.equal(f.waits.length,0)
+  assert.equal((await f.ask()).status,200)
+})
+
+test("a lost close receipt cannot pin a cancelled open",async t=>{
+  const f=await fixture(t,{fail: name => ["open","close"].includes(name) ? new Promise(()=>{}) : undefined})
+  const result=await f.ask({},undefined,{opening:100})
+  assert.equal(result.status,409)
+  assert.equal(f.logs.at(-1).reason,"timeout")
+  assert.equal(f.calls.filter(x=>x==="close").length,1)
+  assert.equal(f.sends.length,0)
+})
 for (const stream of [false,true]) {
   test("one unacknowledged Pi open is cleaned up before retry and sends once, stream=" + stream,async t => {
     const f = await fixture(t,{fail:firstOpenFails,jitter:stream ? 1 : 0})

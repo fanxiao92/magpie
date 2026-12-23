@@ -143,3 +143,24 @@ The [remote event reader](../../integrations/cindy-remote/src/core/cindy-agent.j
 ## Detecting failed streams
 
 [Chat](../../integrations/cindy-remote/src/chat.js) marks the opening of a successful SSE response separately from its terminal outcome. [Diagnostics](../../integrations/cindy-remote/src/diagnostics.js) record one stream outcome, including cancellation. A late error still ends the stream without a success frame or replay. The [offline health command](../../integrations/cindy-remote/scripts/stream-health.mjs) counts usage rows in a half-open time interval, matching the response ID to the final diagnostic. A gateway error or failure diagnostic wins over HTTP 200. A clean 200 without terminal evidence remains unconfirmed. Only aggregate counts and known reasons leave the reader. See [health tests](../../integrations/cindy-remote/test/stream-health.test.mjs).
+
+## Request deadlines and cancellation
+
+The [request clock](../../integrations/cindy-remote/src/turn-deadline.js) starts
+before validation. Provider listing also bounds backend creation and discovery.
+One request may join a shared load, leave independently, and release the
+discovery lease when the last waiter leaves. A late connection is closed.
+Cancellation during a remote RPC releases its open slot and requests a scoped
+abort and close. A close has up to 750 ms after cancellation to acknowledge a
+checkpoint. A missing close receipt never authorizes replay. The HTTP iterator
+allows up to one second of cooperative cleanup.
+
+The first visible text or validated client tool call ends the initial 150 s
+budget. A retry does not renew it. Internal Pi summary runs can renew it only
+after a complete nonempty checkpoint. Status, hidden thinking, whitespace and
+headers do not qualify. An expired request before chat execution returns 504.
+A started turn uses 409 or a terminal stream error if headers were sent.
+Diagnostics distinguish client cancellation from deadline expiry and record
+the budget, stage totals and timer lag without payloads. These limits depend
+on local scheduling. A suspended event loop cannot execute a timer until it
+runs again. See [deadline tests](../../integrations/cindy-remote/test/turn-deadline.test.mjs).

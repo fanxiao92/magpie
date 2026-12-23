@@ -6,6 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError, clientError } from "../diagnostics.js";
 import { createPollRecovery, describeOpenFailure, validGroupSwitchToken } from "../recovery.js";
+import { boundedOnAbort } from "../turn-deadline.js";
 
 const compress = promisify(gzip);
 
@@ -128,6 +129,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   // bounded startup/long-poll budget without replaying an ambiguous request.
   let cleaning = false;
   const dispatch = async operation => {
+    const cleanup = operation.op === "close" || operation.method === "abort";
+    if (!cleanup) {
+      diagnostics?.deadline?.check();
+      signal?.throwIfAborted();
+    }
     if (operation.op === "open") {
       // A failed upload is not a dispatched open. Once invoked, even a
       // timed-out open may need cleanup.
@@ -137,7 +143,14 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     const timeout = operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000;
     const began = Date.now();
     let ok = false;
-    try { const result = await connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout); ok = true; return result; }
+    try {
+      const pending = connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout);
+      // Release the open gate even when an RPC ignores cancellation. Give
+      // close a short chance to acknowledge a checkpoint before releasing.
+      const result = await boundedOnAbort(pending, signal, cleanup ? 750 : 0);
+      ok = true;
+      return result;
+    }
     catch (error) {
       // Opening also includes local encoding and possible chunk uploads.
       // Only a failure of the actual open RPC can authorize an open retry.
@@ -359,6 +372,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             const sendPayload = await preparePayload([
                 userMessage(prompt, imageRows), { toolsDisabled: tools.length === 0 },
               ], caps, dispatch, signal, diagnostics);
+            diagnostics?.deadline?.check();
+            signal?.throwIfAborted();
             sent = true;
             if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");

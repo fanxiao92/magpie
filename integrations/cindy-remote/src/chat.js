@@ -7,6 +7,7 @@ import { thinkingForModel } from "./catalog.js"
 import { applySummaryPolicy } from "./summary.js"
 import { clientError, createDiagnostics, diagnosticError, publicError } from "./diagnostics.js"
 import { recoveryEvents } from "./recovery.js"
+import { boundedOnAbort } from "./turn-deadline.js"
 
 export { renderHistory }
 
@@ -71,7 +72,9 @@ export function readChat(body, capture) {
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable", "context_length_exceeded"].includes(error?.code) ? error.code : undefined
-  const message = publicError(error) ? error.message : started
+  const message = record?.deadline_kind ? (record.deadline_kind === "first_content"
+    ? "Timed out waiting for the first visible Cindy reply. Check the turn before continuing."
+    : "Cindy Remote timed out during " + record.deadline_kind + ".") : publicError(error) ? error.message : started
     ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
     : "Cannot reach the authorized Cindy remote share"
   const openDetail = record?.open_failure_detail ? " open_detail=" + record.open_failure_detail : ""
@@ -86,6 +89,10 @@ function errorBody(error, started, diagnostics) {
 }
 
 export function errorResponse(error, started = false, diagnostics) {
+  if (diagnostics?.deadline?.expired) {
+    const body = errorBody(error, started, diagnostics)
+    return Response.json({ error: body }, { status: started ? 409 : 504 })
+  }
   const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502
   return Response.json({ error: errorBody(error, started, diagnostics) }, { status })
 }
@@ -125,7 +132,10 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
   const messages = new Map()
   let outputBytes = 0
   const content = value => {
-    if (value) diagnostics?.milestone("first_content_ms")
+    if (value.trim()) {
+      diagnostics?.deadline?.content()
+      diagnostics?.milestone("first_content_ms")
+    }
     outputBytes += Buffer.byteLength(value)
     diagnostics?.mark({ output_bytes: outputBytes })
     return { content: value }
@@ -196,10 +206,11 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
       if (!event.standaloneText && !known) active = key
       if (delta) yield content(delta)
     } else if (event.type === "client-tool-call") {
-      diagnostics?.milestone("first_content_ms")
       const call = event.data
       if (!tools.some(tool => tool.name === call?.name) || !object(call.arguments) || typeof call.id !== "string" || !call.id) throw new Error("Invalid remote client tool call")
       if (request.handoff && ctx?.tokens === undefined) await estimateHandoff(request, text, call, diagnostics)
+      diagnostics?.deadline?.content()
+      diagnostics?.milestone("first_content_ms")
       event.park?.(text)
       diagnostics?.mark({ tool_handoff: true })
       yield { tool_calls: [{ index: 0, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
@@ -261,6 +272,8 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   const ctl = new AbortController()
   const activeSignal = signal ? AbortSignal.any([signal, ctl.signal]) : ctl.signal
   diagnostics?.signal(activeSignal)
+  diagnostics?.deadline?.stage("waiting_completion")
+  activeSignal.throwIfAborted()
   diagnostics?.route(route)
   diagnostics?.mark({ prompt_bytes: Buffer.byteLength(parsed.prompt), instruction_bytes: Buffer.byteLength(parsed.instructions),
     tool_count: parsed.tools?.length || 0, message_count: body.messages.length })
@@ -281,10 +294,24 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
       ...(request.rebuildTokens ? {cindy_rebuild_tokens:request.rebuildTokens} : {}) }
   }
   const headers = () => request.rebuildTokens ? { "X-Cindy-Rebuild-Tokens": String(request.rebuildTokens) } : {}
+  const iterator = completionDeltas(events, request.tools, diagnostics, result, request, route.agentKind, onReply)[Symbol.asyncIterator]()
+  async function next() {
+    try {
+      const step = await boundedOnAbort(iterator.next(), activeSignal)
+      diagnostics?.deadline?.check()
+      activeSignal.throwIfAborted()
+      return step
+    } catch (error) {
+      if (activeSignal.aborted) void iterator.return().catch(() => {})
+      throw error
+    }
+  }
   if (!body.stream) {
     let text = "", toolCalls
     try {
-      for await (const delta of completionDeltas(events, request.tools, diagnostics, result, request, route.agentKind, onReply)) {
+      for (;;) {
+        const { value: delta, done } = await next()
+        if (done) break
         text += delta.content || ""
         if (delta.tool_calls) toolCalls = delta.tool_calls.map(({ index, ...call }) => call)
       }
@@ -295,15 +322,34 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
         message: { role: "assistant", content: text || (toolCalls ? null : ""), ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls ? "tool_calls" : "stop" }] }, { headers: headers() })
     } catch (error) { return errorResponse(error, true, diagnostics) }
   }
-  const iterator = completionDeltas(events, request.tools, diagnostics, result, request, route.agentKind, onReply)[Symbol.asyncIterator]()
   let first
-  try { first = await iterator.next() }
+  try { first = await next() }
   catch (error) { return errorResponse(error, true, diagnostics) }
   let step = first, initial = true, ended = false, finishReason = "stop"
   let answer = ""
   const sse = value => encoder.encode("data: " + JSON.stringify(value) + "\n\n")
   const chunk = (delta, finish_reason = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })
+  let streamController
+  const abandon = () => {
+    if (ended) return
+    ended = true
+    if (diagnostics?.deadline?.expired) {
+      streamController.enqueue(sse({ error: { ...errorBody(activeSignal.reason, true, diagnostics), type: "server_error" } }))
+      streamController.close()
+    } else {
+      diagnostics?.fail(activeSignal.reason)
+      streamController.error(activeSignal.reason)
+    }
+    void iterator.return().catch(() => {})
+  }
+  const detach = () => signal?.removeEventListener("abort", abandon)
   const stream = new ReadableStream({
+    start(controller) {
+      streamController = controller
+      // A reader may stop pulling without ever calling reader.cancel().
+      signal?.addEventListener("abort", abandon, { once: true })
+      if (signal?.aborted) abandon()
+    },
     async pull(controller) {
       if (ended) return
       try {
@@ -312,23 +358,32 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
           if (request.sessionKey && step.value.content) answer += step.value.content
           if (step.value.tool_calls) finishReason = "tool_calls"
           controller.enqueue(sse(chunk(step.value)))
-          step = await iterator.next()
+          step = await next()
           return
         }
-        ended = true
         if (finishReason === "stop") request.saveSession?.(answer)
         const metadata = hint()
+        ended = true
+        detach()
         diagnostics?.complete()
         controller.enqueue(sse({ ...chunk({}, finishReason), ...metadata, ...result }))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
       } catch (error) {
+        if (ended) return
         ended = true
+        detach()
         controller.enqueue(sse({ error: { ...errorBody(error, true, diagnostics), type: "server_error" } }))
         controller.close()
       }
     },
-    async cancel() { ended = true; diagnostics?.cancel(); ctl.abort(); await iterator.return?.() },
+    async cancel() {
+      ended = true
+      detach()
+      diagnostics?.cancel()
+      ctl.abort()
+      await boundedOnAbort(iterator.return(), activeSignal).catch(() => {})
+    },
   })
   diagnostics?.streamStarted?.()
   return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", ...headers() } })

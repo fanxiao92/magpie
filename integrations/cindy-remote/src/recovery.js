@@ -12,7 +12,7 @@ const maxRecoveryAttempts = retryDelaysMs.length + 1
 // comes only from the authenticated run's state, never from the HTTP body.
 export const validGroupSwitchToken = value => typeof value === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(value)
 
-function untilCancelled(operation, signal) {
+export function untilCancelled(operation, signal) {
   signal?.throwIfAborted()
   if (!signal) return Promise.resolve().then(operation)
   return new Promise((resolve, reject) => {

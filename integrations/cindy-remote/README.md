@@ -291,3 +291,16 @@ Only counters and known reason names are printed. Exit 1 flags failures behind H
 Check the selected model's `modalities.input` in either model directory. A route that lists `image` accepts Chat user and tool blocks containing an `image_url` object with an inline base64 PNG, JPEG, GIF or WebP data URL. Remote URLs and local paths are not fetched. Limits are 20 MiB per image, 24 MiB of decoded images and 32 images per request, with at most 512 blocks per native turn.
 
 The adapter sends the attachment bytes through Cindy Remote. A resumed native session receives just new images. The current client transcript must include earlier images if it needs to rebuild a branch. Checkpoints and diagnostics keep no image bytes. Refresh the model list in existing Pi terminals after upgrading.
+
+### Request timeouts in 0.1.45
+
+The adapter allows 20 seconds for authorization, 30 seconds each for catalog
+lookup and share connection, 90 seconds for opening a run, 60 seconds for
+startup and 30 seconds for a send. The first visible text or tool call has an
+overall 150-second limit including retries. Long replies can continue after
+that first output. Each validated intermediate Pi summary renews this limit.
+
+On timeout check the diagnostic stage, `deadline_kind`, `deadline_ms` and
+`deadline_lag_ms`. A large lag means the timer itself ran late. Check completed
+actions before continuing an interrupted turn. Cancelling a client requests
+remote cleanup. It cannot undo work the supplier already performed.

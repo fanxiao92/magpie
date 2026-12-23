@@ -1,5 +1,6 @@
 import { imageAllowance } from "./images.js"
 import { createOpenGate } from "./open-gate.js"
+import { untilCancelled } from "./recovery.js"
 import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
@@ -33,7 +34,17 @@ export async function createBackend(config, { directory, share, shareRegion, hol
 
 export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, list = receivedShares, connect = connectShare }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
-  const session = signal => list(account, null, { region, signal })
+  const session = signal => untilCancelled(() => list(account, null, { region, signal }), signal)
+  async function leaseFor(current, row, signal) {
+    signal?.throwIfAborted()
+    const pending = Promise.resolve(connect(account, current, row, { signal, shared: true }))
+    try { return await untilCancelled(() => pending, signal) }
+    catch (error) {
+      // A lease granted after the caller left still belongs to this request.
+      if (signal?.aborted) void pending.then(lease => lease.close()).catch(() => {})
+      throw error
+    }
+  }
   const cache = createMetadataCache(), parked = createContinuations({ holdReload }), sessions = createHistory()
   const checkpoints = createCheckpoints({directory:checkpointDir})
   const opens = createOpenGate()
@@ -55,13 +66,13 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       return run && !run.missing && !run.done
     } finally { lease.close() }
   }
-  const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async () => {
+  const discover = (current, row, signal, diagnostics, force = false) => cache.get(keyOf(row), async sharedSignal => {
     // This short-lived lease belongs to discovery, not its first waiter.
-    const link = await connect(account, current, row, { shared: true })
+    const link = await leaseFor(current, row, sharedSignal)
     try {
-      const [raw, catalog] = await Promise.all([
+      const [raw, catalog] = await untilCancelled(() => Promise.all([
         link.invoke(REMOTE_AGENT_CHANNEL, [{ op: "caps" }]), link.invoke("maker:provider:list", [])
-      ])
+      ]), sharedSignal)
       const caps = parseRemoteAgentCaps(raw)
       const rows = sharedModels(catalog, row, caps.agents.filter(a => a.available).map(a => a.kind))
       return { caps, rows }
@@ -90,7 +101,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
       if (!row) { revision++; checkpointGeneration++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
       diagnostics?.stage("share_connect")
-      const connection = await connect(account, current, row, { signal, shared: true })
+      const connection = await leaseFor(current, row, signal)
       let retained = false
       try {
         diagnostics?.stage("model_lookup")
@@ -110,7 +121,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           diagnostics?.stage("share_connect")
           signal?.throwIfAborted()
           diagnostics?.mark({ open_retry_peer_ready: false })
-          await connection.reconnect()
+          await untilCancelled(() => connection.reconnect(), signal)
           signal?.throwIfAborted()
           diagnostics?.mark({ open_retry_peer_ready: true })
           diagnostics?.stage("model_lookup")
@@ -180,8 +191,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               // Do not fork a live writer or retry an uncertain reply.
               recovery.resumed = true
               signal?.throwIfAborted()
-              const result = await connection.invoke(REMOTE_AGENT_CHANNEL,
-                [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}])
+              const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
+                [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
               if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
               signal?.throwIfAborted()
               recovery.resumed = false
