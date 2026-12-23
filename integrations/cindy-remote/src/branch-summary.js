@@ -91,6 +91,7 @@ export async function compactBranch(plan, summarize, reauthorize, recovery, sign
     const observer = diagnostics && {
       deadline:diagnostics.deadline,
       stage:stage=>diagnostics.stage(stage),
+      beginPoll:()=>diagnostics.beginPoll?.(),
       operation:(...args)=>diagnostics.operation(...args),
       event(){}, remoteError(){}, pollBatch(){},
       mark(fields) {

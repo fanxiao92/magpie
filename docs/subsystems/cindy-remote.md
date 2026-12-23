@@ -217,3 +217,27 @@ limit and 128-part ceiling. The first failure or cancellation stops new
 chunks. Outstanding calls drain before returning. Only a fully acknowledged
 payload can be referenced by open, send or reply. Use upload_wall_ms for
 elapsed upload time since concurrent RPC durations overlap.
+
+## Slow polls and scheduling in 0.1.47
+
+[Runtime sampling](../../integrations/cindy-remote/src/runtime-timing.js)
+uses a monotonic one-second timer for each active gateway turn. It stops
+at completion, failure or cancellation. The terminal row records the
+largest delay beyond the scheduled tick as `loop_lag_ms`. At poll return
+and at termination the sampler checks the pending tick too. A promise can
+resolve before an overdue timer gets CPU time.
+
+`slow_polls` counts polls lasting at least 15 seconds. `poll_max_lag_ms`
+and `poll_max_cpu_ms` cover the longest poll. `host_cpu_ms` and
+`host_rss_peak_mib` describe the plugin process during the request, including
+other work. RSS is a sampled peak. Unsupported counters are omitted.
+The measurements do not change timeouts or trigger retries.
+
+The [stream health report](../../integrations/cindy-remote/scripts/stream-health.mjs)
+counts one instrumented terminal per diagnostic ID in the request-start
+window, including failures lacking a usage response ID. The runtime count
+can therefore differ from the usage total. A delay of one second or more
+counts toward loop_delayed or delayed_deadlines. slow_poll_with_lag counts
+requests whose longest slow poll overlapped such a timer delay. This
+overlap warrants checking local scheduling before assigning a cause.
+See the [clock and RPC tests](../../integrations/cindy-remote/test/runtime-timing.test.mjs).

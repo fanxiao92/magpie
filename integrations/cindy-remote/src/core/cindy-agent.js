@@ -141,7 +141,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       diagnostics?.mark({ open_dispatched: true });
     }
     const timeout = operation.op === "open" ? 90_000 : operation.op === "poll" ? 60_000 : 30_000;
-    const began = Date.now();
+    const began = performance.now();
+    if (operation.op === "poll") diagnostics?.beginPoll?.();
     let ok = false;
     try {
       const pending = connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout);
@@ -159,7 +160,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       }
       throw error;
     }
-    finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, Date.now() - began, timeout, ok); }
+    finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, performance.now() - began, timeout, ok); }
   };
   const invoke = async operation => {
     if (operation.payload?.json && (operation.op === "open" || operation.op === "reply")) {

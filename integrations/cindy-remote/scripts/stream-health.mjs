@@ -28,6 +28,28 @@ function openRecoveryStats(records) {
   return {...stats, success_rate:decided ? stats.succeeded / decided : null}
 }
 
+const metric = value => Number.isSafeInteger(value) && value >= 0 ? value : 0
+function runtimeStats(rows) {
+  const stats = {requests:rows.size, loop_delayed:0, slow_poll_requests:0, slow_poll_with_lag:0,
+    delayed_deadlines:0, authorization_timeouts:0, superseded_runs:0, max_loop_lag_ms:0, max_poll_ms:0,
+    max_cpu_ms:0, peak_rss_mib:0}
+  for (const row of rows.values()) {
+    if (row.lag >= 1000) stats.loop_delayed++
+    if (row.slow) {
+      stats.slow_poll_requests++
+      if (row.pollLag >= 1000) stats.slow_poll_with_lag++
+    }
+    if (row.deadlineLag >= 1000) stats.delayed_deadlines++
+    if (row.authTimeout) stats.authorization_timeouts++
+    if (row.superseded) stats.superseded_runs++
+    stats.max_loop_lag_ms = Math.max(stats.max_loop_lag_ms,row.lag)
+    stats.max_poll_ms = Math.max(stats.max_poll_ms,row.pollMs)
+    stats.max_cpu_ms = Math.max(stats.max_cpu_ms,row.cpu)
+    stats.peak_rss_mib = Math.max(stats.peak_rss_mib,row.memory)
+  }
+  return stats
+}
+
 // The usage row owns the window and request count. Terminal diagnostics
 // supply outcomes. Never print error bodies, selectors or correlation keys.
 export async function streamHealth(usage, diagnostics, from, to) {
@@ -35,7 +57,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
   const out = { requests:0, succeeded:0, failed:0, cancelled:0, unconfirmed:0,
     http_200_failed:0, http_200_reasons:{}, malformed:0 }
   const rows = [], wanted = new Map(), reopens = new Map(), recovery = new Map()
-  const access = new Map(), holds = new Set()
+  const access = new Map(), holds = new Set(), timings = new Map()
   for await (const line of usage) {
     let row
     try { row = JSON.parse(line) } catch { out.malformed++; continue }
@@ -56,6 +78,14 @@ export async function streamHealth(usage, diagnostics, from, to) {
     if (d?.schema !== 1) continue
     if (Number.isSafeInteger(d.started_at_ms) && from <= d.started_at_ms && d.started_at_ms < to &&
         typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id)) {
+      if (["complete","failure"].includes(d.event) && Number.isSafeInteger(d.loop_lag_ms) &&
+          d.loop_lag_ms >= 0 && !timings.get(d.diagnostic_id)?.failed) {
+        timings.set(d.diagnostic_id, {failed:d.event === "failure", lag:d.loop_lag_ms,
+          slow:metric(d.slow_polls)>0, pollLag:metric(d.poll_max_lag_ms), pollMs:metric(d.rpc_totals?.poll?.max_ms),
+          cpu:metric(d.host_cpu_ms), memory:metric(d.host_rss_peak_mib), deadlineLag:metric(d.deadline_lag_ms),
+          authTimeout:d.event === "failure" && d.stage === "authorization" && d.reason === "timeout",
+          superseded:d.superseded_run_released === true})
+      }
       if (d.event === "handoff_end" && d.hold_failures > 0) holds.add(d.diagnostic_id)
       if (["complete","failure"].includes(d.event) &&
           (d.authorization_retries || d.authorization_step || d.followup_checkpoint_hit !== undefined ||
@@ -113,6 +143,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
     } else if (status === 200 && d?.event === "complete") out.succeeded++
     else out.unconfirmed++
   }
+  if (timings.size) out.runtime = runtimeStats(timings)
   if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
   if (access.size || holds.size) {
     const totals = {auth_retry:0,auth_recovered:0,auth_failed:0,pending:0,restored:0,compacted:0,blocked:0,handoffs_with_failed_holds:holds.size}

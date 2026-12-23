@@ -36,6 +36,8 @@ for (const key of ["getAuth", "make", "catalog"]) test("stuck " + key + " is bou
   assert.equal(end.deadline_kind,key === "catalog" ? "catalog_lookup" : "authorization")
   assert.equal(end.deadline_ms,45)
   assert.ok(end.deadline_lag_ms >= 0)
+  assert.ok(Number.isSafeInteger(end.loop_lag_ms) && end.loop_lag_ms >= 0)
+  assert.equal(end.slow_polls,0)
   assert.equal(end.model_send_attempts,0)
   assert.equal(end.replayed,false)
   assert.doesNotMatch(JSON.stringify(end)+await response.text(),/private-prompt/)

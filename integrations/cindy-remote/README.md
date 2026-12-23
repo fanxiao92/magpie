@@ -312,3 +312,19 @@ A temporary share-list failure can retry twice before the remote turn opens. Sta
 If a fresh Pi text branch still exceeds the safe threshold after exact repacking, up to eight extra tools-disabled summary calls may add latency and cost. The last exchange and new instructions stay verbatim. A summary failure stops the chain. Images, an oversized current exchange or too many segments still require client compaction. Use /compact before continuing if the client reports overflow.
 
 Look for authorization_step, authorization_retries, tool_result_pending, hold_failure_reason, followup_checkpoint_hit, branch_parts, branch_summary_sends and branch_input_tokens. The stream health report includes a branch_recovery section when these cases occur.
+
+### Authorization, tool results and slow polls in 0.1.47
+
+Share-list reads now have a per-attempt budget within the 20-second
+authorization limit. Check auth_credential_ms, auth_refresh_ms,
+auth_share_list_ms and auth_backoff_ms to see where time went.
+Pair with Pi Magpie 0.1.13 to retain the original tool call for images.
+A successful matching follow-up can release its superseded tool run.
+Large uploads use bounded parallel chunks and wait for every receipt.
+
+The stream health report adds a runtime section for instrumented turns.
+Compare slow_poll_requests (at least 15 seconds) with slow_poll_with_lag
+(the longest poll overlapped at least one second of timer delay). High
+loop_lag_ms can also occur outside polling. host_cpu_ms and
+host_rss_peak_mib include the entire plugin process. These signals help
+investigate a timeout without assuming the remote server caused it.

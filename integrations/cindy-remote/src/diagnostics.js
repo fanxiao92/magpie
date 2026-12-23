@@ -1,3 +1,4 @@
+import { runtimeTiming } from "./runtime-timing.js"
 import { safeOpenDetail } from "./open-failure.js"
 import { randomUUID, createHash } from "node:crypto"
 
@@ -105,7 +106,8 @@ function handoffReporter(write, diagnostic_id, started_at_ms) {
   }
 }
 
-export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal, deadline } = {}) {
+export function createDiagnostics({ write = line => console.error(line), now = () => performance.now(), wallNow = Date.now, signal, deadline, runtime } = {}) {
+  const timing = deadline || runtime ? runtimeTiming(now,runtime) : undefined
   const diagnostic_id = "cr_" + randomUUID(), began = now(), started_at_ms = wallNow()
   // A retry may reconnect without sending. Count distinct outer attempts
   // that reached send, excluding an explicit not-in-flight receipt. Summary
@@ -148,7 +150,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   const finish = (event, error, aborted = false) => {
     if (finished) return finished
     deadline?.finish()
-    finished = { ...snapshot(), event, ...(event === "failure" ? classifyFailure(error, aborted || activeSignal?.aborted) : {}) }
+    finished = { ...snapshot(), ...timing?.finish(), event, ...(event === "failure" ? classifyFailure(error, aborted || activeSignal?.aborted) : {}) }
     if (deadline?.expired) Object.assign(finished, deadline.expired, { reason: "timeout", event: "failure" })
     // Explain pressure on the actual fresh send, never turn an opaque
     // provider error into a confirmed overflow or a retriable response.
@@ -301,8 +303,10 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       state.event_count = (state.event_count || 0) + 1
       state.last_event = eventTypes.has(type) ? type : "other"
     },
+    beginPoll() { if (!finished) timing?.beginPoll() },
     operation(name, ms, timeout, ok) {
       if (finished) return
+      if (name === "poll") timing?.endPoll()
       const operation = operations.has(name) ? name : "other"
       const duration = Math.max(0, Math.round(ms))
       const total = rpcTotals[operation] ||= { count: 0, ms: 0, max_ms: 0, failures: 0 }
