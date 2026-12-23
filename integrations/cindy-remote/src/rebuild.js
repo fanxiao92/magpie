@@ -1,5 +1,6 @@
 import { fixedInput, rebuildThreshold } from "./rebuild-budget.js"
 import { planSummary } from "./summary-parts.js"
+import { planBranch } from "./branch-summary.js"
 import { clientError } from "./diagnostics.js"
 import { renderBranch } from "./branch-history.js"
 import { renderSummary } from "./summary.js"
@@ -48,6 +49,13 @@ export async function checkRebuild(route, request, continuation, diagnostics) {
     }
     diagnostics?.mark({rebuild_blocked:true})
     throw clientError(reason + "Use a larger context window for the Pi summary input.",400,"context_length_exceeded")
+  }
+  if (continuation && !request.branchPlan) {
+    const plan = planBranch(request,limit,count)
+    if (plan) {
+      request.branchPlan = plan
+      return
+    }
   }
   diagnostics?.mark({rebuild_blocked:true})
   throw clientError(reason + "Compact the conversation with /compact before rebuilding history.",400,"context_length_exceeded")

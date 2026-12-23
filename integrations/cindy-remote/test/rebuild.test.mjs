@@ -35,3 +35,37 @@ test("90% is an inclusive admission boundary, with instructions and no fabricate
     assert.equal(req.summaryPlan,undefined)
   }
 })
+
+test("516 messages at 333567 tokens preserve the latest result and user instruction",async()=>{
+  const {renderHistory}=await import("../src/rebuild-budget.js")
+  const {countTokens}=await import("gpt-tokenizer/encoding/o200k_base")
+  const transcript=[{role:"user",text:"initial task"}]
+  for (let i=0;i<257;i++) {
+    const id="id-"+i
+    const text=i===256?"latest actual result":Array.from({length:399},(_,j)=>" "+(100000+i*400+j)).join("")
+    transcript.push({role:"assistant",text:"",tool_calls:[{id,name:"read",arguments:{i}}]},
+      {role:"tool",tool_call_id:id,text})
+  }
+  transcript.push({role:"user",text:"keep this instruction"})
+  const padding=333567-countTokens(renderHistory(transcript))
+  assert.ok(padding>=0)
+  transcript[0].text+=" pad".repeat(padding)
+  const request={transcript,sessionKey:["local","child"],prompt:renderHistory(transcript)}
+  assert.equal(transcript.length,516)
+  assert.equal(countTokens(request.prompt),333567)
+  const marks={}
+  await checkRebuild({agentKind:"pi",context:272000},request,{}, {mark:x=>Object.assign(marks,x)})
+  assert.ok(marks.rebuild_estimate>=272000)
+  assert.equal(marks.rebuild_threshold,244800)
+  const plan=request.branchPlan
+  assert.equal(plan.length,2)
+  for(let i=0;i<plan.length;i++) {
+    const part=plan.prepare(i,i?"checkpoint":"")
+    assert.ok(countTokens(part)<244800)
+    assert.doesNotMatch(part,/latest actual result|keep this instruction/)
+  }
+  const result=plan.finish("summary")
+  assert.match(result.prompt,/latest actual result[\s\S]*keep this instruction/)
+  assert.equal(result.tokens,countTokens(result.prompt))
+  assert.ok(result.tokens<244800)
+})

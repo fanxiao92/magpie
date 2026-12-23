@@ -7,7 +7,7 @@ import { createDiagnostics } from "../src/diagnostics.js"
 import { chatResponse } from "../src/chat.js"
 
 async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firstContent = "first input") {
-  const wire = []
+  const wire = [], sendOptions = []
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
@@ -27,6 +27,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
       }
       if (op.op === "call" && op.method === "send") {
         wire.push(op.payload.json[0])
+        sendOptions.push(op.payload.json[1])
         sends.push(op.payload.json[0].content[0].text)
         onSend?.(sends.length)
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
@@ -56,7 +57,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
   const first = await ask("stable-id")
   assert.equal(first.content,"answer-1")
   messages.push(first,{role:"user",content:"second input"})
-  return {ask,opens,sends,messages,backend,route,wire}
+  return {ask,opens,sends,messages,backend,route,wire,sendOptions}
 }
 
 test("a completed native Pi session reopens with the same task identity and only the new user input",async t=>{
@@ -277,3 +278,65 @@ for (const scenario of ["restore","changed","different session","missing native"
     else assert.equal(f.opens.at(-1).options.resumeSessionId,undefined)
   })
 }
+
+function longBranch(model,stream=false) {
+  const messages=[{role:"user",content:"initial task"}]
+  for (let i=0;i<13;i++) {
+    const id="call-"+i
+    messages.push({role:"assistant",content:"progress",tool_calls:[{id,type:"function",function:{name:"read",arguments:JSON.stringify({i})}}]},
+      {role:"tool",tool_call_id:id,content:"output-"+i+" "+(i===12?"last result":Array.from({length:800},(_,j)=>" "+(j*71+i)).join(""))})
+  }
+  messages.push({role:"user",content:"first correction"},{role:"user",content:"must preserve latest request"})
+  return {model,messages,stream,tools:[{type:"function",function:{name:"read",parameters:{type:"object"}}}]}
+}
+
+for (const stream of [true,false]) test("over-limit tool branch summarizes only older records, stream="+stream,async t=>{
+  const f=await fixture(t,false,12000)
+  const logs=[]
+  const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const res=await chatResponse(longBranch(f.route.id,stream),f.route,f.backend,undefined,d,"branch")
+  const body=await res.text()
+  assert.equal(res.status,200,body.slice(0,300))
+  const end=logs.at(-1)
+  assert.equal(end.branch_compacted,true)
+  assert.ok(end.branch_parts>=2 && end.branch_parts<=8)
+  assert.equal(end.branch_summary_sends,end.branch_parts)
+  assert.ok(end.branch_input_tokens<10800)
+  assert.equal(end.replayed,false)
+  const hidden=f.sends.slice(1,-1)
+  assert.equal(hidden.length,end.branch_parts)
+  assert.ok(f.sendOptions.slice(1,-1).every(x=>x.toolsDisabled))
+  assert.equal(f.sendOptions.at(-1).toolsDisabled,false)
+  assert.equal(new Set(f.opens.map(o=>o.sessionId)).size,f.opens.length)
+  for (let i=0;i<hidden.length;i++) {
+    assert.ok(countTokens(hidden[i])+countTokens(f.opens[i+1].options.userPrompt)<10800)
+    assert.doesNotMatch(hidden[i],/must preserve latest|last result/)
+    if(i) assert.ok(hidden[i].includes("answer-"+(i+1)))
+  }
+  for(let i=0;i<12;i++)assert.equal(hidden.join("").split("output-"+i+" ").length,2)
+  const last=f.sends.at(-1)
+  assert.match(last,/last result[\s\S]*first correction[\s\S]*must preserve latest request/)
+  assert.doesNotMatch(last,/output-0 /)
+  assert.ok(last.includes("answer-"+(f.sends.length-1)))
+  assert.ok(body.includes("answer-"+f.sends.length))
+  assert.doesNotMatch(body,/answer-2|output-0/)
+  assert.doesNotMatch(JSON.stringify(logs),/answer-|output-|latest request/)
+})
+
+test("a failed private branch segment cannot replay work or leak its checkpoint",async t=>{
+  const f=await fixture(t,false,12000,n=>{if(n===3)throw Object.assign(Error("private"),{code:"ECONNRESET"})})
+  f.backend.recovery.wait=async()=>{throw Error("unexpected retry")}
+  const response=await chatResponse(longBranch(f.route.id,true),f.route,f.backend,undefined,undefined,"branch")
+  assert.equal(response.status,409)
+  assert.equal(f.sends.length,3)
+  assert.doesNotMatch(await response.text(),/private|answer-2|output-0/)
+})
+
+test("an oversized current tool result stays local even with a follow-up",async t=>{
+  const f=await fixture(t,false,12000)
+  const body=longBranch(f.route.id)
+  body.messages.at(-3).content=" huge".repeat(13000)
+  const response=await chatResponse(body,f.route,f.backend,undefined,undefined,"branch")
+  assert.equal(response.status,400)
+  assert.equal(f.sends.length,1)
+})

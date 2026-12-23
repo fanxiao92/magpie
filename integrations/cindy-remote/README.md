@@ -234,7 +234,7 @@ When a Pi tool handoff has no foreground receipt, the final JSON or SSE frame ca
 
 Successful chat responses also expose X-Cindy-Rebuild-Tokens when available; clients can fall back to the body after an early stream keepalive.
 
-Rebuild renders normalized chat records as JSON metadata and verbatim text with a collision-checked separator. Preserve complete tool pairs and Pi summaries. If the selected window is insufficient, request native client compaction without dropping older messages or replaying tools.
+Rebuild renders normalized chat records as JSON metadata and verbatim text with a collision-checked separator. Preserve complete tool pairs and Pi summaries. If the selected window is insufficient, the adapter tries bounded branch summarization when eligible. Otherwise use native client compaction.
 
 ### Diagnosing a failed rebuild
 
@@ -254,7 +254,7 @@ Pi's `/magpie usage` shows the remote and rebuild counts, their windows, the sig
 
 Pi's footer and the gateway's rebuild check can report different sizes. After /tree, the remote session may have continued down another branch or already compacted its own history. Restoring that tip would include different messages. A fresh run uses only the selected branch, its tool results and the system instructions.
 
-If a fresh Pi rebuild reaches 90% of the selected window, the gateway tries a shorter, reversible representation before sending anything. It keeps the original call IDs and arguments, pairs results by number and refers to identical blocks of tool output within this request. It counts the new prompt again. If whole blocks still reach the threshold, it also checks for identical spans in tool outputs with different prefixes or line endings. For example, a supervisor message following a tool result needs a fresh run. This message remains a separate user turn. All text outside the exact matches stays in place. If the new prompt still reaches the threshold, Pi handles compaction as usual. No automatic upgrade to a larger window occurs. The rebuild_estimate and rebuild_saved_tokens diagnostics are local estimates. The supplier can add its own context overhead.
+If a fresh Pi rebuild reaches 90% of the selected window, the gateway tries a shorter, reversible representation before sending anything. It keeps the original call IDs and arguments, pairs results by number and refers to identical blocks of tool output within this request. It counts the new prompt again. If whole blocks still reach the threshold, it also checks for identical spans in tool outputs with different prefixes or line endings. A supervisor message after a tool result remains a separate user turn, including when restoring a matching tool checkpoint. All text outside the exact matches stays in place. When the new prompt still reaches the threshold, the adapter checks whether older turns can be summarized safely. No automatic upgrade to a larger window occurs. The rebuild_estimate and rebuild_saved_tokens diagnostics are local estimates. The supplier can add its own context overhead.
 
 ### Pi summary settings
 
@@ -262,7 +262,7 @@ Cindy Remote recognizes Pi's standalone two-message summarization request by its
 
 If Pi's own summary input reaches the same threshold, the bridge also checks the serialized conversation inside the summary. The same handling covers the fixed Pi Magpie text-mode instruction. It can abbreviate tool labels and reuse exact tool output from that same text. Prior checkpoints, custom instructions and the requested summary format remain intact.
 
-If that still reaches the threshold, a recognized Pi compaction may use up to eight sequential model calls. Each call can add latency and cost. The bridge checks each full input again with at least 10% headroom, carries the last checkpoint into the next segment, and returns only the final checkpoint and its latest usage receipt. A failed segment stops the chain without replay. Oversized envelopes and histories requiring more parts still need a larger window. Ordinary chat and tool calls never trigger this extra work. Check summary_part and summary_parts in the diagnostics.
+If that still reaches the threshold, a recognized Pi compaction may use up to eight sequential model calls. Each call can add latency and cost. The bridge checks each full input again with at least 10% headroom, carries the last checkpoint into the next segment, and returns only the final checkpoint and its latest usage receipt. A failed segment stops the chain without replay. Oversized envelopes and histories requiring more parts still need a larger window. Ordinary in-budget chat and live tool replies skip this step. Check summary_part and summary_parts in the diagnostics.
 
 Optional plugin settings can be merged into the existing package options alongside the current profile and share.
 
@@ -304,3 +304,9 @@ On timeout check the diagnostic stage, `deadline_kind`, `deadline_ms` and
 `deadline_lag_ms`. A large lag means the timer itself ran late. Check completed
 actions before continuing an interrupted turn. Cancelling a client requests
 remote cleanup. It cannot undo work the supplier already performed.
+
+### Interrupted tools and branch recovery in 0.1.46
+
+A temporary share-list failure can retry twice before the remote turn opens. Status codes and retry counts appear in diagnostics. The adapter checks permission again before delivering a pending result. Keep the tool result in the current branch. When a matching compacted checkpoint survives, follow-up messages and outstanding results travel together without repeating the tool.
+
+If a fresh Pi text branch still exceeds the safe threshold after exact repacking, up to eight extra tools-disabled summary calls may add latency and cost. The last exchange and new instructions stay verbatim. A summary failure stops the chain. Images, an oversized current exchange or too many segments still require client compaction. Use /compact before continuing if the client reports overflow.

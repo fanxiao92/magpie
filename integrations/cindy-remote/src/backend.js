@@ -5,6 +5,7 @@ import { untilCancelled } from "./recovery.js"
 import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
+import { compactBranch } from "./branch-summary.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
 import { checkRebuild } from "./rebuild.js"
@@ -253,11 +254,27 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,
             signal, diagnostics, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
         }
+        const reauthorize = async () => {
+          diagnostics?.stage("authorization")
+          const live = await session(signal, diagnostics)
+          signal?.throwIfAborted()
+          if (!live.shares.some(item => matches(item) && keyOf(item) === keyOf(row))) throw diagnosticError("authorization_revoked")
+        }
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
+          if (!request.branchPlan) return
+          const summarize = (prompt, instructions, sessionId, observer) => askCindyShare(connection, {
+            providerId:row.providerId, model:route.model, agentKind:"pi", contextWindowBudget:selected.contextWindowBudget,
+            prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
+            recovery:{sessionId,pollRecovery:recovery.pollRecovery},
+          })
+          const result = await compactBranch(request.branchPlan,summarize,reauthorize,recovery,signal,diagnostics)
+          request.prompt = result.prompt
+          request.rebuildTokens = result.tokens
         }
         request.rebuildTokens = undefined
         request.summaryPlan = undefined
+        request.branchPlan = undefined
         request.saveSession = undefined
         if (binding) {
           try {
@@ -294,10 +311,6 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") +
               (request.tools?.length ? Buffer.byteLength(JSON.stringify(request.tools)) : 0) >= rebuildThreshold(selected.context))) await rebuild()
           if (request.summaryPlan) {
-            const reauthorize = async () => {
-              const live = await session(signal)
-              if (!live.shares.some(item => matches(item) && keyOf(item) === keyOf(row))) throw diagnosticError("authorization_revoked")
-            }
             yield* runSummaryParts(request.summaryPlan, request, run, reauthorize, recovery, signal, diagnostics)
           } else yield* run(request.prompt)
         }
