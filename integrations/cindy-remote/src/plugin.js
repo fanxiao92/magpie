@@ -125,8 +125,10 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               const inputChat = parseChat(body)
               if (inputChat.transcript.at(-1)?.role === "tool") diagnostic.mark({tool_result_pending:true})
               diagnostic.stage("authorization")
+              diagnostic.authPhase("credential")
               const auth = await untilCancelled(() => getAuth(), signal)
               const backend = await untilCancelled(() => backendOf(auth), signal)
+              diagnostic.authPhase()
               diagnostic.stage("catalog_lookup")
               const wanted = row => row.id === body.model || row.legacyId === body.model
               const route = (await catalog(backend, false, signal, diagnostic, wanted)).find(wanted)

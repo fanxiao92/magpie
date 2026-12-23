@@ -116,9 +116,28 @@ export function createDiagnostics({ write = line => console.error(line), now = (
   const history = [], rpc = [], meta = {}, stageTotals = {}, rpcTotals = {}, milestones = {}
   const elapsed = () => Math.max(0, Math.round(now() - began))
   let state = { open_dispatched: false, send_dispatched: false, terminal_seen: false }
+  const authTimes = {}
+  let phase, phaseAt
+  function authPhase(next) {
+    if (finished || (next && !["credential","refresh","share_list","backoff"].includes(next))) return
+    const at = now()
+    if (phase) {
+      const key = "auth_" + phase + "_ms"
+      authTimes[key] = (authTimes[key] || 0) + Math.max(0, Math.round(at - phaseAt))
+    }
+    if (!next) delete state.authorization_step
+    phase = next
+    phaseAt = at
+  }
+  function authSnapshot() {
+    if (!phase) return authTimes
+    const key = "auth_" + phase + "_ms"
+    return { ...authTimes, authorization_step:phase,
+      [key]:(authTimes[key] || 0) + Math.max(0, Math.round(now() - phaseAt)) }
+  }
   const snapshot = () => ({ schema: 1, diagnostic_id, started_at_ms, stage, elapsed_ms: elapsed(),
     ...(deadline && { first_content_budget_ms: deadline.firstBudget }),
-    stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones,
+    stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones, ...authSnapshot(),
     ...(state.poll_batch_reasons ? { poll_batch_reasons: { ...state.poll_batch_reasons } } : {}),
     stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },
     rpc_totals: Object.fromEntries(Object.entries(rpcTotals).map(([key, value]) => [key, { ...value }])),
@@ -189,6 +208,8 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
     },
+    authPhase,
+    get authorizationStep() { return phase },
     authRetry(error, ms) {
       if (finished || !Number.isSafeInteger(ms) || ms < 0 || ms > 5000) return
       meta.authorization_retries = (meta.authorization_retries || 0) + 1
@@ -242,7 +263,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           state[key] = value
           if (key === "open_acknowledged" && value && meta.recovery_mode === "open_retry") meta.open_retry_acknowledged = true
         }
-        else if (key === "authorization_step" && ["credential","share_list","share_session"].includes(value)) state[key] = value
+        else if (key === "authorization_step" && ["credential","refresh","share_list","share_session"].includes(value)) state[key] = value
         else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
         else if (key === "open_failure_detail") state[key] = safeOpenDetail(value)
         else if (key === "open_failure_kind") {

@@ -174,3 +174,15 @@ The [backend](../../integrations/cindy-remote/src/backend.js) matches a single c
 [Branch summarization](../../integrations/cindy-remote/src/branch-summary.js) runs only on a fresh scoped Pi text rebuild after exact packing fails. Each complete tool exchange stays together. The last exchange and all following user turns remain verbatim. For an ordinary follow-up, the previous turn remains verbatim. A trailing tool without a new user turn also retains the last user instruction. Images, oversized indivisible records and histories needing more than eight summaries fall back to the client's compaction flow. Each hidden call uses a fresh task, no tools, only quoted history and the preceding checkpoint. Each subsequent call rechecks the share. Check the actual token count again before every send, including the visible final reply. Failed or cancelled chains never restart automatically. Only the final run supplies visible usage and session history. The separate branch_summary_sends counter describes additional model calls and is independent of replay counts.
 
 The [health reader](../../integrations/cindy-remote/scripts/stream-health.mjs) groups authorization retries, pending results, restored follow-ups, failed holds and segmented branches by diagnostic start, including a 409 without a response ID. It emits only counts. See [share access tests](../../integrations/cindy-remote/test/share-access.test.mjs), [checkpoint tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs) and the [516-message regression](../../integrations/cindy-remote/test/rebuild.test.mjs).
+
+## Authorization time budget
+
+The 20-second authorization clock also covers account checks and backoff.
+Each same-region share listing GET, including its response body, has five
+seconds. Up to three reads plus the normal one- and three-second waits
+need 19 seconds. The outer deadline always wins. A slow credential lookup
+or a longer Retry-After can leave fewer attempts. No write or model send
+is retried by this policy. Windows helpers and encrypted file reads yield
+to the plugin event loop. The bridge rechecks the active account even on
+cache hits. Diagnostics separate credential, refresh, list and backoff
+time and retain the active step on expiry. See the [budget tests](../../integrations/cindy-remote/test/access-budget.test.mjs).

@@ -21,7 +21,7 @@ import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult 
 import { classifyFailure, clientError, diagnosticError } from "./diagnostics.js"
 
 export async function createBackend(config, { directory, share, shareRegion, holdReload }) {
-  const bridge = createCindySessionBridge(config)
+  const bridge = await createCindySessionBridge(config)
   try {
     const device = await loadCindyDevice(join(directory, "cindy-remote"))
     const account = createCindyAccount({ device: { ...device, name: "Magpie Cindy remote" }, sessionBridge: bridge,

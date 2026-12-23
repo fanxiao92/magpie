@@ -1,22 +1,32 @@
-import { readFileSync } from "node:fs";
-import { writeFile, rename, unlink } from "node:fs/promises";
+import { readFile, writeFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { createDecipheriv, createCipheriv, randomBytes, randomUUID, createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+
+// Never put the encrypted blob on the command line. Let other turns run
+// during registry access and while the Windows helper is starting.
+function run(file, args, { timeout, input }) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, { timeout, windowsHide: true, encoding: "utf8" },
+      (error, output) => error ? reject(new Error("Windows profile helper failed")) : resolve(output));
+    child.stdin.on("error", reject);
+    child.stdin.end(input);
+  });
+}
 
 const records = new Set(["cindy_auth_session_v1", "cindy_auth_accounts_v1", "cindy_auth_account_logout_tombstones_v1", "cindy_auth_refresh_token"]);
 
-export function windowsCindyDeviceId(profile) {
+export async function windowsCindyDeviceId(profile) {
   if (process.platform !== "win32") throw new Error("Cindy session sharing currently requires Windows");
   if (process.env.XDT_DEVICE_ID_OVERRIDE) return process.env.XDT_DEVICE_ID_OVERRIDE;
   // Same lowercase MachineGuid SHA-256 identity used by node-machine-id.
-  const raw = execFileSync("reg.exe", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"],
-    { encoding: "utf8", windowsHide: true, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+  const raw = await run("reg.exe", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"],
+    { timeout: 5000 });
   const guid = raw.match(/MachineGuid\s+REG_SZ\s+([0-9a-f-]+)/i)?.[1];
   if (!guid) throw new Error("Cannot determine Cindy's source device identity; set sourceDeviceId explicitly");
   const hardware = createHash("sha256").update(guid.toLowerCase()).digest("hex");
   try {
-    const replacement = JSON.parse(readFileSync(join(profile, "device-identity.json"), "utf8"));
+    const replacement = JSON.parse(await readFile(join(profile, "device-identity.json"), "utf8"));
     if (replacement.version === 1 && replacement.replaces === hardware && /^[0-9a-f]{64}$/.test(replacement.deviceId)) return replacement.deviceId;
   } catch (error) { if (error.code !== "ENOENT") throw new Error("Cannot read Cindy's source device identity"); }
   return hardware;
@@ -24,26 +34,25 @@ export function windowsCindyDeviceId(profile) {
 
 // Explicit, user-requested reuse of the current account only. Cipher keys and
 // plaintext are held in this process; neither is passed on a command line.
-export function openWindowsCindyStore(profile) {
+export async function openWindowsCindyStore(profile) {
   if (process.platform !== "win32") throw new Error("Current-profile import is implemented for Windows only");
-  const localState = JSON.parse(readFileSync(join(profile, "Local State"), "utf8"));
+  const localState = JSON.parse(await readFile(join(profile, "Local State"), "utf8"));
   const protectedKey = Buffer.from(localState.os_crypt?.encrypted_key ?? "", "base64");
   if (protectedKey.subarray(0, 5).toString() !== "DPAPI") throw new Error("Unsupported Cindy credential encryption backend");
   let key;
   try {
     const script = "Add-Type -AssemblyName System.Security; $blob=[Convert]::FromBase64String([Console]::In.ReadToEnd()); $plain=[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($plain))";
-    const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      input: protectedKey.subarray(5).toString("base64"), encoding: "utf8", windowsHide: true,
-      timeout: 15_000, stdio: ["pipe", "pipe", "ignore"],
+    const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      input: protectedKey.subarray(5).toString("base64"), timeout: 15_000,
     });
     key = Buffer.from(result.trim(), "base64");
   } catch { throw new Error("Windows could not unlock the current user's Cindy credential key"); }
   if (key.length !== 32) { key.fill(0); throw new Error("Invalid Windows credential key"); }
   const path = name => join(profile, "safe-storage", `${name}.enc`);
   return {
-    read(name) {
+    async read(name) {
       if (!records.has(name)) throw new Error("Credential record is outside this session's scope");
-      const data = Buffer.from(readFileSync(path(name), "utf8").trim(), "base64");
+      const data = Buffer.from((await readFile(path(name), "utf8")).trim(), "base64");
       if (!["v10", "v11"].includes(data.subarray(0, 3).toString())) throw new Error("Unsupported Cindy credential record");
       const decipher = createDecipheriv("aes-256-gcm", key, data.subarray(3, 15));
       decipher.setAuthTag(data.subarray(-16));

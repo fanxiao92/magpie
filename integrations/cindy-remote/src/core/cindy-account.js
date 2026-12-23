@@ -1,3 +1,4 @@
+import { untilCancelled } from "../recovery.js";
 import { accessFailure, readShares } from "../share-access.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
@@ -119,15 +120,16 @@ export function createCindyAccount({ device, endpoints = CINDY_GLOBAL, fetch = g
   return account;
 }
 
-export async function resolveCindyAuthorization(account, runtime, { signal } = {}) {
+export async function resolveCindyAuthorization(account, runtime, { signal, diagnostics } = {}) {
   signal?.throwIfAborted();
   if (account.sessionBridge) {
     // The source session remains bound to Cindy's device. Exchange its current
     // authority for Pi's own device session before opening a share connection.
-    const sourceAccessToken = await account.sessionBridge.getAccessToken({ signal });
+    const sourceAccessToken = await account.sessionBridge.getAccessToken({ signal, diagnostics });
     let state = bridgeAuthorizations.get(account);
     if (!state) { state = {}; bridgeAuthorizations.set(account, state); }
     if (!state.credential || Date.now() >= state.refreshAt) {
+      diagnostics?.authPhase?.("refresh");
       state.pending ||= (async () => {
         const activeSignal = signal || new AbortController().signal;
         state.credential = state.credential
@@ -138,6 +140,7 @@ export async function resolveCindyAuthorization(account, runtime, { signal } = {
       await state.pending;
       // Only a handoff or refresh yields after the source check. Revalidate
       // after that await, but avoid a second vault lock on every warm request.
+      diagnostics?.authPhase?.("credential");
       await account.sessionBridge.getAccessToken({ signal });
     }
     signal?.throwIfAborted();
@@ -192,17 +195,33 @@ export async function cindyRequest(account, runtime, path, options = {}) {
   return requestOnce(account, runtime, path, options);
 }
 
-async function requestOnce(account, runtime, path, { method = "GET", body, signal, diagnostics } = {}) {
+async function requestOnce(account, runtime, path, { method = "GET", body, signal, diagnostics, shareList, readTimeoutMs = 5000 } = {}) {
   let auth;
   try {
-    auth = await resolveCindyAuthorization(account, runtime, { signal });
+    diagnostics?.authPhase?.("credential");
+    auth = await resolveCindyAuthorization(account, runtime, { signal, diagnostics });
     if (!auth?.auth.apiKey) throw Object.assign(new Error("Sign in first: /login cindy-sharing"), {code:"UNAUTHORIZED"});
   } catch (error) {
     signal?.throwIfAborted();
-    throw accessFailure(error, "credential", diagnostics);
+    throw accessFailure(error, diagnostics?.authorizationStep || "credential", diagnostics);
   }
+  const listing = shareList && method === "GET" && body === undefined;
+  const limit = AbortSignal.timeout(listing ? readTimeoutMs : 15_000);
+  const child = signal ? AbortSignal.any([signal, limit]) : limit;
+  if (!listing) return fetchJSON(account, path, auth, method, body, child);
+  diagnostics?.deadline?.check?.();
+  diagnostics?.authPhase?.("share_list");
+  // Three 5s reads and 1s + 3s backoff fit the outer 20s clock. It still
+  // bounds slow credentials, body reads and server-directed waits.
+  const value = await untilCancelled(() => fetchJSON(account, path, auth, method, body, child), child);
+  child.throwIfAborted();
+  diagnostics?.authPhase?.();
+  return value;
+}
+
+async function fetchJSON(account, path, auth, method, body, signal) {
   const response = await account.fetch(account.endpoints.link + path, {
-    method, redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+    method, redirect: "error", signal,
     headers: { Authorization: `Bearer ${auth.auth.apiKey}`, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

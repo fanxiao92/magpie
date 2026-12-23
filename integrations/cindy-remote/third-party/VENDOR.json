@@ -3,11 +3,11 @@
   "version": "0.1.2",
   "cindyRevision": "e39f54d24165ad2e4d03988e66ed928efda883c2",
   "files": {
-    "cindy-account.js": "fee08122cd237aec34b0204767be88a42f1990116e4fa65e3083bf407eb456e2",
+    "cindy-account.js": "cfc984332de178bb1bad4617b7df819edff767013139fd967f713a7363762017",
     "cindy-shares.js": "ddf700f6720e5ba8643e8889b27fb89e73fddfb2b52b31a18ea0405a0cc5f9d3",
     "cindy-agent.js": "dc8d884cb0ecee12893326b934aa97346b98112b53a012d81a11576f9e2adc0c",
-    "cindy-session.js": "7f303a7bb09c7523b54a4a612e4750ccbbaa5aee4b8b10fc126bb806939c1a4a",
-    "windows-cindy-store.js": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
+    "cindy-session.js": "c7067edb0c4010be1d040d022a562b6eeff01418610fbe4772cfc60428abb69a",
+    "windows-cindy-store.js": "cc964d8c3680ae64327205c642ad7eca94c65471d4a065d8f45812d8aa4895ae",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",
     "cindy-upstream/link.js": "4cc2808d7b0d8a7de98687588babb7dd981caaa4cc376d9f14ce691af40b09e2",
     "cindy-upstream/credential.js": "73b3f434dd720c61d0a5e469ae172dafbf7c6a7d8af4a91cce09aba587e7e0a5"
@@ -15,7 +15,7 @@
   "localPatches": {
     "cindy-account.js": {
       "originalSha256": "2cb5c45f271d757880b986cb0ab5ddebc28217f1d292a63e5afd4a06d256644d",
-      "description": "Check the active Cindy account on every request, rechecking after asynchronous handoff or refresh only. Do not cache share grants. Keep share-list HTTP failures structured and retry only bounded read-only requests."
+      "description": "Check the active Cindy account on every request, rechecking after asynchronous handoff or refresh only. Do not cache share grants. Keep share-list HTTP failures structured and retry only bounded read-only requests. Time credential and device refresh work separately. Bound each authenticated listing GET, including its body, within the shared deadline."
     },
     "cindy-agent.js": {
       "originalSha256": "1e1784581e8549b3f2e22634a17c788cf8ffde74e8c7cad6c9a6ac10464d9fec",
@@ -27,7 +27,11 @@
     },
     "cindy-session.js": {
       "originalSha256": "2e2fe078ad444e5165ce1a3d3a21b518eaa69f5df461061e5079d8452ff3df0a",
-      "description": "Retain the refresh failure HTTP status as diagnostic metadata without changing retry, renewal, locking, or vault commit rules."
+      "description": "Retain the refresh failure HTTP status as diagnostic metadata without changing retry, renewal, locking, or vault commit rules. Await profile and vault reads while keeping account checks before and after renewal."
+    },
+    "windows-cindy-store.js": {
+      "originalSha256": "d0b1bb690c0dca6bff55d86fd3169fa141d43a317687089e4a0bc71bd3b8586c",
+      "description": "Use asynchronous Windows helpers and file reads. Pass protected input over stdin."
     }
   }
 }

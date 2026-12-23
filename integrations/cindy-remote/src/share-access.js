@@ -21,6 +21,7 @@ export function accessFailure(error, step, diagnostics) {
 export async function readShares(operation, { signal, diagnostics, wait = sleep } = {}) {
   for (let i = 0; ; i++) {
     signal?.throwIfAborted()
+    diagnostics?.deadline?.check?.()
     try {
       const value = await operation()
       signal?.throwIfAborted()
@@ -38,6 +39,7 @@ export async function readShares(operation, { signal, diagnostics, wait = sleep 
       const ms = Math.max(delays[i] || 0, error?.retryAfterMs || 0)
       if (!transient || i >= delays.length || ms > 5000) throw failure
       diagnostics?.authRetry?.(failure, ms)
+      diagnostics?.authPhase?.("backoff")
       await wait(ms, undefined, {signal})
     }
   }
