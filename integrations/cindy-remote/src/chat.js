@@ -71,6 +71,15 @@ export function readChat(body, capture) {
 
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
+  // Pi also classifies the serialized error text. Keep timing details
+  // in diagnostics and use an unambiguous terminal reason on the wire.
+  if (record?.tool_result_acknowledged && record.reason === "timeout") {
+    const reason = "tool_reply_incomplete"
+    return { message: "工具结果已回传，尚未确认任务完成。请先核对任务进度，再在原分支发送新指令，勿重复执行工具。" +
+      " [diagnostic_id=" + record.diagnostic_id + " stage=" + record.stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false,
+      diagnostic_id:record.diagnostic_id, stage:record.stage }
+  }
   const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable", "context_length_exceeded"].includes(error?.code) ? error.code : undefined
   const duplicate = record?.reason === "checkpoint_duplicate"
   const message = duplicate
@@ -101,17 +110,12 @@ function errorBody(error, started, diagnostics) {
 }
 
 export function errorResponse(error, started = false, diagnostics) {
-  if (diagnostics?.deadline?.expired) {
-    const body = errorBody(error, started, diagnostics)
-    return Response.json({ error: body }, { status: started ? 409 : 504 })
-  }
-  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502
   const body = errorBody(error, started, diagnostics)
-  // A second claim has no legal automatic retry. OpenAI clients otherwise
-  // retry a generic 409 even when the adapter has stopped recovery.
-  if (body.code === "checkpoint_duplicate") {
+  if (body.retryable === false) {
     return Response.json({error:body},{status:422,headers:{"x-should-retry":"false"}})
   }
+  const status = diagnostics?.deadline?.expired ? (started ? 409 : 504)
+    : Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502
   return Response.json({ error: body }, { status })
 }
 
@@ -349,13 +353,17 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   let step = first, initial = true, ended = false, finishReason = "stop"
   let answer = ""
   const sse = value => encoder.encode("data: " + JSON.stringify(value) + "\n\n")
+  const streamError = error => {
+    const body = errorBody(error, true, diagnostics)
+    return sse({ error: body.retryable === false ? body : { ...body, type:"server_error" } })
+  }
   const chunk = (delta, finish_reason = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })
   let streamController
   const abandon = () => {
     if (ended) return
     ended = true
     if (diagnostics?.deadline?.expired) {
-      streamController.enqueue(sse({ error: { ...errorBody(activeSignal.reason, true, diagnostics), type: "server_error" } }))
+      streamController.enqueue(streamError(activeSignal.reason))
       streamController.close()
     } else {
       diagnostics?.fail(activeSignal.reason)
@@ -395,7 +403,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
         if (ended) return
         ended = true
         detach()
-        controller.enqueue(sse({ error: { ...errorBody(error, true, diagnostics), type: "server_error" } }))
+        controller.enqueue(streamError(error))
         controller.close()
       }
     },

@@ -387,3 +387,11 @@ first-content deadline plus twenty seconds caps the entire tool wait,
 including initial setup. No second poll reader or model send is started.
 tool_state_age_ms, tool_progress_age_ms and tool_extension_ms describe
 the decision without exposing snapshots or turn IDs.
+
+On a timeout after a confirmed tool delivery, the
+[chat adapter](../../integrations/cindy-remote/src/chat.js) returns
+HTTP 422 with x-should-retry set to false, retryable=false and
+tool_reply_incomplete. An already open stream keeps the same terminal
+error type. Pi also scans error text, so timeout details stay in the
+server record under the matching diagnostic ID. The original response
+still applies before delivery. A second checkpoint claim remains blocked.

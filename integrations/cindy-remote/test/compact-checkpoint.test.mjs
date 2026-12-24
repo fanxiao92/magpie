@@ -108,7 +108,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
   t.after(()=>{f.backend.close();rmSync(dir,{recursive:true,force:true})})
   f.ask=async(backend=f.backend)=>{
     const route=f.route ??= (await backend.catalog())[0]
-    const deadline=f.limits && turnDeadline(f.ctl?.signal,f.limits)
+    const deadline=f.limits && turnDeadline(f.ctl?.signal,f.limits,f.clock)
     const d=createDiagnostics({deadline,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
     const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,deadline?.signal ?? f.ctl?.signal,d,f.session)
     const text=await res.text()
@@ -843,7 +843,7 @@ function toolStall(f,mode="delivered",snapshots=[]) {
   f.abortMode=mode
   f.limits={first_content:2500,tool_first_content:90}
   f.afterReply=(runId,cursor)=>{
-    const item=snapshots.shift()
+    const item=snapshots.shift() ?? f.endPoll?.()
     if (!item) return new Promise(()=>{})
     const bytes=Buffer.from(JSON.stringify(item)+"\n")
     return {runs:[{runId,from:cursor,cursor:cursor+bytes.length,data:bytes.toString("base64")}]}
@@ -855,6 +855,9 @@ for(const http of [true,false]) test("only the actual MCP reply starts the tool 
   f.http=http
   await f.result()
   const state={t:"state",state:{turnRunning:true,id:"private-remote-native-path"}}
+  let now=0
+  f.clock=()=>now
+  f.endPoll=()=>{now=90; return state}
   toolStall(f,"delivered",Array(77).fill(state))
   const out=await f.ask()
   const d=f.logs.at(-1)
@@ -879,4 +882,42 @@ for(const mode of ["permission-only","refused"]) test("no tool budget on "+mode,
   const d=f.logs.at(-1)
   assert.equal(d.deadline_kind,"first_content")
   assert.equal(d.tool_result_acknowledged,undefined)
+})
+
+for(const mode of ["json","stream","started stream"]) test("Pi cannot retry a delivered tool on "+mode+" expiry",async t=>{
+  const f=fixture(t,{stream:mode!=="json"})
+  f.http=mode==="json"
+  await f.result()
+  const whitespace={t:"event",event:{type:"text",data:{text:" "}}}
+  toolStall(f,"delivered",mode==="started stream"?[whitespace]:[])
+  const out=await f.ask(), d=f.logs.at(-1)
+  assert.equal(d.reason,"timeout")
+  assert.equal(d.deadline_kind,"tool_first_content")
+  assert.equal(out.error.diagnostic_id,d.diagnostic_id)
+  assert.equal(out.error.stage,d.stage)
+  assert.equal(out.error.reason,"tool_reply_incomplete")
+  assert.equal(out.error.code,"tool_reply_incomplete")
+  assert.equal(out.error.retryable,false)
+  assert.equal(out.error.type,"invalid_request_error")
+  assert.match(out.error.message,/工具结果已回传/)
+  assert.doesNotMatch(JSON.stringify(out.error),/timed? out|timeout|server.?error|private/i)
+  if(mode==="started stream") assert.equal(d.stream_http_status,200)
+  else {
+    assert.equal(out.status,422)
+    assert.equal(out.shouldRetry,"false")
+  }
+  assert.equal(f.sends().length,1)
+  assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+  assert.equal(f.sends().length,1)
+})
+
+test("a permission approval without a tool receipt keeps the original timeout response",async t=>{
+  const f=fixture(t)
+  await f.result()
+  toolStall(f,"permission-only")
+  f.limits.first_content=130
+  const out=await f.ask()
+  assert.equal(out.status,409)
+  assert.equal(out.error.reason,"timeout")
+  assert.equal(out.error.code,"remote_turn_incomplete")
 })
