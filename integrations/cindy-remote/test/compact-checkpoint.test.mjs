@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createCheckpoints } from "../src/compact-checkpoints.js"
+import { toolPressure } from "../src/rebuild.js"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
 import { turnDeadline } from "../src/turn-deadline.js"
@@ -46,9 +47,9 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         if (f.sendFail) throw Object.assign(new Error("private"),{code:"INVOKE_TIMEOUT"})
         queue.push({t:"result",callId:op.callId,ok:true})
         if (f.sends().length===1) {
-          queue.push(frame("status",{contextWindow:272000}))
+          queue.push(frame("status",{contextWindow:f.reportedWindow ?? 272000}))
           if (f.compact) queue.push(frame("compact_boundary",{trigger:"auto",preTokens:245675,postTokens:32000}))
-          if (!f.unmeasured) queue.push(frame("account_usage",{usage:{inputTokens:32500,outputTokens:250}}))
+          if (!f.unmeasured) queue.push(frame("account_usage",{usage:{inputTokens:(f.total ?? 32750)-250,outputTokens:250}}))
           if (f.park) {queue.push(callback(1));return {}}
         }
         if (f.abortSuccessor) { f.ctl.abort(); throw f.ctl.signal.reason }
@@ -87,7 +88,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         const {runId,cursor}=op.runs[0], frames=runs.get(runId).splice(0)
         if (!frames.length && f.afterReply) return f.afterReply(runId,cursor)
         if (!frames.length && f.abortMode) { f.ctl.abort(); throw f.ctl.signal.reason }
-        if (f.stall && frames[0]?.t==="started") {
+        if (f.stall && f.sends().length >= (f.stallAfter ?? 0) && frames[0]?.t==="started") {
           f.stall--
           if (f.onStall) f.onStall()
           return new Promise(()=>{})
@@ -920,4 +921,109 @@ test("a permission approval without a tool receipt keeps the original timeout re
   assert.equal(out.status,409)
   assert.equal(out.error.reason,"timeout")
   assert.equal(out.error.code,"remote_turn_incomplete")
+})
+
+function pressureFixture(t,options) {
+  const f=fixture(t,options)
+  f.total=247212
+  f.messages.push({role:"assistant",content:"older answer"},{role:"user",content:"latest user correction"})
+  return f
+}
+
+for (const compact of [true,false]) for (const restart of [true,false]) {
+  test("measured pressure compacts before delivering the tool once, compact="+compact+" restart="+restart,async t=>{
+    const f=pressureFixture(t,{compact})
+    f.http=!compact
+    if(!restart) f.total=244800
+    await f.result()
+    const old=f.opens()[0].runId
+    if(restart) f.restart()
+    const answer=await f.ask()
+    assert.equal(answer.choices?.[0].message.content,"finished")
+    const d=f.logs.at(-1)
+    assert.equal(d.tool_pressure_tokens,f.total)
+    assert.equal(d.branch_compacted,true)
+    assert.equal(d.tool_result_acknowledged,true)
+    assert.equal(d.checkpoint_consumed,true)
+    assert.equal(f.sends().length,3)
+    const [,hidden,visible]=f.sends().map(op=>op.payload.json)
+    assert.equal(hidden[1].toolsDisabled,true)
+    assert.match(hidden[0].content[0].text,/private initial history/)
+    assert.doesNotMatch(hidden[0].content[0].text,/latest user correction|private actual output/)
+    assert.equal(visible[1].toolsDisabled,false)
+    const prompt=visible[0].content[0].text
+    assert.doesNotMatch(prompt,/private initial history/)
+    for(const term of ["latest user correction","private actual output"]) assert.equal(prompt.split(term).length,2)
+    assert.equal(f.ops.filter(op=>op.op==="reply").length,0)
+    const close=f.ops.findIndex(op=>op.op==="close" && op.runId===old)
+    assert.ok(close>=0 && close<f.ops.indexOf(f.opens()[1]))
+    assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+    assert.equal(f.sends().length,3)
+    assert.doesNotMatch(JSON.stringify(d),/private|latest user correction|older answer/)
+  })
+}
+
+for(const mode of ["below","unknown","other window","unscoped","no earlier exchange"]) {
+  test("leave a live tool in place when pressure compaction is unsafe: "+mode,async t=>{
+    const f=pressureFixture(t,{compact:false})
+    f.http=true
+    if(mode==="below") f.total=244799
+    if(mode==="unknown") f.unmeasured=true
+    if(mode==="other window") f.reportedWindow=436000
+    if(mode==="unscoped") f.session=undefined
+    if(mode==="no earlier exchange") f.messages.splice(1)
+    await f.result()
+    assert.equal((await f.ask()).choices[0].message.content,"finished")
+    assert.equal(f.sends().length,1)
+    assert.equal(f.ops.filter(op=>op.op==="reply").length,1)
+    assert.equal(f.logs.at(-1).branch_compacted,undefined)
+  })
+}
+
+test("a lost close receipt blocks pressure summarization and the final send",async t=>{
+  const f=pressureFixture(t)
+  await f.result()
+  f.failClose=true
+  assert.ok((await f.ask()).error)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,0)
+  assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+})
+
+test("never pay for an early summary on an estimate, image or pending group",()=>{
+  const measured={tokens:247212,window:272000}
+  const state={sessionKey:["client"],remoteContext:measured}
+  const pressure=(request,awaiting=[])=>toolPressure(request,272000,{awaiting})
+  assert.equal(pressure(state).tokens,247212)
+  assert.equal(pressure({...state,remoteContext:{estimated_tokens:351913,window:272000}}),undefined)
+  assert.equal(pressure({...state,imageTokens:1500}),undefined)
+  assert.equal(pressure(state,[{index:3}]),undefined)
+  assert.equal(pressure({...state,piSummary:{}}),undefined)
+  assert.equal(pressure({...state,remoteContext:{tokens:Infinity}}),undefined)
+})
+
+for (const lost of [true,false]) test("a pressure summary survives failed foreground startup, lost close="+lost,async t=>{
+  const f=pressureFixture(t,{compact:false})
+  await f.result()
+  f.stallAfter=2
+  f.stall=2
+  f.limits={waiting_start:120}
+  if (lost) f.noReceipt=()=>f.sends().length===2 && f.opens().length===4 ? {closed:false} : {}
+  const failed=await f.ask()
+  assert.equal(failed.error.reason,"timeout")
+  assert.equal(f.sends().length,2)
+  assert.equal(f.opens().length,4)
+  assert.equal(f.logs.at(-1).tool_pressure_tokens,247212)
+  f.restart()
+  f.limits=undefined
+  const next=await f.ask()
+  if (lost) {
+    assert.equal(next.error.code,"checkpoint_duplicate")
+    assert.equal(f.sends().length,2)
+  } else {
+    assert.equal(next.choices?.[0].message.content,"finished")
+    assert.equal(f.logs.at(-1).segments_reused,1)
+    assert.equal(f.sends().length,3)
+    assert.match(f.sends().at(-1).payload.json[0].content[0].text,/private actual output/)
+  }
 })

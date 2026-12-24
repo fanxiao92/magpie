@@ -5,6 +5,24 @@ import { clientError } from "./diagnostics.js"
 import { renderBranch } from "./branch-history.js"
 import { renderSummary } from "./summary.js"
 
+// A handoff estimate can include history that the native agent has
+// already compacted. Only its current, measured usage can authorize a
+// paid summary while an exact live continuation is still available.
+export function toolPressure(request, limit, pending) {
+  const {tokens,window} = request.remoteContext
+  if (!request.sessionKey || request.imageTokens || request.piSummary || pending.awaiting.length ||
+      !Number.isSafeInteger(limit) || limit < 8192 || limit > 2147483647 ||
+      (window !== undefined && window !== limit) ||
+      !Number.isSafeInteger(tokens) || tokens < rebuildThreshold(limit) || tokens > 2147483647) return
+  return {tokens,window:limit}
+}
+
+export async function planToolPressure(request, limit, pressure) {
+  if (!pressure || pressure.window !== limit || request.imageTokens) return
+  const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
+  return planBranch(request,limit,text => countTokens(text,{disallowedSpecial:new Set()}))
+}
+
 // A fresh run receives serialized history, not the parked agent's context.
 // Never report this estimate as measured usage or charge it to a client.
 export async function checkRebuild(route, request, continuation, diagnostics) {

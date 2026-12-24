@@ -8,7 +8,7 @@ import { runSummaryParts } from "./summary-parts.js"
 import { compactBranch } from "./branch-summary.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory } from "./session-history.js"
-import { checkRebuild } from "./rebuild.js"
+import { checkRebuild, planToolPressure, toolPressure } from "./rebuild.js"
 import { createMetadataCache } from "./metadata.js"
 import { createContinuations, continuationKey, transcriptKey } from "./continuations.js"
 import { join } from "node:path"
@@ -186,7 +186,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
                 baseTokens:request.remoteContext.tokens ?? request.remoteContext.estimated_tokens, release:connection.close }
               retained = parked.park(call.id, digest, saved, releaseParked(connection, pending.runId),
                 hold, hold && diagnostics?.handoffEnd)
-              if (retained && key && saved.context.epoch && pending.nativeId) {
+              if (retained && key && pending.nativeId) saved.pressure = toolPressure(request, selected.context, pending)
+              if (retained && key && (saved.context.epoch || saved.pressure) && pending.nativeId) {
                 saved.checkpoint = checkpoints.save(key, digest, { ...saved, task:pending.nativeTask }, diagnostics)
                 diagnostics?.mark({checkpoint_saved:saved.checkpoint})
               }
@@ -200,12 +201,16 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         // A native binding is single-use. An open retry must keep its own
         // binding and must never claim a newer history or parked tool.
         if (recovery?.retryOpen && request.retryBinding && request.retryBinding.key !== key) throw diagnosticError("authorization_revoked")
-        let binding
+        const live = continuation?.state
+        // Plan before relinquishing a viable live tool. The exact tail may
+        // be too large or there may be no earlier history to summarize.
+        let pressurePlan = live?.checkpoint && live.pressure
+          ? await planToolPressure(request, selected.context, live.pressure) : undefined
+        let binding, pressureClaim
         if (recovery?.retryOpen) binding = request.retryBinding?.binding
-        else if (continuation?.state) {
+        else if (live && !pressurePlan) {
           // After publishing a shadow, the live host and its replacement
           // must compete for the same claim before either can continue.
-          const live = continuation.state
           if (live.checkpoint && !checkpoints.takeTool(key, fingerprint, diagnostics, live.runId)) {
             recovery.resumed = true
             throw diagnosticError("session_closed")
@@ -215,6 +220,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           // look only immediately before the trailing user messages.
           let checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
             checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,-1)), diagnostics)
+          if (live && checkpoint?.runId !== live.runId) {
+            recovery.resumed = true
+            throw diagnosticError("session_closed")
+          }
           if (!checkpoint && followup) {
             checkpoint = checkpoints.takeFollowup(key, followup, diagnostics)
             diagnostics?.mark({followup_checkpoint_hit:!!checkpoint})
@@ -230,14 +239,23 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               parked.releaseCheckpoint(transcript[resultIndex].tool_call_id, followup, checkpoint.runId)
               diagnostics?.mark({followup_messages:transcript.length-resultIndex-1})
             }
+            if (!live && fingerprint && !checkpoint.pending.length && checkpoint.pressure) {
+              pressurePlan = await planToolPressure(request, selected.context, checkpoint.pressure)
+            }
             const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
               [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
             if (!confirmedClose(result)) throw diagnosticError("session_closed")
             signal?.throwIfAborted()
             recovery.resumed = false
-            binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
+            if (pressurePlan) {
+              // Only the foreground send may consume this reservation.
+              continuation.state = undefined
+              pressureClaim = checkpoint.claim
+              recovery.segmented = true
+              diagnostics?.mark({tool_pressure_tokens:checkpoint.pressure.tokens})
+            } else binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
           } else if (checkpoint && !fingerprint) binding = checkpoint
-          if (!binding) binding = sessions.take(key, transcript)
+          if (!binding && !pressurePlan) binding = sessions.take(key, transcript)
         }
         if (key && followup && !binding) {
           const retire = parked.replacement(transcript[resultIndex].tool_call_id, followup)
@@ -259,6 +277,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const openGate = route.agentKind !== "pi" ? undefined : open =>
           opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
         const run = (prompt, attempt = recovery, observer = diagnostics) => {
+          // Never carry a previous startup attempt's close receipt into
+          // the next foreground run. Only the reservation is shared.
+          if (pressureClaim) history = {claim:pressureClaim}
           if (attempt?.canRetryStart) request.startPeer = keyOf(row)
           // A native restore already has the prefix. On fallback rebuild
           // the entire branch, using only this request's attachment bytes.
@@ -310,7 +331,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           return checkpoints.segments(digest, plan.length - Number(!!request.piSummary), diagnostics)
         }
         const rebuild = async () => {
-          request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
+          if (pressurePlan) await reauthorize()
+          else request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
           if (!request.branchPlan) return
           const summarize = (prompt, instructions, task, observer) => recovery.segment(task,attempt =>
             askCindyShare(connection, {
@@ -325,7 +347,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         request.rebuildTokens = undefined
         request.summaryPlan = undefined
-        request.branchPlan = undefined
+        request.branchPlan = pressurePlan
         request.saveSession = undefined
         if (binding) {
           try {
@@ -376,6 +398,15 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           if (request.summaryPlan) {
             yield* runSummaryParts(request.summaryPlan, request, runSegment, reauthorize, recovery, signal, diagnostics,
               progressFor(request.summaryPlan))
+          } else if (pressureClaim) {
+            try { yield* foreground() }
+            catch (error) {
+              // Reuse completed summaries across hosts only if the last
+              // foreground startup closed and never reached send.
+              if (history.closed && history.waitingStart &&
+                  diagnostics?.deadline?.expired?.deadline_kind === "waiting_start") pressureClaim.release()
+              throw error
+            }
           } else yield* foreground()
         }
         if (key && history.completed && !signal?.aborted) {

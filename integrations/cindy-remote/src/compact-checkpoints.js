@@ -255,11 +255,17 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   return {
     segments,
     save(scope,digest,native,diagnostics) {
-      if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) || !(native.context?.epoch > 0)) return false
+      // A measured high-water handoff needs the same single-owner guard
+      // even before the first native compaction. Completed handles still
+      // require a real compaction epoch.
+      const pressure = native.runId && native.pressure
+      if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) ||
+          (!(native.context?.epoch > 0) && !pressure)) return false
       const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
       if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
       if (native.cancelled && !native.runId) record.cancelled=true
       if (native.runId) {
+        if (pressure) record.pressure={tokens:pressure.tokens,window:pressure.window}
         record.runId=native.runId
         record.pending=native.awaiting.map(row=>row.index)
       }

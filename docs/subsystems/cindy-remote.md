@@ -171,7 +171,7 @@ runs again. See [deadline tests](../../integrations/cindy-remote/test/turn-deadl
 
 The [backend](../../integrations/cindy-remote/src/backend.js) matches a single completed call immediately before trailing user messages. The digest covers the selected branch up to the call, its ID, arguments, assistant text, session, subagent, model, tools, instructions and share. Only a previously compacted native run can supply a pending tool checkpoint. A completed cancellation receipt has priority. A single-use claim precedes closing the original run. The old run must acknowledge close, and the restored handle, window and available input budget must be verified before sending the pending results and all following user messages in order. No permission or RPC reply is synthesized. A missing or mismatched binding cannot substitute another branch. The disk guard uses a one-byte marker for a follow-up claim and stores no user data.
 
-[Branch summarization](../../integrations/cindy-remote/src/branch-summary.js) runs only on a fresh scoped Pi text rebuild after exact packing fails. Each complete tool exchange stays together. The last exchange and all following user turns remain verbatim. For an ordinary follow-up, the previous turn remains verbatim. A trailing tool without a new user turn also retains the last user instruction. Images, oversized indivisible records and histories needing more than eight summaries fall back to the client's compaction flow. Each hidden call uses a fresh task, no tools, only quoted history and the preceding checkpoint. Each subsequent call rechecks the share. Check the actual token count again before every send, including the visible final reply. Failed or cancelled chains never restart automatically. Only the final run supplies visible usage and session history. The separate branch_summary_sends counter describes additional model calls and is independent of replay counts.
+[Branch summarization](../../integrations/cindy-remote/src/branch-summary.js) runs on a fresh scoped Pi text rebuild after exact packing fails or on a verified high-pressure tool handoff. Each complete tool exchange stays together. The last exchange and all following user turns remain verbatim. For an ordinary follow-up, the previous turn remains verbatim. A trailing tool without a new user turn also retains the last user instruction. Images, oversized indivisible records and histories needing more than eight summaries fall back to the client's compaction flow. Each hidden call uses a fresh task, no tools, only quoted history and the preceding checkpoint. Each subsequent call rechecks the share. Check the actual token count again before every send, including the visible final reply. Failed or cancelled chains never restart automatically. Only the final run supplies visible usage and session history. The separate branch_summary_sends counter describes additional model calls and is independent of replay counts.
 
 The [health reader](../../integrations/cindy-remote/scripts/stream-health.mjs) groups authorization retries, pending results, restored follow-ups, failed holds and segmented branches by diagnostic start, including a 409 without a response ID. It emits only counts. See [share access tests](../../integrations/cindy-remote/test/share-access.test.mjs), [checkpoint tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs) and the [516-message regression](../../integrations/cindy-remote/test/rebuild.test.mjs).
 
@@ -395,3 +395,23 @@ tool_reply_incomplete. An already open stream keeps the same terminal
 error type. Pi also scans error text, so timeout details stay in the
 server record under the matching diagnostic ID. The original response
 still applies before delivery. A second checkpoint claim remains blocked.
+
+## Early compaction at a Pi tool boundary
+
+The [handoff check](../../integrations/cindy-remote/src/rebuild.js)
+uses measured foreground context at or above 90% of the selected
+window. Estimates, mismatched windows, unscoped branches, images and
+pending groups of results are ineligible. The encrypted tool reservation
+can carry the measured count and window even before a first native
+compaction. This exception never publishes an uncompacted completed
+session. A missing reservation leaves the live tool on its original path.
+
+For an exact result at the branch tip, plan the split before giving up
+a live continuation. Preserve the last instruction, call and full tool
+result. If a split fits, claim the exact branch, verify closure of its
+old writer and recheck authorization before summarizing earlier records.
+Only the final send can consume the reservation. Each hidden summary
+is an additional model call. Diagnostics include tool_pressure_tokens
+and branch_summary_sends. A verified unsent foreground startup timeout
+can release the reservation so a replacement can reuse saved summaries.
+A missing close receipt or dispatched send keeps it spent.
