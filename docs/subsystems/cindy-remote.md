@@ -415,3 +415,14 @@ is an additional model call. Diagnostics include tool_pressure_tokens
 and branch_summary_sends. A verified unsent foreground startup timeout
 can release the reservation so a replacement can reuse saved summaries.
 A missing close receipt or dispatched send keeps it spent.
+
+## Reproducing a post-tool stall offline
+
+The [three-process test](../../integrations/cindy-remote/test/tool-pressure-restart.test.mjs)
+builds 635 synthetic messages and a 351,913-token rendered prompt.
+One process parks a tool at 247,212 measured tokens on a 272,000
+window and exits. A second verifies the compressed payloads, sends
+one summary and one foreground result, then receives 77 state polls
+without useful progress. A third process checks that the spent claim
+cannot start a new run. The [clock integration cases](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
+also test visible completion immediately before and at the hard limit.

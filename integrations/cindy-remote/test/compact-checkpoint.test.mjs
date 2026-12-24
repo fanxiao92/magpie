@@ -1027,3 +1027,34 @@ for (const lost of [true,false]) test("a pressure summary survives failed foregr
     assert.match(f.sends().at(-1).payload.json[0].content[0].text,/private actual output/)
   }
 })
+
+for (const finish of [true,false]) test("fresh foreground work extends the reply once, finish="+finish,async t=>{
+  const f=fixture(t)
+  f.http=true
+  await f.result()
+  let now=0, polls=0
+  f.clock=()=>now
+  toolStall(f)
+  f.limits={}
+  const state={t:"state",state:{turnRunning:true,currentTurnId:"same"}}
+  const progress={t:"event",event:{type:"thinking",data:{stage:"delta",text:"private reasoning"}}}
+  f.endPoll=()=>{
+    switch(++polls) {
+      case 1: now=145000; return state
+      case 2: now=149000; return progress
+      case 3: now=150000; return state
+      case 4: now=169000; return progress
+      case 5: now=finish?169999:170000; return {t:"event",event:{type:"done",data:{result:"finished"}}}
+      default: assert.fail("an extra poll was not expected")
+    }
+  }
+  const out=await f.ask(), d=f.logs.at(-1)
+  assert.equal(d.tool_extension_ms,20000)
+  assert.equal(d.tool_progress_events,2)
+  assert.equal(d.tool_wait_ms,finish?169999:170000)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,1)
+  assert.doesNotMatch(JSON.stringify([out,d]),/private reasoning/)
+  if (finish) assert.equal(out.choices[0].message.content,"finished")
+  else assert.equal(out.error.code,"tool_reply_incomplete")
+})

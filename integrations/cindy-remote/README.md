@@ -366,3 +366,27 @@ Look for segments_reused, branch_summary_sends, summary_hidden_sends,
 open_run_state and open_warmup. On a new host, concurrent requests share
 relay warmup. One initial Pi open per remote host establishes readiness
 before normal concurrency resumes.
+
+### Pi tool results in 0.1.50
+
+After a tool result is acknowledged, the adapter starts a separate
+150-second wait for visible output. An approval or a successful poll
+does not count as progress. A recent running state and foreground
+thinking or measured compaction can grant one extension. The tool
+wait and setup together are capped at 170 seconds for that stage.
+Completed hidden summaries continue to renew the next stage's budget.
+
+HTTP 422 tool_reply_incomplete means the tool result was delivered
+but the final outcome is unknown. Check the original task and follow
+up in the same branch. Do not rerun the tool. Use the diagnostic ID
+to look up deadline_kind, tool_wait_ms, tool_progress_events and
+tool_extension_ms. A second claim remains blocked.
+
+At 90% measured context usage (244,800 tokens on a 272,000 window),
+a scoped Pi text tool handoff can summarize earlier records before
+sending the result. This requires an exact match, a confirmed close
+and enough space to keep the last instruction, call and result intact.
+Each hidden segment incurs a separate model call. The encrypted
+reservation can be saved before the first native compaction.
+Check tool_pressure_tokens, branch_summary_sends and segments_reused.
+Images, outstanding groups of replies and estimates alone are excluded.
