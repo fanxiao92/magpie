@@ -37,7 +37,7 @@ The [backend](../../integrations/cindy-remote/src/backend.js) owns one [open que
 
 Two consecutive pressure signals within 30 seconds pause opens for five seconds. These include opaque open refusals but exclude known access and invalid request errors. One queued request probes after the pause. Further failures increase the pause to ten and then fifteen seconds. Success resets the streak. The gate never creates requests or authorizes retries.
 
-The [classifier](../../integrations/cindy-remote/src/open-failure.js) reads structured codes and status only. A first unsent Pi open can retry once on a generic failure, explicit temporary capacity or service pressure, or HTTP 503 without a conflicting code. It needs a confirmed close and waits 5–6 seconds within the same attempt budget. The retry checks live share access, capabilities, model and peer readiness and retains the original task and native binding. Opaque codes, ambiguous delivery, authorization errors, missing cleanup, active tools, segmented summaries and exposed output do not grant this retry. The [open fixtures](../../integrations/cindy-remote/test/open-recovery.test.mjs) and [parallel tests](../../integrations/cindy-remote/test/open-gate.test.mjs) exercise these boundaries.
+The [classifier](../../integrations/cindy-remote/src/open-failure.js) reads structured codes and status only. A first unsent Pi open can retry once on a generic failure, explicit temporary capacity or service pressure, or HTTP 503 without a conflicting code. It needs a confirmed close and waits 5–6 seconds within the same attempt budget. The retry checks live share access, capabilities, model and peer readiness and retains the original task and native binding. Opaque codes, ambiguous delivery, authorization errors, missing cleanup, active tools and exposed output do not grant this retry. Segmented requests use the separate per-run guard below. The [open fixtures](../../integrations/cindy-remote/test/open-recovery.test.mjs) and [parallel tests](../../integrations/cindy-remote/test/open-gate.test.mjs) exercise these boundaries.
 
 The diagnostic open_failure_detail and the client hint open_detail use closed categories. open_queue_wait_ms, open_inflight, open_cooldown_ms and open_probe describe admission. The [health report](../../integrations/cindy-remote/scripts/stream-health.mjs) groups recovery_activity by diagnostic start time, including failures without a response ID. connection_retries counts reconnect and open-retry attempts. same_run_recovery includes tool continuation and poll or reply recovery. model_send_attempts counts distinct outer attempts that dispatched a model send, excluding proven untransmitted writes. replayed means more than one such attempt. Separate summary segments do not count as replay. Legacy logs without this counter are excluded from this breakdown.
 
@@ -322,3 +322,17 @@ close permit a new open after backoff and fresh authorization. Unknown
 status, failed cleanup and cancellation stop recovery. The parent
 first-content deadline covers the probe and retry. The open_run_state
 diagnostic is live, missing or unknown.
+
+## Startup after compaction
+
+A segmented request shares one startup retry across hidden calls and the
+visible run. [Recovery](../../integrations/cindy-remote/src/recovery.js)
+keeps the prepared input and task in the running loop. After a verified
+unsent open or startup failure and an acknowledged close, it waits, checks
+live share access, model, window, thinking and peer readiness, then opens
+a fresh run for that part only. The first-content clock still runs. A send,
+failed cleanup, cancellation or changed route stops this recovery.
+
+The branch_summary_sends and summary_hidden_sends counters describe private
+work. The foreground send count excludes it. The [fault tests](../../integrations/cindy-remote/test/native-session.test.mjs)
+check both JSON and streaming responses and each segment on the wire.

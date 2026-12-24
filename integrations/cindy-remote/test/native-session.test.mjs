@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { createHistory } from "../src/session-history.js"
 import { shareBackend } from "../src/backend.js"
 import { createDiagnostics } from "../src/diagnostics.js"
+import { turnDeadline } from "../src/turn-deadline.js"
 import { chatResponse } from "../src/chat.js"
 
 async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firstContent = "first input", options = {}) {
@@ -14,14 +15,20 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
-    checkpointDir:options.directory, bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
-    connect:async()=>({close(){}, async invoke(channel,[op]) {
+    checkpointDir:options.directory, bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:options.revoked ? [] : [share]}),
+    connect:async()=>({close(){}, async reconnect(){ options.check?.() }, async invoke(channel,[op]) {
+      if (op?.op==="close" && options.close) return options.close(op)
+      if (op?.op==="poll" && options.poll) {
+        const result=options.poll(op,opens)
+        if (result) return result
+      }
       if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow,supportsImageInput:true}]}}]}
       if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
         localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op === "open") {
         const payload = op.payload.json
         opens.push(payload)
+        options.open?.(op,opens)
         const id = (!mismatch && payload.options.resumeSessionId) || "native-" + opens.length
         runs.set(op.runId, [{t:"started",handle:{id}}])
       }
@@ -378,3 +385,76 @@ for (const kind of ["branch","summary"]) test(kind+" resumes the last complete p
   assert.equal((await run(b,session)).status,200)
   assert.match(b.sends[next],/Segment 1 of /)
 })
+
+for (const stream of [false,true]) for(const phase of ["final","intermediate","standalone"]) {
+  test("recover only the unsent "+phase+" run after compaction, stream="+stream,async t=>{
+    const waits=[],logs=[]
+    let stopped,checks=0
+    const options={
+      check(){checks++},
+      poll(op,opens) {
+        const target=phase==="final" ? opens.length>1 && !opens.at(-1).options.userPrompt.includes("Summarize the quoted")
+          : phase==="intermediate" ? opens.length===3 : opens.length===4
+        if (!stopped && target && op.runs[0].cursor===0) {
+          stopped=opens.length
+          return new Promise(()=>{})
+        }
+      },
+    }
+    const f=await fixture(t,false,12000,undefined,undefined,options)
+    f.backend.recovery={random:()=>0,wait:async ms=>waits.push(ms)}
+    const deadline=turnDeadline(undefined,{waiting_start:90})
+    const d=createDiagnostics({deadline,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+    const body=phase==="standalone" ? summaryBody(historyStart+large+historyEnd,stream) : longBranch(f.route.id,stream)
+    const response=await chatResponse(body,f.route,f.backend,deadline.signal,d,"scoped")
+    const reply=await response.text()
+    assert.equal(response.status,200,reply.slice(0,300))
+    assert.ok(stopped)
+    assert.equal(checks,1)
+    assert.deepEqual(waits,[5000])
+    assert.deepEqual(f.opens[stopped],f.opens[stopped-1])
+    const end=logs.at(-1)
+    assert.equal(end.recovery_mode,"start_retry")
+    assert.equal(end.replayed,false)
+    assert.equal(end.model_send_attempts,1)
+    const parts=end.branch_parts ?? end.summary_parts
+    assert.ok(parts>=3)
+    assert.equal(f.sends.length,1+parts+Number(phase!=="standalone"))
+    for(let i=1;i<=parts;i++) assert.equal(f.sends.filter(text=>text.includes("Segment "+i+" of ")).length,1)
+    assert.ok(reply.includes("answer-"+f.sends.length))
+    assert.doesNotMatch(reply+JSON.stringify(logs),/output-0|answer-2|section 1/)
+  })
+}
+
+for (const mode of ["lost close","revoked","twice","limited","post-send","cancelled"]) {
+  test("compacted foreground recovery stops on "+mode,async t=>{
+    const waits=[],ctl=new AbortController()
+    let final=false,opens=0
+    const options={
+      open(op,all){
+        final=all.length>1 && !all.at(-1).options.userPrompt.includes("Summarize the quoted")
+        if (final) opens++
+      },
+      close:()=>final && mode==="lost close" ? {closed:false} : {},
+      poll(op){
+        if (final && mode!=="post-send" && op.runs[0].cursor===0) return new Promise(()=>{})
+      }
+    }
+    const f=await fixture(t,false,12000,()=>{
+      if (final && mode==="post-send") throw Object.assign(Error(),{code:"NOT_CONNECTED"})
+    },undefined,options)
+    f.backend.recovery={maxAttempts:mode==="limited"?1:4,wait:async ms=>{
+      waits.push(ms)
+      if(mode==="revoked") options.revoked=true
+      if(mode==="cancelled") ctl.abort()
+    }}
+    const deadline=turnDeadline(ctl.signal,{waiting_start:80})
+    const d=createDiagnostics({deadline,write(){}})
+    const response=await chatResponse(longBranch(f.route.id),f.route,f.backend,deadline.signal,d,"branch")
+    assert.ok(response.status>=400)
+    assert.equal(f.sends.filter(x=>x.includes("Segment 1 of")).length,1)
+    assert.equal(f.sends.filter(x=>x.includes("must preserve latest request")).length,Number(mode==="post-send"))
+    assert.equal(opens,mode==="twice"?2:1)
+    assert.equal(waits.length,Number(["revoked","twice","cancelled"].includes(mode)))
+  })
+}

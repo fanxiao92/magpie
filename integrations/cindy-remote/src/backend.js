@@ -121,8 +121,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         // Another request can refill the cache while this one backs off.
         // Require a live capabilities/catalog round trip on an open retry.
-        const { caps, rows } = await discover(current, row, signal, diagnostics, !!(recovery?.groupSwitchToken || recovery?.retryOpen))
-        const selected = rows.find(m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind)
+        let { caps, rows } = await discover(current, row, signal, diagnostics, !!(recovery?.groupSwitchToken || recovery?.retryOpen))
+        const matchesRoute = m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind
+        const selected = rows.find(matchesRoute)
         if (!selected) {
           throw diagnosticError("model_unavailable")
         }
@@ -248,7 +249,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         const openGate = route.agentKind !== "pi" ? undefined : open =>
           opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
-        const run = (prompt, attempt = recovery) => {
+        const run = (prompt, attempt = recovery, observer = diagnostics) => {
           if (attempt?.canRetryStart) request.startPeer = keyOf(row)
           // A native restore already has the prefix. On fallback rebuild
           // the entire branch, using only this request's attachment bytes.
@@ -263,14 +264,34 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           return askCindyShare(connection, { providerId: row.providerId, model: route.model,
             agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
             prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,
-            signal, diagnostics, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
+            signal, diagnostics:observer, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
         }
         const reauthorize = async () => {
           diagnostics?.stage("authorization")
           const live = await session(signal, diagnostics)
           signal?.throwIfAborted()
-          if (!live.shares.some(item => matches(item) && keyOf(item) === keyOf(row))) throw diagnosticError("authorization_revoked")
+          const peer = live.shares.find(item => matches(item) && keyOf(item) === keyOf(row))
+          if (!peer) throw diagnosticError("authorization_revoked")
+          return {live,peer}
         }
+        const refreshSegment = async () => {
+          const {live,peer} = await reauthorize()
+          diagnostics?.stage("model_lookup")
+          const latest = await discover(live,peer,signal,diagnostics,true)
+          const model = latest.rows.find(matchesRoute)
+          if (!model || model.context !== selected.context || model.contextWindowBudget !== selected.contextWindowBudget ||
+              JSON.stringify(thinkingForModel(model,request.thinkingEnabled === false ? "none" : request.effort)) !== JSON.stringify(thinking)) {
+            throw diagnosticError("model_unavailable")
+          }
+          caps = latest.caps
+          diagnostics?.stage("share_connect")
+          diagnostics?.mark({open_retry_peer_ready:false})
+          await untilCancelled(() => connection.reconnect(),signal)
+          diagnostics?.mark({open_retry_peer_ready:true})
+        }
+        const runSegment = (prompt,task,observer) =>
+          recovery.segment(task,attempt=>run(prompt,attempt,observer),refreshSegment)
+        const foreground = () => request.branchPlan ? runSegment(request.prompt,recovery.sessionId) : run(request.prompt)
         const progressFor = plan => {
           const scope = request.summarySession ?? request.sessionKey
           if (!scope) return
@@ -282,11 +303,12 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
           if (!request.branchPlan) return
-          const summarize = (prompt, instructions, sessionId, observer) => askCindyShare(connection, {
-            providerId:row.providerId, model:route.model, agentKind:"pi", contextWindowBudget:selected.contextWindowBudget,
-            prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
-            recovery:{sessionId,pollRecovery:recovery.pollRecovery},
-          })
+          const summarize = (prompt, instructions, task, observer) => recovery.segment(task,attempt =>
+            askCindyShare(connection, {
+              providerId:row.providerId, model:route.model, agentKind:"pi", contextWindowBudget:selected.contextWindowBudget,
+              prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
+              recovery:attempt,
+            }),refreshSegment)
           const result = await compactBranch(request.branchPlan,summarize,reauthorize,recovery,signal,diagnostics,
             progressFor(request.branchPlan))
           request.prompt = result.prompt
@@ -334,7 +356,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             request.remoteContext = remoteContext()
             delete recovery.nextGroupSwitchToken
             await rebuild()
-            yield* run(request.prompt)
+            yield* foreground()
           }
         } else {
           // Byte length bounds the token count for short standalone inputs.
@@ -343,9 +365,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") +
               (request.tools?.length ? Buffer.byteLength(JSON.stringify(request.tools)) : 0) >= rebuildThreshold(selected.context))) await rebuild()
           if (request.summaryPlan) {
-            yield* runSummaryParts(request.summaryPlan, request, run, reauthorize, recovery, signal, diagnostics,
+            yield* runSummaryParts(request.summaryPlan, request, runSegment, reauthorize, recovery, signal, diagnostics,
               progressFor(request.summaryPlan))
-          } else yield* run(request.prompt)
+          } else yield* foreground()
         }
         if (key && history.completed && !signal?.aborted) {
           request.saveSession = text => {

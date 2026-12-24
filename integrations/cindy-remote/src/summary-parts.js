@@ -60,24 +60,42 @@ export function planSummary(request, limit, count) {
   }
 }
 
+// Hidden runs share the clock and report startup failures. Their send
+// receipts, usage and terminal events belong to a different model call.
+export function privateProgress(diagnostics,onSend) {
+  if (!diagnostics) return
+  return {
+    deadline:diagnostics.deadline,
+    stage:stage=>diagnostics.stage(stage),
+    beginPoll:()=>diagnostics.beginPoll?.(),
+    operation:(...args)=>diagnostics.operation(...args),
+    event(){}, remoteError(){}, pollBatch(){},
+    mark(fields) {
+      if (fields.send_dispatched) onSend()
+      if ("start_timed_out" in fields || "start_cleanup_ok" in fields ||
+          "open_run_state" in fields || "open_failure_kind" in fields) diagnostics.mark(fields)
+    },
+  }
+}
+
 // Each part is a new, tools-disabled run. Only the last run is visible to
 // Pi. Never restart the whole request after an intermediate model call.
 export async function* runSummaryParts(plan, request, run, reauthorize, recovery, signal, diagnostics, progress) {
   if (recovery) recovery.segmented = true
   diagnostics?.mark({ summary_parts: plan.length })
-  let previous = progress?.text
+  let previous = progress?.text, sent = 0
+  const observer = privateProgress(diagnostics,()=>diagnostics.mark({summary_hidden_sends:++sent}))
   for (let i = progress?.completed ?? 0; i < plan.length; i++) {
     signal?.throwIfAborted()
     if (i) await reauthorize()
     const { prompt, tokens } = plan.prepare(i, previous)
     request.rebuildTokens = tokens
     diagnostics?.mark({ summary_part: i + 1, terminal_seen: false, prompt_bytes: Buffer.byteLength(prompt) })
-    const events = run(prompt, { sessionId: randomUUID(), pollRecovery: recovery?.pollRecovery })
     if (i === plan.length - 1) {
-      yield* events
+      yield* run(prompt, randomUUID())
       return
     }
-    previous = await readCheckpoint(events)
+    previous = await readCheckpoint(run(prompt, randomUUID(), observer))
     if (!previous.trim()) throw diagnosticError("missing_completion")
     progress?.save(i+1, previous)
     diagnostics?.deadline?.checkpoint()

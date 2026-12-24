@@ -122,12 +122,38 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
   const sessionId = randomUUID()
   const pollRecovery = createPollRecovery({ signal, diagnostics, wait, random })
   const deliverResult = retryOnLink({ signal, diagnostics, wait, random }, "tool_result")
+  async function backoff(error, mode, attempt) {
+    const baseMs = retryDelaysMs[attempt-1]
+    const ms = baseMs + Math.round(baseMs * 0.2 * random())
+    diagnostics?.retry(error, mode, ms)
+    diagnostics?.stage("retry_wait")
+    await untilCancelled(() => wait ? wait(ms, { signal }) : delay(ms, undefined, { signal }), signal)
+    signal?.throwIfAborted()
+  }
   let nextToken, mode = "initial"
   for (let attempt = 1; attempt <= budget; attempt++) {
     signal?.throwIfAborted()
     diagnostics?.beginAttempt(attempt, budget, mode)
     const recovery = { sessionId, sendDispatched: false, canRetryStart: attempt === 1 && attempt < budget,
       retryOpen: mode === "open_retry" || mode === "start_retry", pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
+    // Keep the caller's loop and prepared prompt alive. This one startup
+    // allowance is shared by all hidden parts and the final visible run.
+    recovery.segment = async function* (task, run, refresh) {
+      const part = { sessionId:task, pollRecovery, canRetryStart:recovery.canRetryStart }
+      try {
+        yield* run(part)
+      } catch (error) {
+        if (!part.canRetryStart || part.sendDispatched || part.resumed) throw error
+        const retry = modeFor(error,part,false,signal)
+        if (retry !== "open_retry" && retry !== "start_retry") throw error
+        recovery.canRetryStart = false
+        await backoff(error,retry,attempt)
+        diagnostics?.beginAttempt(attempt+1,budget,retry)
+        await refresh()
+        signal?.throwIfAborted()
+        yield* run({sessionId:task,pollRecovery,retryOpen:true})
+      }
+    }
     let exposed = false
     try {
       for await (const event of stream(recovery)) {
@@ -139,15 +165,10 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
     } catch (error) {
       const nextMode = !recovery.segmented && !recovery.resumed && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
       if (!nextMode || (nextMode === "open_retry" && attempt !== 1)) throw error
-      const baseMs = retryDelaysMs[attempt - 1]
-      const ms = baseMs + Math.round(baseMs * 0.2 * random())
-      diagnostics?.retry(error, nextMode, ms)
-      diagnostics?.stage("retry_wait")
+      await backoff(error,nextMode,attempt)
       // A transport retry of a handoff keeps O's still-valid exclusions.
       nextToken = nextMode === "group_switch" ? recovery.nextGroupSwitchToken : recovery.groupSwitchToken
       mode = nextMode
-      await untilCancelled(() => wait ? wait(ms, { signal }) : delay(ms, undefined, { signal }), signal)
-      signal?.throwIfAborted()
     }
   }
 }
