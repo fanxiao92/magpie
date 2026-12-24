@@ -1,17 +1,20 @@
 import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
 import test from "node:test"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { createHistory } from "../src/session-history.js"
 import { shareBackend } from "../src/backend.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 import { chatResponse } from "../src/chat.js"
 
-async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firstContent = "first input") {
+async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firstContent = "first input", options = {}) {
   const wire = [], sendOptions = []
   const opens = [], sends = [], runs = new Map()
   const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"yan"} }
   const backend = shareBackend({
-    bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
+    checkpointDir:options.directory, bridge:{close(){}}, account:{}, region:"cn", list:async()=>({shares:[share]}),
     connect:async()=>({close(){}, async invoke(channel,[op]) {
       if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow,supportsImageInput:true}]}}]}
       if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
@@ -339,4 +342,39 @@ test("an oversized current tool result stays local even with a follow-up",async 
   const response=await chatResponse(body,f.route,f.backend,undefined,undefined,"branch")
   assert.equal(response.status,400)
   assert.equal(f.sends.length,1)
+})
+
+function temporaryStore(t) {
+  const directory=mkdtempSync(join(tmpdir(),"mp-segments-"))
+  t.after(()=>rmSync(directory,{recursive:true,force:true}))
+  return directory
+}
+
+for (const kind of ["branch","summary"]) test(kind+" resumes the last complete private segment across hosts",async t=>{
+  const directory=temporaryStore(t)
+  const a=await fixture(t,false,12000,n=>{if(n===3) throw Error("interrupted")},undefined,{directory})
+  const body=kind==="branch" ? longBranch(a.route.id) : summaryBody(historyStart+large+historyEnd)
+  const session=["client","child"]
+  const run=(f,scope,diag)=>chatResponse(body,f.route,f.backend,undefined,diag,scope)
+  assert.equal((await run(a,session)).status,409)
+  assert.match(a.sends[1],/Segment 1 of /)
+  assert.match(a.sends[2],/Segment 2 of /)
+  a.backend.close()
+  const b=await fixture(t,false,12000,undefined,undefined,{directory})
+  const logs=[],d=createDiagnostics({write:line=>logs.push(line)})
+  assert.equal((await run(b,session,d)).status,200)
+  assert.equal(b.sends[1]===a.sends[2],true,"skip segment one and reuse its checkpoint verbatim")
+  assert.equal(d.complete().segments_reused,1)
+  assert.doesNotMatch(logs.join(""),/answer-2|section 1|output-0/)
+  assert.ok(readdirSync(directory).some(name=>name.endsWith(".part.bin")))
+  for(const file of readdirSync(directory)) {
+    assert.doesNotMatch(readFileSync(join(directory,file)).toString(),/answer-2|section 1|output-0/)
+  }
+  const before=b.sends.length
+  assert.equal((await run(b,["client","sibling"])).status,200)
+  assert.match(b.sends[before],/Segment 1 of /)
+  const next=b.sends.length
+  body.messages.at(-1).content+=" edited"
+  assert.equal((await run(b,session)).status,200)
+  assert.match(b.sends[next],/Segment 1 of /)
 })

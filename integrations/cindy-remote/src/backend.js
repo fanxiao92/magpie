@@ -271,6 +271,14 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           signal?.throwIfAborted()
           if (!live.shares.some(item => matches(item) && keyOf(item) === keyOf(row))) throw diagnosticError("authorization_revoked")
         }
+        const progressFor = plan => {
+          const scope = request.summarySession ?? request.sessionKey
+          if (!scope) return
+          const digest = transcriptKey([scope,keyOf(row),route.legacyId,route.model,selected.context,
+            selected.contextWindowBudget,thinking,request.instructions,request.tools,request.piSummary,
+            plan.length,request.piSummary ? request.prompt : transcript])
+          return checkpoints.segments(digest, plan.length - Number(!!request.piSummary), diagnostics)
+        }
         const rebuild = async () => {
           request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
           if (!request.branchPlan) return
@@ -279,7 +287,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
             recovery:{sessionId,pollRecovery:recovery.pollRecovery},
           })
-          const result = await compactBranch(request.branchPlan,summarize,reauthorize,recovery,signal,diagnostics)
+          const result = await compactBranch(request.branchPlan,summarize,reauthorize,recovery,signal,diagnostics,
+            progressFor(request.branchPlan))
           request.prompt = result.prompt
           request.rebuildTokens = result.tokens
         }
@@ -334,7 +343,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               Buffer.byteLength(request.prompt) + Buffer.byteLength(request.instructions || "") +
               (request.tools?.length ? Buffer.byteLength(JSON.stringify(request.tools)) : 0) >= rebuildThreshold(selected.context))) await rebuild()
           if (request.summaryPlan) {
-            yield* runSummaryParts(request.summaryPlan, request, run, reauthorize, recovery, signal, diagnostics)
+            yield* runSummaryParts(request.summaryPlan, request, run, reauthorize, recovery, signal, diagnostics,
+              progressFor(request.summaryPlan))
           } else yield* run(request.prompt)
         }
         if (key && history.completed && !signal?.aborted) {

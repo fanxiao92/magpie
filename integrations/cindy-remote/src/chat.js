@@ -283,6 +283,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     request.messageCount = transcript.length
     request.rebuildLimit = route.context
   }
+  if (summary && sessionKey) request.summarySession = sessionKey
   if (!summary && sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
   if (request.sessionKey || (backend.continuations && request.tools?.length)) request.transcript = transcript
   const id = "chatcmpl-" + (diagnostics?.id || randomUUID()), created = Math.floor(Date.now() / 1000)

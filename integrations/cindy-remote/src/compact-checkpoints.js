@@ -7,7 +7,8 @@ import { remoteContext } from "./remote-context.js"
 
 // A remote compaction event contains no summary text. Store only the native
 // resume handle and a commitment to the exact client branch. Never persist
-// a tool payload, permission, reply credential, cursor or client message.
+// a raw tool payload, permission, reply credential, cursor or client message.
+// Locally generated cumulative summaries use a separate encrypted namespace.
 // The host returns an empty object after closing an absent or active run.
 export function confirmedClose(value) {
   return !!value && typeof value === "object" && !Array.isArray(value) &&
@@ -35,7 +36,8 @@ function directoryKey(directory) {
 
 export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   const memory = new Map(), pending = new Map(), receipts = new Map()
-  let secret, nextPrune = 0, writes = 0
+  const parts = new Map()
+  let secret, nextPrune = 0, writes = 0, generation = 0
   const key = () => secret ??= directoryKey(directory)
   const nameOf = (scope,tool) => tool
     ? transcriptKey(["tool-v1",scope,tool]) + ".tool.bin"
@@ -48,9 +50,9 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   function prune(clear=false) {
     if (!directory) return
     // A flood of finished sessions cannot evict an outstanding tool.
-    const groups = {complete:[], pending:[], receipts:[]}
+    const groups = {complete:[], pending:[], receipts:[], parts:[]}
     for (const name of readdirSync(directory)) {
-      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.used|\.lock)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
+      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.part\.bin|\.used|\.lock)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
       const file = join(directory,name)
       let modified
       try { modified = statSync(file).mtimeMs } catch { continue }
@@ -59,7 +61,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       const ageLimit = name.endsWith(".lock") ? Math.min(ttl,60_000) : ttl
       if (clear || now()-modified > ageLimit) discard(file)
       else if (!name.endsWith(".tmp") && !name.endsWith(".lock")) {
-        const group = name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
+        const group = name.endsWith(".part.bin") ? groups.parts : name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
         group.push({file,modified})
       }
     }
@@ -129,10 +131,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         if (statSync(claim).size>65536) throw Error("Invalid checkpoint")
         const data=readFileSync(claim)
         if (owner) sealed=data
-        const decipher=createDecipheriv("aes-256-gcm",key(),data.subarray(0,12))
-        decipher.setAAD(Buffer.from(scope))
-        decipher.setAuthTag(data.subarray(12,28))
-        record=JSON.parse(Buffer.concat([decipher.update(data.subarray(28)),decipher.final()]).toString())
+        record = unseal(scope,data)
       } catch { diagnostics?.mark({checkpoint_error:true}); return }
       finally { discard(claim) }
     }
@@ -192,8 +191,69 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       },
     }
   }
-  function clearMemory() { memory.clear(); pending.clear(); receipts.clear() }
+  function maintain(diagnostics) {
+    if (++writes < capacity && now() < nextPrune) return
+    writes = 0
+    nextPrune = now()+60_000
+    try { prune() } catch { diagnostics?.mark({checkpoint_error:true}) }
+  }
+  function seal(scope,record) {
+    const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm",key(),iv)
+    cipher.setAAD(Buffer.from(scope))
+    const body = Buffer.concat([cipher.update(JSON.stringify(record)),cipher.final()])
+    return Buffer.concat([iv,cipher.getAuthTag(),body])
+  }
+  function unseal(scope,data) {
+    const decipher = createDecipheriv("aes-256-gcm",key(),data.subarray(0,12))
+    decipher.setAAD(Buffer.from(scope))
+    decipher.setAuthTag(data.subarray(12,28))
+    return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)),decipher.final()]).toString())
+  }
+
+  // Each part is cumulative. A slower writer cannot replace a later part,
+  // and an interrupted write leaves the preceding checkpoint readable.
+  function segments(scope,count,diagnostics) {
+    const version = generation, maxBytes = 256 * 1024
+    const nameAt = i => transcriptKey(["parts-v1",scope,i]) + ".part.bin"
+    const progress = { completed:0, save }
+    for (let i=count; i>0; i--) {
+      const name = nameAt(i)
+      try {
+        let record = parts.get(name)
+        if (directory) {
+          const file = join(directory,name)
+          if (statSync(file).size > maxBytes) throw Error("Invalid segment")
+          record = unseal(name,readFileSync(file))
+        }
+        if (record?.expires > now() && typeof record.text === "string" && record.text.trim()) {
+          diagnostics?.mark({segments_reused:i})
+          return {...progress,completed:i,text:record.text}
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") diagnostics?.mark({checkpoint_error:true})
+      }
+    }
+    return progress
+
+    function save(i,text) {
+      if (version !== generation || i < 1 || i > count || !text.trim()) return
+      const name = nameAt(i), record = {text,expires:now()+ttl}
+      const temp = directory && join(directory,randomUUID()+".tmp")
+      try {
+        if (Buffer.byteLength(JSON.stringify(record))+28 > maxBytes) throw Error("Oversized segment")
+        if (!directory) return remember(parts,name,record)
+        mkdirSync(directory,{recursive:true,mode:0o700})
+        writeFileSync(temp,seal(name,record),{flag:"wx",mode:0o600})
+        renameSync(temp,join(directory,name))
+        maintain(diagnostics)
+      } catch { diagnostics?.mark({checkpoint_error:true}) }
+      finally { if (temp) discard(temp) }
+    }
+  }
+
+  function clearMemory() { generation++; parts.clear(); memory.clear(); pending.clear(); receipts.clear() }
   return {
+    segments,
     save(scope,digest,native,diagnostics) {
       if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) || !(native.context?.epoch > 0)) return false
       const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
@@ -212,20 +272,13 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       const temp=join(directory,randomUUID()+".tmp")
       try {
         mkdirSync(directory,{recursive:true,mode:0o700})
-        const iv=randomBytes(12), cipher=createCipheriv("aes-256-gcm",key(),iv)
-        cipher.setAAD(Buffer.from(scope))
-        const body=Buffer.concat([cipher.update(JSON.stringify(record)),cipher.final()])
-        writeFileSync(temp,Buffer.concat([iv,cipher.getAuthTag(),body]),{flag:"wx",mode:0o600})
+        writeFileSync(temp,seal(scope,record),{flag:"wx",mode:0o600})
         // A late cancellation must never replace a newer completed turn.
         if (record.cancelled) linkSync(temp,join(directory,name))
         else renameSync(temp,join(directory,name))
         // A cleanup failure cannot unpublish the record. The live host
         // must still compete with other readers before replying.
-        if (++writes >= capacity || now() >= nextPrune) {
-          writes=0
-          nextPrune=now()+60_000
-          try { prune() } catch { diagnostics?.mark({checkpoint_error:true}) }
-        }
+        maintain(diagnostics)
         return true
       } catch (error) {
         if (!record.cancelled || error.code !== "EEXIST") diagnostics?.mark({checkpoint_error:true})

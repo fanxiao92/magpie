@@ -124,7 +124,7 @@ Rebuild renders normalized chat records as JSON metadata and verbatim text with 
 
 A cancelled compacted tool continuation can publish a single-use reference only after a successful reply, a later foreground tool_result, and successful close of the same native run. The [checkpoint store](../../integrations/cindy-remote/src/compact-checkpoints.js) keeps the original tool claim spent. Partial text, pending permissions, an uncertain result or a failed close cannot establish this reference. Only the next user turn with the exact authenticated prefix can claim it. Before sending that one prompt the adapter verifies the same handle, window and a positive in-window context reading. An unverified fallback is subject to fresh preflight.
 
-Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_boundary advances a native-history epoch, preserved across tool handoffs and verified restores. Authoritative status can lower the context watermark; a later foreground inference supersedes it. Background summary receipts never replace foreground usage. No summary text is cached. Native restores and parked replies bypass fresh admission. Successful replies still report a separate branch estimate for the Pi UI, independent of usage or cost. /magpie usage distinguishes remote boundaries from local compactions.
+Remote Pi reports cindy_context in the last JSON/SSE frame. Foreground compact_boundary advances a native-history epoch, preserved across tool handoffs and verified restores. Authoritative status can lower the context watermark; a later foreground inference supersedes it. Background summary receipts never replace foreground usage. Native handles contain no summary text. Native restores and parked replies bypass fresh admission. Successful replies still report a separate branch estimate for the Pi UI, independent of usage or cost. /magpie usage distinguishes remote boundaries from local compactions.
 
 ### Pi branch navigation
 
@@ -295,3 +295,18 @@ launches, Windows CPU activity and slow scheduler samples with turn-level
 deadline and loop lag. Activity from concurrent work is included.
 See [host measurements](provider-plugins.md#measuring-plugin-host-transitions)
 and the [offline timing tests](../../integrations/cindy-remote/test/runtime-timing.test.mjs).
+
+## Cumulative segment recovery
+
+The [checkpoint store](../../integrations/cindy-remote/src/compact-checkpoints.js)
+can resume a scoped text branch or standalone Pi compaction at its last
+complete hidden segment. Each encrypted record binds the account directory,
+session and subagent, peer, model, window, thinking, instructions, tools,
+plan length and exact input. Visible replies are never cached. Standalone
+summaries stay separate from foreground native sessions.
+
+Records expire after two hours. The segment pool has its own 64-entry
+pruning budget and a 256 KiB limit per record. A corrupt or missing record
+falls back to an earlier valid checkpoint or fresh planning. Revocation
+clears the cache. A hit still requires live authorization and a fresh size
+check before sending. Diagnostics report only the count in segments_reused.

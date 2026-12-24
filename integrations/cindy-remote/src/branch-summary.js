@@ -78,11 +78,11 @@ export function planBranch(request, limit, count) {
 
 // The hidden runs have independent task IDs and no tools or native
 // continuation. Never repeat paid work after an error or expose partial text.
-export async function compactBranch(plan, summarize, reauthorize, recovery, signal, diagnostics) {
+export async function compactBranch(plan, summarize, reauthorize, recovery, signal, diagnostics, progress) {
   recovery.segmented = true
   diagnostics?.mark({branch_parts:plan.length})
-  let checkpoint, sends = 0
-  for (let i = 0; i < plan.length; i++) {
+  let checkpoint = progress?.text, sends = 0
+  for (let i = progress?.completed ?? 0; i < plan.length; i++) {
     signal?.throwIfAborted()
     if (i) await reauthorize()
     const prompt = plan.prepare(i, checkpoint)
@@ -100,6 +100,7 @@ export async function compactBranch(plan, summarize, reauthorize, recovery, sign
     }
     checkpoint = await readCheckpoint(summarize(prompt, instruction, randomUUID(), observer))
     if (!checkpoint.trim()) throw diagnosticError("missing_completion")
+    progress?.save(i+1, checkpoint)
     diagnostics?.deadline?.checkpoint()
   }
   signal?.throwIfAborted()

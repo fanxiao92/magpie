@@ -62,11 +62,11 @@ export function planSummary(request, limit, count) {
 
 // Each part is a new, tools-disabled run. Only the last run is visible to
 // Pi. Never restart the whole request after an intermediate model call.
-export async function* runSummaryParts(plan, request, run, reauthorize, recovery, signal, diagnostics) {
+export async function* runSummaryParts(plan, request, run, reauthorize, recovery, signal, diagnostics, progress) {
   if (recovery) recovery.segmented = true
   diagnostics?.mark({ summary_parts: plan.length })
-  let previous
-  for (let i = 0; i < plan.length; i++) {
+  let previous = progress?.text
+  for (let i = progress?.completed ?? 0; i < plan.length; i++) {
     signal?.throwIfAborted()
     if (i) await reauthorize()
     const { prompt, tokens } = plan.prepare(i, previous)
@@ -79,6 +79,7 @@ export async function* runSummaryParts(plan, request, run, reauthorize, recovery
     }
     previous = await readCheckpoint(events)
     if (!previous.trim()) throw diagnosticError("missing_completion")
+    progress?.save(i+1, previous)
     diagnostics?.deadline?.checkpoint()
   }
 }
