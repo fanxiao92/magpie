@@ -33,7 +33,7 @@ Each isolated run sends once. The [recovery adapter](../../integrations/cindy-re
 
 ### Pi open admission and recovery
 
-The [backend](../../integrations/cindy-remote/src/backend.js) owns one [open queue](../../integrations/cindy-remote/src/open-gate.js) per remote host in its account. Only the Pi open RPC takes a slot. The limit is two simultaneous opens, or one when the supplier advertises one run. Each host has room for 64 waiters for up to 20 seconds. Cancellation, shutdown, saturation and timeout remove or reject waiters without dispatch. Polls, uploads, cleanup and tool replies bypass the queue.
+The [backend](../../integrations/cindy-remote/src/backend.js) owns one [open queue](../../integrations/cindy-remote/src/open-gate.js) per remote host in its account. Only the Pi open RPC takes a slot. After warmup the limit is two simultaneous opens, or one when the supplier advertises one run. Each host has room for 64 waiters for up to 20 seconds. Cancellation, shutdown, saturation and timeout remove or reject waiters without dispatch. Polls, uploads, cleanup and tool replies bypass the queue.
 
 Two consecutive pressure signals within 30 seconds pause opens for five seconds. These include opaque open refusals but exclude known access and invalid request errors. One queued request probes after the pause. Further failures increase the pause to ten and then fifteen seconds. Success resets the streak. The gate never creates requests or authorizes retries.
 
@@ -336,3 +336,17 @@ failed cleanup, cancellation or changed route stops this recovery.
 The branch_summary_sends and summary_hidden_sends counters describe private
 work. The foreground send count excludes it. The [fault tests](../../integrations/cindy-remote/test/native-session.test.mjs)
 check both JSON and streaming responses and each segment on the wire.
+
+## Warming a new plugin host
+
+The first authorized discovery or lease [warms the account relay](../../integrations/cindy-remote/src/core/cindy-shares.js).
+Concurrent callers share the online wait and each peer handshake. Their
+cancellation signals stay independent. A failed warmup is forgotten,
+and each lease checks the peer again before use.
+
+On a new backend the [Pi open queue](../../integrations/cindy-remote/src/open-gate.js)
+admits one real open per host until the first acknowledgement. A failure
+hands that slot to one waiter under the existing cooldown rules. Success
+restores the supplier-limited concurrency. The most recent 128 warmed host
+identifiers stay in memory. The open_warmup flag identifies cold opens.
+No speculative model call, new credential or background timer is required.

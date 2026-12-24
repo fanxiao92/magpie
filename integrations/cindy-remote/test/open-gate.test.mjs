@@ -182,3 +182,45 @@ test("failed probes cap the cooldown at 15 seconds and a successful probe resets
   assert.equal((await rejectOpen(gate, "a", "SERVER_BUSY")).open_cooldown_ms, 5000)
   assert.equal(clock.size(), 0)
 })
+
+test("a cold host admits one open, then two only after success, independent of other hosts",async t=>{
+  for(let generation=0;generation<2;generation++) {
+    const gate=createOpenGate()
+    t.after(()=>gate.close())
+    const first=Promise.withResolvers(), next=Promise.withResolvers(), started=[]
+    const d=createDiagnostics({write(){}})
+    const jobs=Array.from({length:5},(_,i)=>gate.run("one",{diagnostics:i===0?d:undefined},async()=>{
+      started.push(i)
+      await (i===0?first:next).promise
+    }))
+    await later()
+    try {
+      assert.deepEqual(started,[0])
+      assert.equal(await gate.run("other",{},()=>"ready"),"ready")
+      assert.equal(d.complete().open_warmup,true)
+      first.resolve()
+      await later()
+      assert.deepEqual(started,[0,1,2])
+    } finally {
+      first.resolve()
+      next.resolve()
+      await Promise.all(jobs)
+    }
+    assert.deepEqual(started,[0,1,2,3,4])
+    const warm=createDiagnostics({write(){}})
+    await gate.run("one",{diagnostics:warm},()=>true)
+    assert.equal(warm.complete().open_warmup,undefined)
+  }
+})
+
+test("a rejected cold open hands one slot to the next caller",async t=>{
+  const gate=createOpenGate(),next=Promise.withResolvers(),entered=[]
+  t.after(()=>gate.close())
+  const bad=assert.rejects(gate.run("host",{},busy))
+  const jobs=[1,2,3].map(i=>gate.run("host",{},()=>{ entered.push(i); return next.promise }))
+  await bad
+  await later()
+  try { assert.deepEqual(entered,[1]) }
+  finally { next.resolve(); await Promise.all(jobs) }
+  assert.deepEqual(entered,[1,2,3])
+})

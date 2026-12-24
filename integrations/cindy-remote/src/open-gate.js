@@ -13,14 +13,16 @@ function pressuresPeer(error) {
 }
 
 export function createOpenGate({now = () => performance.now(), schedule = setTimeout, clear = clearTimeout} = {}) {
-  const peers = new Map()
+  // Retain only successful peer IDs, independently of the active queues.
+  // A rebuilt backend starts cold. Never create a synthetic model run.
+  const peers = new Map(), warm = new Set()
   let closed = false
 
   function drain(p) {
     if (p.wakeup !== undefined) { clear(p.wakeup); p.wakeup = undefined }
     while (!closed && p.queue.length && !p.probing) {
       const item = p.queue[0]
-      if (p.active >= item.limit) return
+      if (p.active >= (p.ready ? item.limit : 1)) return
       const wait = p.until - now()
       if (wait > 0) {
         item.diagnostics?.mark({open_cooldown:true})
@@ -73,7 +75,7 @@ export function createOpenGate({now = () => performance.now(), schedule = setTim
     }
     if (!peers.has(key)) {
       if (peers.size >= maxPeers) throw diagnosticError("open_queue_full")
-      peers.set(key,{active:0,queue:[],failures:0,last:-Infinity,until:0,probing:false})
+      peers.set(key,{ready:warm.has(key),active:0,queue:[],failures:0,last:-Infinity,until:0,probing:false})
     }
     const p = peers.get(key)
     diagnostics?.stage("open_wait")
@@ -88,8 +90,15 @@ export function createOpenGate({now = () => performance.now(), schedule = setTim
       if (closed) throw diagnosticError("session_closed")
       diagnostics?.stage("opening")
       if (probe) diagnostics?.mark({open_probe:true})
+      if (!p.ready) diagnostics?.mark({open_warmup:true})
       try {
         const result = await open()
+        if (!closed && !signal?.aborted) {
+          p.ready = true
+          warm.delete(key)
+          if (warm.size >= maxPeers) warm.delete(warm.values().next().value)
+          warm.add(key)
+        }
         p.failures = p.until = 0
         return result
       } catch (error) {
@@ -119,6 +128,7 @@ export function createOpenGate({now = () => performance.now(), schedule = setTim
       for (const item of [...p.queue]) item.cancel(diagnosticError("session_closed"))
     }
     peers.clear()
+    warm.clear()
   }
   return {run, close}
 }

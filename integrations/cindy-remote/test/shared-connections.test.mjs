@@ -6,12 +6,12 @@ import { DeviceLinkClient, REMOTE_AGENT_CHANNEL } from "../src/core/cindy-upstre
 const account = () => ({ device: { id: "fixture-device", name: "fixture" } })
 const session = () => ({ endpoints: { link: "https://fixture.invalid" }, authorizationScheme: "ProviderShareGuest", getToken: async () => "private-fixture-credential" })
 const share = (suffix = "1") => ({ status: "active", shareId: "11111111-1111-4111-8111-11111111111" + suffix, hostDeviceId: "fixture-host" })
-function fixture(t, { beforeOpen = async () => {} } = {}) {
+function fixture(t, { beforeOpen = async () => {}, online = async () => {} } = {}) {
   const original = new Map(), state = new WeakMap()
   let starts = 0, stops = 0, opens = 0, closes = 0, invokes = 0
   const methods = {
     start() { starts++; state.set(this, { peers: new Set(), stopped: false }) },
-    waitUntilOnline: async function () {},
+    waitUntilOnline: online,
     isLinkReady(peer) { return state.get(this).peers.has(peer) },
     openLink: async function (peer) { opens++; await beforeOpen(); state.get(this).peers.add(peer); return {} },
     invoke: async function (peer) {
@@ -193,4 +193,40 @@ test("a peer lost just after a handshake fails readiness without stopping a sibl
   assert.equal(f.stops,0)
   assert.equal(f.closes,0)
   first.close(); sibling.close()
+})
+
+test("a cold account shares one online wait and warms each peer independently",async t=>{
+  const online=Promise.withResolvers(), firstPeer=Promise.withResolvers()
+  let waits=0, handshakes=0
+  const f=fixture(t,{online:()=>{ waits++; return online.promise },
+    beforeOpen:()=>{if (++handshakes===1) return firstPeer.promise}})
+  const a=account(),s=session(),ctl=new AbortController()
+  t.after(()=>shares.closeSharedConnections(a))
+  const connect=(id,signal)=>shares.connectShare(a,s,share(id),{shared:true,signal})
+  const cancelled=assert.rejects(connect("1",ctl.signal),{name:"AbortError"})
+  const followers=Array.from({length:5},()=>connect("1"))
+  const other=connect("2")
+  ctl.abort()
+  online.resolve()
+  try { (await other).close() } finally { firstPeer.resolve() }
+  await cancelled
+  for (const lease of await Promise.all(followers)) lease.close()
+  assert.equal(waits,1)
+  assert.equal(f.opens,2)
+  assert.equal(f.starts,1)
+})
+
+test("a rejected relay warmup is shared and the next checkout can recover",async t=>{
+  let waits=0
+  const f=fixture(t,{online:async()=>{if(++waits===1)throw Error("offline")}})
+  const a=account(),s=session()
+  t.after(()=>shares.closeSharedConnections(a))
+  const connect=()=>shares.connectShare(a,s,share(),{shared:true})
+  const results=await Promise.allSettled([connect(),connect(),connect()])
+  for(const result of results) assert.equal(result.status,"rejected")
+  assert.equal(f.opens,0)
+  const lease=await connect()
+  assert.equal(waits,2)
+  assert.equal(f.opens,1)
+  lease.close()
 })

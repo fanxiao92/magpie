@@ -112,7 +112,16 @@ async function readySharedPeer(account, state, peer, signal) {
     }
   };
   check();
-  await waitForCaller(client.waitUntilOnline(15_000), signal);
+  // Catalog discovery and concurrent turns can arrive together on a new
+  // host. Warm the account relay once, then share only same-peer handshakes.
+  // Each caller keeps its own cancellation and authorization lifetime.
+  if (!state.online) {
+    const pending = Promise.resolve(client.waitUntilOnline(15_000));
+    state.online = pending;
+    const clear = () => { if (state.online === pending) state.online = undefined; };
+    pending.then(clear, clear);
+  }
+  await waitForCaller(state.online, signal);
   check();
   if (!client.isLinkReady(peer)) {
     let opening = state.opening.get(peer);
@@ -127,6 +136,9 @@ async function readySharedPeer(account, state, peer, signal) {
     await waitForCaller(opening, signal);
   }
   check();
+  if (!client.isLinkReady(peer)) {
+    throw Object.assign(new Error("Shared peer is no longer ready"), { code: "NOT_CONNECTED" });
+  }
 }
 
 async function sharedConnection(account, session, share, signal) {
@@ -159,7 +171,7 @@ async function sharedConnection(account, session, share, signal) {
     // Restore only this peer on the account's existing relay. Never stop or
     // replace the client that sibling runs are still using.
     await readySharedPeer(account, state, peer, signal);
-    if (released || !client.isLinkReady(peer)) {
+    if (released) {
       throw Object.assign(new Error("Shared peer is no longer ready"), { code: "NOT_CONNECTED" });
     }
   }, close: () => { released = true; } };
