@@ -10,7 +10,7 @@ const fault = fields => Object.assign(new Error(secret), fields)
 const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"owner"} }
 
 // Exercise the real Chat -> backend -> open/close -> recovery path without a live relay.
-async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect, closeReceipt } = {}) {
+async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect, closeReceipt, probe } = {}) {
   const calls = [], waits = [], logs = [], opens = [], sends = [], pending = new Map()
   const ctl = new AbortController()
   let lists = 0
@@ -25,14 +25,18 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
         calls.push(name)
         if (name === "open") opens.push(op)
         if (name === "send") sends.push(op.payload.json[0].content[0].text)
+        if (probe && name==="poll" && op.waitMs===0) return probe(op,opens.at(-1),ctl)
         const error = await fail?.(name, opens.length, ctl)
         if (error) throw error
         if (name === "close" && closeReceipt !== undefined) return closeReceipt
         if (name === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
           localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
         if (name === "open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
-        if (name === "send") pending.get(op.runId).push({t:"result",callId:op.callId,ok:true},
-          {t:"event",event:{type:"done",data:{result:"answer"}}})
+        if (name === "send") {
+          if (!pending.has(op.runId)) pending.set(op.runId,[])
+          pending.get(op.runId).push({t:"result",callId:op.callId,ok:true},
+            {t:"event",event:{type:"done",data:{result:"answer"}}})
+        }
         if (name === "poll") {
           const {runId,cursor} = op.runs[0]
           const frames = pending.get(runId).splice(0)
@@ -414,3 +418,54 @@ test("a startup retry cannot move a fresh request to another peer",async t=>{
   assert.equal(f.opens.length,1)
   assert.equal(f.sends.length,0)
 })
+
+const stallOpen=(op,n)=>op==="open" && n===1 ? new Promise(()=>{}) : undefined
+const absent=runId=>({runs:[{runId,from:0,cursor:0,missing:true}]})
+for(const stream of [false,true]) test("an opening timeout verifies absence and closes before a single reopen, stream="+stream,async t=>{
+  const f=await fixture(t,{fail:stallOpen,probe(op,open){
+    assert.deepEqual(op.runs,[{runId:open.runId,cursor:0}])
+    return absent(open.runId)
+  }})
+  const result=await f.ask({stream},undefined,{opening:75})
+  assert.equal(result.status,200)
+  assert.deepEqual(f.calls.filter(x=>["open","close","check","wait","send"].includes(x)),
+    ["open","check","close","wait","check","open","send","close"])
+  assert.notEqual(f.opens[0].runId,f.opens[1].runId)
+  assert.deepEqual(f.opens[0].payload,f.opens[1].payload)
+  assert.deepEqual(f.sends,[secret])
+  assert.equal(f.logs.at(-1).open_run_state,"missing")
+  assert.equal(f.logs.at(-1).recovery_mode,"open_retry")
+})
+
+test("a lost open acknowledgement consumes the original started frame once",async t=>{
+  const f=await fixture(t,{fail:(op,n)=>op==="open" && n===1 && fault({code:"NOT_CONNECTED"}),
+    probe(op,open){
+      const data=Buffer.from(JSON.stringify({t:"started",handle:{id:"native"}})+"\n")
+      return {runs:[{runId:open.runId,from:0,cursor:data.length,data:data.toString("base64")}]}
+    }})
+  const response=await f.ask()
+  assert.equal(response.status,200)
+  assert.equal(f.opens.length,1)
+  assert.deepEqual(f.waits,[])
+  assert.deepEqual(f.sends,[secret])
+  assert.equal(f.logs.at(-1).open_run_state,"live")
+})
+
+for (const mode of ["unknown","foreign","done","bad offset","negative close","abort","denied","twice"]) {
+  test("opening timeout guard: "+mode,async t=>{
+    const f=await fixture(t,{fail:op=>op==="open" && fault({code:"INVOKE_TIMEOUT",...(mode==="denied"?{status:403}:{})}),
+      closeReceipt:mode==="negative close"?{closed:false}:undefined,
+      probe(op,{runId},ctl){
+        if(mode==="abort") ctl.abort()
+        if(mode==="unknown") throw fault({code:"NOT_CONNECTED"})
+        if(mode==="foreign") return absent("other")
+        if(mode==="done") return {runs:[{runId,cursor:0,done:true}]}
+        if(mode==="bad offset") return {runs:[{runId,cursor:7,missing:true}]}
+        return absent(runId)
+      }})
+    assert.ok((await f.ask()).status>=400)
+    assert.equal(f.opens.length,mode==="twice"?2:1)
+    assert.equal(f.sends.length,0)
+    if(mode==="denied") assert.equal(f.calls.includes("check"),false)
+  })
+}

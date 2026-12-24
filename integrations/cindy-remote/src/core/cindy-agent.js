@@ -7,7 +7,7 @@ import { promisify, isDeepStrictEqual } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult, parseRemoteAgentStreamItem } from "./cindy-upstream/link.js";
 import { diagnosticError, clientError } from "../diagnostics.js";
-import { createPollRecovery, describeOpenFailure, validGroupSwitchToken } from "../recovery.js";
+import { createPollRecovery, describeOpenFailure, untilCancelled, validGroupSwitchToken } from "../recovery.js";
 import { boundedOnAbort } from "../turn-deadline.js";
 
 const compress = promisify(gzip);
@@ -102,6 +102,25 @@ function pendingRequest(request) {
   return { permissionId: inner.requestId };
 }
 
+// Poll reads by offset. Reuse the verified batch as the first normal poll.
+// A missing row must refer to our exact run and contain no consumed bytes.
+async function probeOpen(connection,runId,signal) {
+  const timeout = AbortSignal.timeout(5000);
+  const probe = signal ? AbortSignal.any([signal,timeout]) : timeout;
+  try {
+    await untilCancelled(() => connection.reconnect(),probe);
+    const op = { op:"poll",runs:[{runId,cursor:0}],waitMs:0,maxBytes:256*1024 };
+    const raw = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,[op],5000),probe);
+    probe.throwIfAborted();
+    const batch = parseRemoteAgentPollResult(raw);
+    const [run] = batch.runs;
+    if (batch.runs.length !== 1 || run.runId !== runId || run.from || run.cursor !== Buffer.from(run.data ?? "","base64").length) return;
+    if (run.missing) return run.cursor === 0 ? { state:"missing" } : undefined;
+    if (raw.runs[0].missing != null && raw.runs[0].missing !== false) return;
+    if (!run.done) return { state:"live",batch };
+  } catch { /* Unknown status cannot authorize a new run. */ }
+}
+
 /** Existing remote-agent v1 protocol, isolated to client-declared tools.
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
@@ -128,7 +147,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
-  let cleaning = false, startup;
+  let cleaning = false, startup, opening, firstPoll;
   const dispatch = async operation => {
     const cleanup = operation.op === "close" || operation.method === "abort";
     if (!cleanup) {
@@ -138,6 +157,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     if (operation.op === "open") {
       // A failed upload is not a dispatched open. Once invoked, even a
       // timed-out open may need cleanup.
+      if (agentKind === "pi" && recovery?.canRetryStart && !recovery.segmented && !recovery.sendDispatched) {
+        opening = diagnostics?.deadline?.watchOpening?.(signal);
+      }
       opened = true;
       diagnostics?.mark({ open_dispatched: true });
     }
@@ -149,7 +171,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const pending = connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout);
       // Release the open gate even when an RPC ignores cancellation. Give
       // close a short chance to acknowledge a checkpoint before releasing.
-      const result = await boundedOnAbort(pending, startup?.signal ?? signal, cleanup ? 750 : 0);
+      const watch = operation.op === "open" ? opening : startup;
+      const result = await boundedOnAbort(pending, watch?.signal ?? signal, cleanup ? 750 : 0);
+      if (operation.op === "open") watch?.check();
       ok = true;
       return result;
     }
@@ -157,11 +181,14 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       // Opening also includes local encoding and possible chunk uploads.
       // Only a failure of the actual open RPC can authorize an open retry.
       if (operation.op === "open" && agentKind === "pi" && recovery) {
-        recovery.openFailure = describeOpenFailure(error);
+        recovery.openFailure = describeOpenFailure(opening?.expired ? opening.signal.reason : error);
       }
       throw error;
     }
-    finally { if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, performance.now() - began, timeout, ok); }
+    finally {
+      if (operation.op === "open") opening?.finish();
+      if (!cleaning) diagnostics?.operation(operation.op === "call" ? operation.method : operation.op, performance.now() - began, timeout, ok);
+    }
   };
   const invoke = async operation => {
     if (operation.payload?.json && (operation.op === "open" || operation.op === "reply")) {
@@ -232,8 +259,28 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     } else {
       diagnostics?.stage("opening");
       onStage("opening");
-      await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
-      diagnostics?.mark({ open_acknowledged: true });
+      try {
+        await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
+        diagnostics?.mark({ open_acknowledged: true });
+      } catch (error) {
+        const failure = recovery?.openFailure;
+        const canProbe = recovery?.canRetryStart && !recovery.segmented && !recovery.sendDispatched &&
+          failure?.detail === "transport" && ["timeout","connection_lost"].includes(failure.kind);
+        const timedOut = opening?.expired, openLag = opening?.lag;
+        opening = undefined;
+        if (!canProbe || signal?.aborted) throw error;
+        const result = await probeOpen(connection,runId,signal);
+        diagnostics?.mark({open_run_state:result?.state ?? "unknown"});
+        signal?.throwIfAborted();
+        if (!result?.batch) {
+          failure.missing = result?.state === "missing";
+          if (timedOut && !result) diagnostics?.deadline?.failOpening(openLag);
+          throw error;
+        }
+        firstPoll = result.batch;
+        delete recovery.openFailure;
+      }
+      opening = undefined;
       if (agentKind === "pi" && recovery?.canRetryStart && !recovery.segmented && !recovery.sendDispatched) {
         startup = diagnostics?.deadline?.watchStartup?.(signal);
       }
@@ -250,8 +297,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
       const wasDelivered = delivered;
       atBoundary = eligible && observed && !pending.length && !awaiting.length;
-      const polled = parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
+      const polled = firstPoll ?? parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
         connection.reconnect ? () => connection.reconnect() : undefined, startup?.signal));
+      firstPoll = undefined;
       startup?.check();
       atBoundary = false;
       let batchBytes = 0;

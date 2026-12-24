@@ -271,6 +271,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
         else if (lifecycle.has(key) && typeof value === "boolean") meta[key] = value
         else if (key === "authorization_step" && ["credential","refresh","share_list","share_session"].includes(value)) state[key] = value
         else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
+        else if (key === "open_run_state" && ["live","missing","unknown"].includes(value)) meta.open_run_state = value
         else if (key === "open_failure_detail") state[key] = safeOpenDetail(value)
         else if (key === "open_failure_kind") {
           state[key] = ["unclassified", "remote_error", "http_rejection", "other_rejection"].includes(value) ? value : safeReason(value)

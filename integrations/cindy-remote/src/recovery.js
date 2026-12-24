@@ -99,6 +99,11 @@ function modeFor(error, recovery, exposed, signal) {
   }
   const rejected = recovery.openFailure
   if (rejected && (!rejected.closed || recovery.sendDispatched || ["policy","request","rate_limit","ambiguous"].includes(rejected.detail))) return undefined
+  // A lost open acknowledgement is special. Only a same-run absence
+  // receipt followed by a confirmed close permits one new run.
+  if (rejected && ["timeout","connection_lost"].includes(rejected.kind)) {
+    return rejected.missing && recovery.canRetryStart ? "open_retry" : undefined
+  }
   if (failure.reason === "unknown" && rejected?.closed &&
       (["capacity","temporary"].includes(rejected.detail) ||
         (rejected.detail === "generic" && ["unclassified","remote_error"].includes(rejected.kind)))) return "open_retry"

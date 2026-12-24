@@ -8,7 +8,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   const budgets = { ...limits, ...overrides }
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
-  let startup
+  let startup, opening
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -36,6 +36,25 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     budget = budgets[kind]
     schedule()
   }
+  // Keep the request clock alive long enough to verify a lost open ACK.
+  // Retain the actual stage deadline, including time spent preparing payloads.
+  function watchOpening(parent) {
+    check()
+    if (stopped || signal.aborted || kind !== "opening" || due >= firstDue) return
+    const end = due
+    due = firstDue
+    kind = "first_content"
+    budget = budgets.first_content
+    schedule()
+    return opening = watch(parent,end,"Pi open timed out",()=>{ opening = undefined })
+  }
+  function failOpening(lag) {
+    check()
+    if (stopped || signal.aborted) return
+    expired = { deadline_kind:"opening", deadline_ms:budgets.opening, deadline_lag_ms:lag }
+    controller.abort(new DOMException("Pi open timed out","TimeoutError"))
+  }
+
   // An initial Pi start may time out without cancelling the whole turn.
   // Keep the original first-output deadline running across backoff and
   // reauthorization. Poll retries cannot renew this run's startup budget.
@@ -43,11 +62,18 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     check()
     const ms = budgets.waiting_start
     if (!ms || stopped || signal.aborted || now()+ms >= firstDue) return
-    const local = new AbortController(), end = now()+ms
+    return startup = watch(parent,now()+ms,"Pi startup timed out",()=>{ startup = undefined })
+  }
+  function watch(parent,end,message,release) {
+    const local = new AbortController()
     const combined = AbortSignal.any([parent ?? signal,local.signal])
-    const expire = () => local.abort(new DOMException("Pi startup timed out","TimeoutError"))
-    const timer = setTimeout(expire,ms)
-    startup = {
+    let lag
+    const expire = () => {
+      lag ??= Math.max(0,Math.round(now()-end))
+      local.abort(new DOMException(message,"TimeoutError"))
+    }
+    const timer = setTimeout(expire,Math.max(1,Math.ceil(end-now())))
+    return {
       signal:combined,
       check() {
         check()
@@ -55,11 +81,12 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
         combined.throwIfAborted()
       },
       get expired() { return local.signal.aborted && combined.reason === local.signal.reason },
-      finish() { clearTimeout(timer); startup = undefined },
+      get lag() { return lag },
+      finish() { clearTimeout(timer); release() },
     }
-    return startup
   }
   function finish() {
+    opening?.finish()
     startup?.finish()
     stopped = true
     clear()
@@ -68,7 +95,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
-    signal, stage, finish, watchStartup, firstBudget: budgets.first_content, get expired() { return expired },
+    signal, stage, finish, watchStartup, watchOpening, failOpening, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {
       check()

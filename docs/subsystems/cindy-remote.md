@@ -310,3 +310,15 @@ pruning budget and a 256 KiB limit per record. A corrupt or missing record
 falls back to an earlier valid checkpoint or fresh planning. Revocation
 clears the cache. A hit still requires live authorization and a fresh size
 check before sending. Diagnostics report only the count in segments_reused.
+
+## Verifying a lost Pi open acknowledgement
+
+For an initial unsent Pi open, a timeout or lost connection can leave a
+live run. The [remote core](../../integrations/cindy-remote/src/core/cindy-agent.js)
+reconnects the same peer and polls the original run from zero within five
+seconds. A live batch enters the ordinary parser once, including handle
+and context checks. Only a matching empty missing receipt and confirmed
+close permit a new open after backoff and fresh authorization. Unknown
+status, failed cleanup and cancellation stop recovery. The parent
+first-content deadline covers the probe and retry. The open_run_state
+diagnostic is live, missing or unknown.
