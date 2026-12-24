@@ -31,6 +31,8 @@ var pathsSeen struct {
 	at    time.Time
 	list  string // plugins.json's stamp the paths were found under
 	stamp string
+	known string // last file stamps, without temporary read warnings
+	held  []string
 }
 
 // seenStamp is what the host loaded the plugins from: plugins.json and
@@ -42,21 +44,27 @@ func seenStamp() string { return listStamp() + "|" + pathsStamp() }
 // added by its path: their names, times and sizes. Walked at most once a
 // pathsEvery, unless plugins.json changed since.
 func pathsStamp() string {
-	ls := listStamp()
+	stamp, _, _ := pathSnapshot(listStamp())
+	return stamp
+}
+
+// The comparison without read warnings is valid only if every slow
+// plugin had a previous walk. Keep the raw stamp for cold starts.
+func pathSnapshot(ls string) (string, string, []string) {
 	pathsSeen.Lock()
 	defer pathsSeen.Unlock()
 	if pathsSeen.list == ls && time.Since(pathsSeen.at) < pathsEvery {
-		return pathsSeen.stamp
+		return pathsSeen.stamp, pathsSeen.known, pathsSeen.held
 	}
-	var b strings.Builder
+	var b, known strings.Builder
+	var held []string
+	valid := true
 	for _, e := range list().Plugins {
 		if e.Off || !IsPath(e.Spec) {
 			continue
 		}
-		// a plugin with a read that doesn't come back (onPath), the walk
-		// or any other, stamps as held beside its last walk: the host
-		// leaves it out while it is, and starts again with it once it can
-		// be read
+		// A cold host skips a held plugin. Keep its last successful
+		// walk separately so a running host can ignore a short delay.
 		root := Target(e.Spec)
 		files, err := onPath(root, "walk", func() (string, error) {
 			var w strings.Builder
@@ -64,12 +72,56 @@ func pathsStamp() string {
 			return w.String(), nil
 		})
 		if err != nil || Held(root) != "" {
+			if len(held) == 0 {
+				known.WriteString(b.String())
+			}
+			held = append(held, e.Spec)
+			valid = valid && err == nil && files != ""
 			fmt.Fprintf(&b, "%s\x00held\n", root)
+		}
+		if len(held) > 0 {
+			known.WriteString(files)
 		}
 		b.WriteString(files)
 	}
 	pathsSeen.at, pathsSeen.list, pathsSeen.stamp = time.Now(), ls, b.String()
-	return pathsSeen.stamp
+	pathsSeen.known, pathsSeen.held = "", nil
+	if valid && len(held) > 0 {
+		pathsSeen.known, pathsSeen.held = known.String(), held
+	}
+	return pathsSeen.stamp, pathsSeen.known, pathsSeen.held
+}
+
+// A transient held marker and its removal must not restart a working
+// host twice. Never hide a changed file, configuration or dependency.
+// listSeen is locked. A launch may hold hostMu while reading the list.
+func deferPathRead(now time.Time, ls string, held []string) bool {
+	if listSeen.readDeadline.IsZero() {
+		listSeen.readDeadline = now.Add(15 * time.Second)
+	}
+	if !now.Before(listSeen.readDeadline) {
+		return false
+	}
+	if !hostMu.TryLock() {
+		return true
+	}
+	defer hostMu.Unlock()
+	if current == nil || !current.alive() || current.listKey != ls {
+		return false
+	}
+	for _, spec := range held {
+		loaded := false
+		for _, item := range current.loaded {
+			if item.Spec == spec && item.Error == "" {
+				loaded = true
+				break
+			}
+		}
+		if !loaded {
+			return false
+		}
+	}
+	return true
 }
 
 // stampPath writes root's files to b: root itself when it is a file, else

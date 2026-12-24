@@ -191,3 +191,144 @@ func TestPathPluginEditWaitsForToolReply(t *testing.T) {
 		t.Fatal("removing a plugin must not wait for a reply")
 	}
 }
+
+// Model an overdue onPath read without hanging a real Windows file.
+func holdPluginWalk(t *testing.T, dir string) func() {
+	t.Helper()
+	pathGates.Lock()
+	g := pathGates.m[dir]
+	if g == nil || g.busy != nil {
+		pathGates.Unlock()
+		t.Fatal("missing idle walk gate")
+	}
+	g.busy = make(chan struct{})
+	g.started = time.Now().Add(-time.Minute)
+	pathGates.Unlock()
+	free := func() {
+		pathGates.Lock()
+		defer pathGates.Unlock()
+		if g.busy != nil {
+			close(g.busy)
+			g.busy = nil
+			g.told = false
+		}
+	}
+	t.Cleanup(free)
+	return free
+}
+
+func pathReadFixture(t *testing.T) (string, string) {
+	t.Helper()
+	storeSandbox(t)
+	every := pathsEvery
+	pathsEvery = 0
+	t.Cleanup(func() { pathsEvery = every })
+	dir := t.TempDir()
+	file := filepath.Join(dir, "index.js")
+	if err := os.WriteFile(file, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(List{Plugins: []Entry{{Spec: dir}}})
+	writeList(t, string(b))
+	seeList(true)
+	prev := hostStale.Swap(false)
+	hostMu.Lock()
+	old := current
+	current = &host{dead: make(chan struct{}), loaded: []Loaded{{Spec: dir, CindyReady: true}}, listKey: listStamp()}
+	hostMu.Unlock()
+	t.Cleanup(func() {
+		hostMu.Lock()
+		current = old
+		hostMu.Unlock()
+		hostStale.Store(prev)
+		seeList(false)
+	})
+	return dir, file
+}
+
+func TestShortPathReadKeepsServing(t *testing.T) {
+	dir, file := pathReadFixture(t)
+	free := holdPluginWalk(t, dir)
+	for range 3 {
+		if checkList() || hostStale.Load() {
+			t.Fatal("read delay alone must not replace a loaded host")
+		}
+	}
+	free()
+	if checkList() || hostStale.Load() {
+		t.Fatal("unchanged recovery triggered another host")
+	}
+	if err := os.WriteFile(file, []byte("actual edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !checkList() || !hostStale.Swap(false) || checkList() {
+		t.Fatal("lost or repeated a real edit")
+	}
+}
+
+func TestPathReadCannotHideRemoval(t *testing.T) {
+	dir, _ := pathReadFixture(t)
+	holdPluginWalk(t, dir)
+	if checkList() {
+		t.Fatal("short read caused replacement")
+	}
+	writeList(t, "{}")
+	if !checkList() || !hostStale.Swap(false) {
+		t.Fatal("removing the plugin was delayed")
+	}
+}
+
+func TestPathReadGraceIsBounded(t *testing.T) {
+	dir, _ := pathReadFixture(t)
+	free := holdPluginWalk(t, dir)
+	if checkList() {
+		t.Fatal("no grace")
+	}
+	listSeen.Lock()
+	listSeen.readDeadline = time.Now().Add(-time.Second)
+	listSeen.Unlock()
+	if !checkList() || !hostStale.Swap(false) || checkList() {
+		t.Fatal("persistent failure must be observed once")
+	}
+	free()
+	if !checkList() || !hostStale.Swap(false) || checkList() {
+		t.Fatal("recovery must be observed once")
+	}
+}
+
+func TestPathReadNeedsAWorkingHost(t *testing.T) {
+	dir, _ := pathReadFixture(t)
+	holdPluginWalk(t, dir)
+	hostMu.Lock()
+	current.loaded[0].Error = "not loaded"
+	hostMu.Unlock()
+	if !checkList() || !hostStale.Load() {
+		t.Fatal("cold failure hidden")
+	}
+}
+
+func TestPathReadCannotHideSiblingEdit(t *testing.T) {
+	dir, _ := pathReadFixture(t)
+	sibling := filepath.Join(t.TempDir(), "sibling.js")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(sibling, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("before")
+	b, _ := json.Marshal(List{Plugins: []Entry{{Spec: dir}, {Spec: sibling}}})
+	writeList(t, string(b))
+	seeList(true)
+	hostMu.Lock()
+	current.listKey = listStamp()
+	hostMu.Unlock()
+	holdPluginWalk(t, dir)
+	if checkList() {
+		t.Fatal("no grace for loaded plugin")
+	}
+	write("different size")
+	if !checkList() || !hostStale.Swap(false) {
+		t.Fatal("sibling edit was hidden")
+	}
+}

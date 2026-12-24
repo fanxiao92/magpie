@@ -656,3 +656,18 @@ that can't be asked counts the CLI as there, and its authorize says what
 is missing, as before. Where the CLI goes and how it is kept current is
 the plugin's. Tests: `TestPluginInstallsItsCLI`,
 `TestPluginSignInInstallsItsCLI`.
+
+## Transient path reads on a running host
+
+A read that passes the one-second path wait still reports a held plugin.
+[checkList](../../internal/plugin/store.go) allows up to 15 seconds for
+that warning alone to clear when a prior walk is available, the files
+and configuration still match and the serving host loaded the plugin.
+Repeated checks do not extend the deadline. A clean read of unchanged
+files during that grace period avoids both replacement launches.
+
+Cold loads still skip unreadable paths. A persistent hold, a changed
+sibling or a list edit retains the normal replacement behavior. The
+separate grace for active tool replies still applies to ordinary edits.
+See [path snapshots](../../internal/plugin/pathstamp.go) and
+[host transition tests](../../internal/plugin/pathstamp_test.go).

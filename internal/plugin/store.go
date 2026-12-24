@@ -358,6 +358,7 @@ var listSeen struct {
 	host         string
 	set          bool
 	pathDeadline time.Time
+	readDeadline time.Time
 }
 
 // seeList notes the current list and what the host loads from it
@@ -372,6 +373,7 @@ func seeList(set bool) {
 	listSeen.Lock()
 	listSeen.stamp, listSeen.host, listSeen.set = st, hp, set
 	listSeen.pathDeadline = time.Time{}
+	listSeen.readDeadline = time.Time{}
 	listSeen.Unlock()
 }
 
@@ -431,11 +433,18 @@ var hostStale atomic.Bool
 // listed last, here or by the other magpie (keepListedMeanwhile). It says
 // whether they changed.
 func checkList() bool {
-	st := seenStamp()
+	ls := listStamp()
+	raw, known, held := pathSnapshot(ls)
+	st := ls + "|" + raw
 	listSeen.Lock()
 	first := !listSeen.set
 	moved := listSeen.set && listSeen.stamp != st
 	prev, was := listSeen.stamp, listSeen.host
+	if moved && len(held) > 0 && prev == ls+"|"+known && deferPathRead(time.Now(), ls, held) {
+		listSeen.Unlock()
+		return false
+	}
+	listSeen.readDeadline = time.Time{}
 	// Keep comparing the old stamp until the host can be replaced. Never
 	// delay a list, installed dependency or explicit lifecycle change.
 	if moved && pathEditOnly(prev, st) && deferPathReload(time.Now()) {
