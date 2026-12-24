@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { createCheckpoints } from "../src/compact-checkpoints.js"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
+import { turnDeadline } from "../src/turn-deadline.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 
 function fixture(t, {stream=false, compact=true, park=true} = {}) {
@@ -80,10 +81,16 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         if (f.more) queue.push(callback(f.more))
         else queue.push(frame("done",{result:"finished"}))
       }
+      if (op.op==="close" && f.noReceipt && f.opens().length>1 && op.runId===f.opens().at(-1)?.runId) return f.noReceipt()
       if (op.op==="close" && f.failClose) throw Error("close failed")
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0], frames=runs.get(runId).splice(0)
         if (!frames.length && f.abortMode) { f.ctl.abort(); throw f.ctl.signal.reason }
+        if (f.stall && frames[0]?.t==="started") {
+          f.stall--
+          if (f.onStall) f.onStall()
+          return new Promise(()=>{})
+        }
         assert.ok(frames.length)
         const data=Buffer.from(frames.map(x=>JSON.stringify(x)+"\n").join(""))
         return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
@@ -100,8 +107,9 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
   t.after(()=>{f.backend.close();rmSync(dir,{recursive:true,force:true})})
   f.ask=async(backend=f.backend)=>{
     const route=f.route ??= (await backend.catalog())[0]
-    const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
-    const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,f.ctl?.signal,d,f.session)
+    const deadline=f.limits && turnDeadline(f.ctl?.signal,f.limits)
+    const d=createDiagnostics({deadline,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+    const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,deadline?.signal ?? f.ctl?.signal,d,f.session)
     const text=await res.text()
     if (!res.ok) return {error:JSON.parse(text).error}
     if (!stream) return JSON.parse(text)
@@ -676,4 +684,77 @@ test("a replacement parked on another tool keeps its own lease",async t=>{
   assert.ok(!(await f.ask()).error)
   assert.equal(f.opens().length,2)
   assert.equal(f.logs.at(-1).run_resumed,true)
+})
+
+for(const stream of [true,false]) test("an unsent startup timeout releases only the verified tool claim, stream="+stream,async t=>{
+  const f=fixture(t,{stream})
+  await f.result()
+  f.restart()
+  f.backend.recovery.maxAttempts=1
+  f.stall=1
+  f.limits={waiting_start:60}
+  assert.equal((await f.ask()).error.reason,"timeout")
+  assert.equal(f.logs.at(-1).checkpoint_released,true)
+  assert.equal(f.logs.at(-1).model_send_attempts,0)
+  assert.equal(f.sends().length,1)
+  f.restart()
+  f.limits=undefined
+  if(stream) f.messages.push({role:"user",content:"keep newest instruction"})
+  assert.equal((await f.ask()).cindy_context.epoch,1)
+  assert.equal(f.sends().length,2)
+  assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,f.native)
+  const suffix=f.sends()[1].payload.json[0].content[0].text
+  assert.match(suffix,/actual output/)
+  assert.doesNotMatch(suffix,/initial history/)
+  if(stream)assert.match(suffix,/keep newest instruction/)
+  assert.equal(f.logs.at(-1).checkpoint_consumed,true)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+})
+
+for (const fault of ["missing","negative","cancel","uncertain send"]) test("keep the claim spent after "+fault,async t=>{
+  const f=fixture(t)
+  await f.result()
+  f.restart()
+  f.backend.recovery.maxAttempts=1
+  f.limits={waiting_start:65}
+  if(fault==="uncertain send") f.sendFail=true
+  else f.stall=1
+  if(fault==="missing") f.noReceipt=()=>undefined
+  if(fault==="negative") f.noReceipt=()=>({closed:false})
+  if(fault==="cancel"){f.ctl=new AbortController();f.onStall=()=>f.ctl.abort()}
+  assert.ok((await f.ask()).error)
+  assert.notEqual(f.logs.at(-1).checkpoint_released,true)
+  f.restart()
+  f.ctl=f.limits=undefined
+  assert.ok((await f.ask()).error)
+  assert.equal(f.logs.at(-1).checkpoint_duplicate,true)
+  assert.equal(f.opens().length,2)
+  assert.equal(f.sends().length,fault==="uncertain send"?2:1)
+})
+
+for(const disk of [true,false]) test("only a current unsent owner may return a checkpoint, disk="+disk,t=>{
+  const dir=disk?mkdtempSync(join(tmpdir(),"mp-reserve-")):undefined
+  const cache=createCheckpoints({directory:dir})
+  const other=disk?createCheckpoints({directory:dir}):cache
+  t.after(()=>{cache.close();other.close();if(dir)rmSync(dir,{recursive:true,force:true})})
+  const native={nativeId:"n",task:"t",runId:"old",context:{epoch:1},awaiting:[]}
+  assert.ok(cache.save("scope","call",native))
+  const first=cache.takeTool("scope","call")
+  assert.throws(()=>other.takeFollowup("scope","call"))
+  assert.ok(first.claim.release())
+  const second=other.takeTool("scope","call")
+  assert.equal(first.claim.release(),false)
+  assert.throws(()=>first.claim.dispatch())
+  second.claim.dispatch()
+  assert.equal(second.claim.release(),false)
+  assert.throws(()=>cache.takeTool("scope","call"))
+  second.claim.consume()
+  assert.throws(()=>cache.takeTool("scope","call"))
+  assert.equal(cache.takeFollowup("scope","call"),undefined)
+  assert.ok(cache.save("scope","other",native))
+  const stale=cache.takeTool("scope","other")
+  other.clear()
+  assert.equal(stale.claim.release(),false)
+  assert.throws(()=>stale.claim.dispatch())
+  assert.equal(other.takeTool("scope","other"),undefined)
 })

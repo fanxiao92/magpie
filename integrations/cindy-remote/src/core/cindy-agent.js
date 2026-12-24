@@ -1,3 +1,4 @@
+import { confirmedClose } from "../compact-checkpoints.js";
 import { chunkSize, uploadChunks } from "../chunk-upload.js";
 import { userMessage, toolContent } from "../images.js";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -233,6 +234,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       onStage("opening");
       await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
       diagnostics?.mark({ open_acknowledged: true });
+      if (history) history.waitingStart = true;
       diagnostics?.stage("waiting_start");
     }
     let textBatches = 0;
@@ -277,6 +279,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           } else if (item.t === "event" && item.event?.type === "text") hasText = true;
           else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
           if (item.t === "started") {
+            if (history) history.waitingStart = false;
             if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
             remember(item.handle?.id);
           }
@@ -379,6 +382,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               ], caps, dispatch, signal, diagnostics, connection);
             diagnostics?.deadline?.check();
             signal?.throwIfAborted();
+            history?.claim?.dispatch();
             sent = true;
             if (recovery) recovery.sendDispatched = true;
             diagnostics?.stage("sending");
@@ -395,6 +399,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               }
               throw error;
             }
+            history?.claim?.consume();
             diagnostics?.mark({ send_acknowledged: true });
             diagnostics?.stage("waiting_completion");
           } else if (item.t === "event" && sent) {
@@ -470,7 +475,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const began = performance.now();
       try {
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
-        const closed = result !== false && result?.ok !== false && result?.closed !== false;
+        const closed = confirmedClose(result);
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
         if (closed && history) {
           history.closed = true;

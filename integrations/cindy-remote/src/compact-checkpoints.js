@@ -8,6 +8,12 @@ import { remoteContext } from "./remote-context.js"
 // A remote compaction event contains no summary text. Store only the native
 // resume handle and a commitment to the exact client branch. Never persist
 // a tool payload, permission, reply credential, cursor or client message.
+// The host returns an empty object after closing an absent or active run.
+export function confirmedClose(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    value.ok !== false && value.closed !== false && value.accepted !== false
+}
+
 const maxAge = 2 * 60 * 60_000
 const capacity = 64
 const validId = id => typeof id === "string" && id.length > 0 && id.length <= 4096
@@ -68,13 +74,16 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   function take(scope,digest,diagnostics,tool,liveRun,followup=false) {
     if (!scope) return
     const name = nameOf(scope,tool)
-    let record
+    // Hold the same exclusive receipt through startup. Only a verified
+    // restoration may put the original sealed bytes back before dispatch.
+    const owner = tool && !liveRun ? randomUUID() : undefined
+    let record, sealed
     if (!directory) {
       const cache = tool ? pending : memory
       record = cache.get(name)
       cache.delete(name)
       if (tool && !record && receipts.get(name)?.until > now()) {
-        if (followup && !receipts.get(name).followup) return
+        if (followup && !receipts.get(name).followup && !receipts.get(name).owner) return
         duplicate(diagnostics)
       }
     } else {
@@ -88,7 +97,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         statSync(path)
         // A follow-up has no RPC reply to send. Distinguish a competing
         // restore from a normal result that has already been consumed.
-        writeFileSync(guard,followup ? "1" : "",{flag:"wx",mode:0o600})
+        writeFileSync(guard,owner ?? (followup ? "1" : ""),{flag:"wx",mode:0o600})
         if (!tool) {
           try { renameSync(path,claim) }
           finally { discard(guard) }
@@ -119,6 +128,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       try {
         if (statSync(claim).size>65536) throw Error("Invalid checkpoint")
         const data=readFileSync(claim)
+        if (owner) sealed=data
         const decipher=createDecipheriv("aes-256-gcm",key(),data.subarray(0,12))
         decipher.setAAD(Buffer.from(scope))
         decipher.setAuthTag(data.subarray(12,28))
@@ -127,9 +137,60 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       finally { discard(claim) }
     }
     if (!record || record.expires<=now() || record.digest!==digest()) return
-    if (tool && !directory) remember(receipts,name,{until:now()+ttl,followup})
+    if (tool && !directory) remember(receipts,name,{until:now()+ttl,followup,owner})
     if (liveRun && record.runId !== liveRun) return
-    return {...record,fromCheckpoint:true}
+    const result = {...record,fromCheckpoint:true}
+    if (owner) result.claim = reservation(name,owner,record,sealed,followup,diagnostics)
+    return result
+  }
+
+  function reservation(name,owner,record,sealed,followup,diagnostics) {
+    const guard = directory && join(directory,name.slice(0,64)+".used")
+    let state = "claimed"
+    diagnostics?.mark({checkpoint_claimed:true})
+    function owns() {
+      if (record.expires <= now()) return false
+      if (!guard) return receipts.get(name)?.owner === owner
+      try { return readFileSync(guard,"utf8") === owner } catch { return false }
+    }
+    return {
+      dispatch() {
+        if (state !== "claimed" || !owns()) duplicate(diagnostics)
+        state = "dispatched"
+        diagnostics?.mark({checkpoint_dispatched:true})
+      },
+      consume() {
+        if (state !== "dispatched") return
+        state = "consumed"
+        diagnostics?.mark({checkpoint_consumed:true})
+        if (!owns()) return
+        try {
+          if (guard) writeFileSync(guard,followup ? "1" : "")
+          else delete receipts.get(name).owner
+        } catch { diagnostics?.mark({checkpoint_error:true}) }
+      },
+      release() {
+        if (state !== "claimed" || !owns()) return false
+        if (guard) {
+          const temp = join(directory,randomUUID()+".tmp")
+          try {
+            writeFileSync(temp,sealed,{flag:"wx",mode:0o600})
+            // Publish without overwriting a newer checkpoint. Until the
+            // guard is gone, competing hosts still cannot claim the file.
+            linkSync(temp,join(directory,name))
+            unlinkSync(guard)
+          } catch { diagnostics?.mark({checkpoint_error:true}); return false }
+          finally { discard(temp) }
+        } else {
+          if (pending.has(name)) return false
+          remember(pending,name,record)
+          receipts.delete(name)
+        }
+        state = "released"
+        diagnostics?.mark({checkpoint_released:true})
+        return true
+      },
+    }
   }
   function clearMemory() { memory.clear(); pending.clear(); receipts.clear() }
   return {

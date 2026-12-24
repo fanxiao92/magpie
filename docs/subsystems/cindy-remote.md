@@ -241,3 +241,17 @@ counts toward loop_delayed or delayed_deadlines. slow_poll_with_lag counts
 requests whose longest slow poll overlapped such a timer delay. This
 overlap warrants checking local scheduling before assigning a cause.
 See the [clock and RPC tests](../../integrations/cindy-remote/test/runtime-timing.test.mjs).
+
+## Restoring an interrupted tool in 0.1.48
+
+A replacement host [reserves the checkpoint](../../integrations/cindy-remote/src/compact-checkpoints.js)
+before closing the parked run. Its exclusive receipt blocks competing
+hosts. A startup timeout can return the original encrypted record with
+its original expiry only if both closes were acknowledged and no send
+began. Publication never overwrites a newer record. A new request still
+checks authorization, the exact branch, native session and context.
+A live tool reply remains single use.
+
+Dispatch seals the reservation before transport. Acknowledgement marks it
+consumed. Cancellation, lost close receipts and uncertain sends never
+release it. See the [interruption tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs).

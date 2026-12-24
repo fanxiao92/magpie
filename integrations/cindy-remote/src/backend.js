@@ -2,7 +2,7 @@ import { accessFailure } from "./share-access.js"
 import { imageAllowance } from "./images.js"
 import { createOpenGate } from "./open-gate.js"
 import { untilCancelled } from "./recovery.js"
-import { createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
+import { confirmedClose, createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
 import { compactBranch } from "./branch-summary.js"
@@ -219,7 +219,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             }
             const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
               [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
-            if (result === false || result?.ok === false || result?.closed === false) throw diagnosticError("session_closed")
+            if (!confirmedClose(result)) throw diagnosticError("session_closed")
             signal?.throwIfAborted()
             recovery.resumed = false
             binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
@@ -233,7 +233,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           }
         }
         delete request.retryBinding
-        let history = binding ? {task:binding.task, resume:binding.nativeId, checkpoint:!!binding.fromCheckpoint,
+        let history = binding ? {task:binding.task, resume:binding.nativeId, claim:binding.claim, checkpoint:!!binding.fromCheckpoint,
           cancelled:binding.cancelled, expectedWindow:binding.context?.window ?? selected.context} : {}
         if (binding?.followup) {
           const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
@@ -287,6 +287,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           try {
             yield* run(binding.suffix ?? transcript.at(-1).text)
           } catch (error) {
+            // A delayed first poll is recoverable only after both the
+            // original parked run and its unsent replacement have closed.
+            if (history.claim && history.closed && history.waitingStart && !recovery.sendDispatched &&
+                diagnostics?.deadline?.expired?.deadline_kind === "waiting_start") history.claim.release()
             // No second paid operation, even if the send receipt was lost.
             if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.openBlocked || error.status === 422) throw error
             if (recovery.openFailure) {
@@ -304,8 +308,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
                 throw error
               }
             }
+            // The verified restore failed. A fresh rebuild must spend
+            // the same reservation before it can dispatch.
             diagnostics?.mark({history_fallback:true})
-            history = {}
+            history = history.claim ? {claim:history.claim} : {}
             request.remoteContext = remoteContext()
             delete recovery.nextGroupSwitchToken
             await rebuild()
