@@ -377,3 +377,13 @@ boolean turnRunning snapshot. tool_progress_events counts foreground
 thinking deltas and compaction boundaries. Poll traffic alone counts as
 neither. tool_wait_ms measures time from the acknowledgement. Diagnostic
 records contain no thinking text, tool content or raw state.
+
+At expiry the clock inspects the same run's latest poll state. A running
+snapshot within ten seconds plus an actual foreground thinking delta
+or a measured compaction reduction within thirty seconds allows one
+extension of at most twenty seconds. A changed turn ID, retry backoff,
+stale state, cancellation or late frames cannot grant it. The original
+first-content deadline plus twenty seconds caps the entire tool wait,
+including initial setup. No second poll reader or model send is started.
+tool_state_age_ms, tool_progress_age_ms and tool_extension_ms describe
+the decision without exposing snapshots or turn IDs.

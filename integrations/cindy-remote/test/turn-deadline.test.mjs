@@ -228,3 +228,76 @@ test("a late tool receipt cannot resurrect an expired clock or restart visible o
     } finally { d.finish() }
   }
 })
+
+const running = {t:"state",state:{turnRunning:true,currentTurnId:"original"}}
+const thinking = {t:"event",event:{type:"thinking",data:{stage:"delta",text:"private reasoning"}}}
+const compacted = {t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:240000,postTokens:42000}}}
+for(const event of [thinking,compacted]) test("one bounded extension for a live run with recent "+event.event.type,()=>{
+  let now=0
+  const d=turnDeadline(undefined,{},()=>now)
+  try {
+    d.toolReply()
+    d.stage("waiting_completion")
+    now=149000
+    d.observeTool(event)
+    d.observeTool(running)
+    now=150000
+    d.check()
+    assert.equal(d.toolMetrics().tool_extension_ms,20000)
+    assert.equal(d.toolMetrics().tool_state_age_ms,1000)
+    assert.equal(d.toolMetrics().tool_progress_age_ms,1000)
+    now=169999
+    d.observeTool(running)
+    d.observeTool(event)
+    d.check()
+    now++
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_ms,170000)
+    assert.doesNotMatch(JSON.stringify(d.toolMetrics()),/private|original/)
+  } finally { d.finish() }
+})
+
+for(const mode of ["idle","stale","stale state","unchanged","missing","late","changed turn","background","backoff","invalid boundary","abort"]) {
+  test("no activity extension for "+mode,()=>{
+    let now=0
+    const ctl=new AbortController()
+    const d=turnDeadline(ctl.signal,{},()=>now)
+    try {
+      d.toolReply()
+      d.stage("waiting_completion")
+      if (mode==="stale state" || mode==="changed turn") d.observeTool(running)
+      now=mode==="stale"?119999:149000
+      if (mode==="unchanged") {
+        for(let i=0;i<77;i++) d.observeTool({t:"event",event:{type:"status",data:{contextTokens:241000}}})
+      } else if(mode==="background") d.observeTool({...thinking,event:{...thinking.event,turnScope:"background"}})
+      else if(mode==="invalid boundary") d.observeTool({t:"event",event:{type:"compact_boundary",data:{trigger:"auto"}}})
+      else if(mode!=="late") d.observeTool(thinking)
+      now=149999
+      if (mode==="idle") d.observeTool({t:"state",state:{turnRunning:false}})
+      else if(mode==="changed turn") d.observeTool({t:"state",state:{turnRunning:true,currentTurnId:"other"}})
+      else if(!["missing","stale state"].includes(mode)) d.observeTool(running)
+      if(mode==="backoff") d.stage("poll_resume_wait")
+      if(mode==="abort") ctl.abort()
+      now=150000
+      if(mode==="late") d.observeTool(thinking)
+      assert.throws(()=>d.check(),{name:mode==="abort"?"AbortError":"TimeoutError"})
+      assert.equal(d.toolMetrics().tool_extension_ms,0)
+    } finally { d.finish() }
+  })
+}
+
+test("a late acknowledgement cannot extend the tool wait past the request cap",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{},()=>now)
+  try {
+    d.stage("waiting_completion")
+    now=40000
+    d.toolReply()
+    now=169001
+    d.observeTool(thinking)
+    d.observeTool(running)
+    now=170000
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.toolMetrics().tool_extension_ms,0)
+  } finally {d.finish()}
+})

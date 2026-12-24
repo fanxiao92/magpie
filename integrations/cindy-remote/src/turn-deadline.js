@@ -9,16 +9,28 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   budgets.tool_first_content ??= budgets.first_content
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
-  let startup, opening, tool
+  let startup, opening, tool, phase
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
   function check() {
     if (stopped || signal.aborted || due === Infinity) return
-    const lag = now() - due
+    const at = now(), lag = at - due
     if (lag < 0) return
-    if (tool) tool.end ??= now()
-    expired = { deadline_kind: kind, deadline_ms: budget, deadline_lag_ms: Math.round(lag) }
+    // Use the same cursor reader's latest state. A competing poll could
+    // race a tool callback. Heartbeats alone cannot move this deadline.
+    if (kind === "tool_first_content" && !tool.extended && phase === "waiting_completion" &&
+        tool.running === true && !tool.changedTurn && at-tool.stateAt <= 10_000 && at-tool.progressAt <= 30_000) {
+      const next = Math.min(tool.cap,firstDue+20_000)
+      if (next > at) {
+        tool.extended = next-firstDue
+        due = firstDue = next
+        budget = next-tool.at
+        return
+      }
+    }
+    if (tool) tool.end ??= at
+    expired = { deadline_kind: kind, deadline_ms: Math.round(budget), deadline_lag_ms: Math.round(lag) }
     controller.abort(new DOMException("Cindy Remote deadline exceeded", "TimeoutError"))
   }
   function schedule() {
@@ -31,11 +43,12 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     // A delayed event loop can deliver a resolved promise before a timer.
     check()
     if (signal.aborted || stopped) return
+    phase = name
     const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
     due = Math.min(end, firstDue)
     kind = due === firstDue ? (tool ? "tool_first_content" : "first_content") : name
-    budget = budgets[kind]
+    budget = kind === "tool_first_content" ? firstDue-tool.at : budgets[kind]
     schedule()
   }
   // An MCP result can follow an approval, an upload and a reconnect.
@@ -45,32 +58,44 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     check()
     signal.throwIfAborted()
     if (tool || stopped || firstDue === Infinity) return
-    tool = {at:now(), progress:0}
-    firstDue = tool.at + budgets.tool_first_content
-    due = firstDue
+    tool = {at:now(), progress:0, extended:0, cap:firstDue+20_000}
+    due = firstDue = Math.min(tool.cap,tool.at+budgets.tool_first_content)
     kind = "tool_first_content"
-    budget = budgets.tool_first_content
+    budget = firstDue-tool.at
     schedule()
   }
   function observeTool(item) {
     if (!tool || tool.end !== undefined || signal.aborted || stopped) return
+    // A delayed event loop can deliver late frames before the timer runs.
+    check()
+    if (signal.aborted) return
     const event = item.event
-    if (item.t === "state" && typeof item.state.turnRunning === "boolean") {
-      tool.running = item.state.turnRunning
+    if (item.t === "state") {
+      const {currentTurnId,turnRunning} = item.state
+      if (typeof currentTurnId === "string" && currentTurnId) {
+        tool.turn ??= currentTurnId
+        if (tool.turn !== currentTurnId) tool.changedTurn = true
+      }
+      tool.running = typeof turnRunning === "boolean" ? turnRunning : undefined
       tool.stateAt = now()
     }
     if (item.t !== "event" || event?.turnScope === "background" || event?.agentMeta?.parentUuid) return
     const data = event?.data
     if ((event?.type === "thinking" && data?.stage === "delta" && typeof data.text === "string" && data.text.trim()) ||
-        (event?.type === "compact_boundary" && ["manual","auto"].includes(data?.trigger))) {
+        (event?.type === "compact_boundary" && ["manual","auto"].includes(data?.trigger) &&
+          Number.isSafeInteger(data.preTokens) && Number.isSafeInteger(data.postTokens) &&
+          data.preTokens > data.postTokens && data.postTokens >= 0)) {
       tool.progress++
       tool.progressAt = now()
     }
   }
   function toolMetrics() {
     if (!tool) return
+    const at = tool.end ?? now()
+    const age = time => time === undefined ? undefined : Math.max(0,Math.round(at-time))
     return {tool_first_content_budget_ms:budgets.tool_first_content,
-      tool_wait_ms:Math.max(0,Math.round((tool.end ?? now())-tool.at)),
+      tool_wait_ms:age(tool.at), tool_extension_ms:Math.round(tool.extended),
+      tool_state_age_ms:age(tool.stateAt), tool_progress_age_ms:age(tool.progressAt),
       tool_running:tool.running, tool_progress_events:tool.progress}
   }
 
