@@ -111,7 +111,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
     const d=createDiagnostics({deadline,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
     const res=await chatResponse({messages,tools,model:route.id,stream},route,backend,deadline?.signal ?? f.ctl?.signal,d,f.session)
     const text=await res.text()
-    if (!res.ok) return {error:JSON.parse(text).error}
+    if (!res.ok) return {error:JSON.parse(text).error,status:res.status,shouldRetry:res.headers.get("x-should-retry")}
     if (!stream) return JSON.parse(text)
     const frames=text.split("\n").filter(l=>l.startsWith("data: {")).map(l=>JSON.parse(l.slice(6)))
     const calls=frames.find(r=>r.choices?.[0]?.delta.tool_calls)?.choices[0].delta.tool_calls
@@ -441,7 +441,13 @@ test("a repeated result is rejected before another open, including after restart
   await f.ask()
   f.restart()
   const replay=await f.ask()
-  assert.equal(replay.error?.reason,"session_closed")
+  assert.equal(replay.error?.reason,"checkpoint_duplicate")
+  assert.equal(replay.status,422)
+  assert.equal(replay.shouldRetry,"false")
+  assert.equal(replay.error.code,"checkpoint_duplicate")
+  assert.equal(replay.error.retryable,false)
+  assert.match(replay.error.message,/检查点.*不要重复执行工具/)
+  assert.doesNotMatch(JSON.stringify(replay),/private|permission-1|No replay/)
   assert.equal(f.logs.at(-1).checkpoint_duplicate,true)
   assert.equal(f.logs.at(-1).retry_count ?? 0,0)
   assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
@@ -589,7 +595,11 @@ for (const stream of [false,true]) for (const restart of [false,true]) {
     assert.equal(f.logs.at(-1).checkpoint_restored,true)
     assert.doesNotMatch(JSON.stringify(f.logs),/preserved-output|private|correction|latest constraint/)
     f.restart()
-    assert.equal((await f.ask()).error.reason,"session_closed")
+    const repeated=await f.ask()
+    assert.equal(repeated.status,422)
+    assert.equal(repeated.error.reason,"checkpoint_duplicate")
+    assert.equal(repeated.error.retryable,false)
+    assert.equal(repeated.shouldRetry,"false")
     assert.equal(f.sends().length,2)
   })
 }
@@ -693,7 +703,10 @@ for(const stream of [true,false]) test("an unsent startup timeout releases only 
   f.backend.recovery.maxAttempts=1
   f.stall=1
   f.limits={waiting_start:60}
-  assert.equal((await f.ask()).error.reason,"timeout")
+  const failed=await f.ask()
+  assert.equal(failed.error.reason,"timeout")
+  assert.match(failed.error.message,/检查点已保留/)
+  assert.equal(failed.status,409)
   assert.equal(f.logs.at(-1).checkpoint_released,true)
   assert.equal(f.logs.at(-1).model_send_attempts,0)
   assert.equal(f.sends().length,1)

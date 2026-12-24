@@ -9,7 +9,7 @@ const stages = new Set(["accepted", "validation", "authorization", "catalog_look
 const operations = new Set(["caps", "upload", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
 const reasons = new Set(["authorization_rejected", "authorization_unavailable", "upstream_unavailable", "open_queue_full", "open_wait_timeout", "context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
-  "usage_limit", "remote_model_error", "session_missing", "session_closed", "cursor_gap", "protocol_invalid", "event_too_large",
+  "usage_limit", "remote_model_error", "session_missing", "session_closed", "checkpoint_duplicate", "cursor_gap", "protocol_invalid", "event_too_large",
   "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])
 export const safeReason = reason => reasons.has(reason) ? reason : "unknown"
 const sourceCodes = new Set(["DIRECT_CAPACITY_FULL", "DIRECT_QUEUE_FULL", "ACCESS_REVOKED", "REMOTE_AGENT_INVALID",

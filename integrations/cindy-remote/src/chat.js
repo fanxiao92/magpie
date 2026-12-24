@@ -72,7 +72,10 @@ export function readChat(body, capture) {
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   const knownCode = ["not_signed_in", "invalid_json", "unsupported_request", "unsupported_reasoning_effort", "remote_text_prefix_changed", "context_budget_unavailable", "context_length_exceeded"].includes(error?.code) ? error.code : undefined
-  const message = record?.deadline_kind ? (record.deadline_kind === "first_content"
+  const duplicate = record?.reason === "checkpoint_duplicate"
+  const message = duplicate
+    ? "此工具检查点已被领取，当前请求未发送。请先核对原任务进度，保留已有结果，不要重复执行工具。确认原任务已结束后，在当前分支新发一条跟进消息。"
+    : record?.deadline_kind ? (record.deadline_kind === "first_content"
     ? "Timed out waiting for the first visible Cindy reply. Check the turn before continuing."
     : "Cindy Remote timed out during " + record.deadline_kind + ".") : publicError(error) ? error.message : started
     ? record?.retry_count ? `The Cindy remote turn did not complete after ${record.attempt} attempts.` : "The Cindy remote turn did not complete. No replay was attempted."
@@ -81,7 +84,9 @@ function errorBody(error, started, diagnostics) {
   const auth = record?.authorization_step && record.stage === "authorization"
   const detail = auth ? " auth_step=" + record.authorization_step +
     (record.upstream_status ? " upstream_http=" + record.upstream_status : "") : ""
-  const pending = record?.tool_result_pending && !record.model_send_attempts
+  const pending = record?.checkpoint_released
+    ? " 检查点已保留，可在当前分支继续，勿重新执行工具。"
+    : record?.tool_result_pending && !record.model_send_attempts && !duplicate
     ? " 工具结果尚未回传，请保留当前分支和已有结果，避免重复执行工具。" : ""
   const hint = record?.rebuild_hint
     ? " 本次历史重建估算 " + record.rebuild_estimate + " / " + record.rebuild_limit +
@@ -90,7 +95,8 @@ function errorBody(error, started, diagnostics) {
     : ""
   return { message: message + hint + pending + (record ? ` [diagnostic_id=${record.diagnostic_id} stage=${record.stage} reason=${record.reason}${openDetail}${detail}]` : ""),
     ...(auth && record.upstream_status ? { upstream_status:record.upstream_status } : {}),
-    type: "invalid_request_error", code: knownCode || (started ? "remote_turn_incomplete" : "remote_unavailable"),
+    type: "invalid_request_error", code: duplicate ? "checkpoint_duplicate" : knownCode || (started ? "remote_turn_incomplete" : "remote_unavailable"),
+    ...(duplicate ? {retryable:false} : {}),
     ...(record ? { diagnostic_id: record.diagnostic_id, stage: record.stage, reason: record.reason } : {}) }
 }
 
@@ -100,7 +106,13 @@ export function errorResponse(error, started = false, diagnostics) {
     return Response.json({ error: body }, { status: started ? 409 : 504 })
   }
   const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502
-  return Response.json({ error: errorBody(error, started, diagnostics) }, { status })
+  const body = errorBody(error, started, diagnostics)
+  // A second claim has no legal automatic retry. OpenAI clients otherwise
+  // retry a generic 409 even when the adapter has stopped recovery.
+  if (body.code === "checkpoint_duplicate") {
+    return Response.json({error:body},{status:422,headers:{"x-should-retry":"false"}})
+  }
+  return Response.json({ error: body }, { status })
 }
 
 // One gateway response can span several inferences. Pi needs the last

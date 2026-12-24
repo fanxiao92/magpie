@@ -269,3 +269,13 @@ The [turn deadline](../../integrations/cindy-remote/src/turn-deadline.js)
 still covers both attempts and their wait. A client abort, lost close
 receipt, exhausted attempt budget or prior model send excludes this retry.
 See the [startup guard tests](../../integrations/cindy-remote/test/open-recovery.test.mjs).
+
+## Duplicate checkpoint responses
+
+A second claim returns HTTP 422 with code and reason checkpoint_duplicate,
+retryable false and X-Should-Retry set to false. Keep the tool output,
+check the original turn, then send a new instruction after the original
+turn ends. A claim alone cannot prove whether another host sent its
+reply. Do not delete receipts or repeat the tool. A startup timeout
+that returned the checkpoint says so separately. An ordinary closed
+session retains its existing HTTP 409 response.

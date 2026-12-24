@@ -89,7 +89,7 @@ function modeFor(error, recovery, exposed, signal) {
   if (signal?.aborted || exposed || shareReadFailed(error)) return undefined
   const failure = classifyFailure(error, false)
   if (["context_length_exceeded", "cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
-    "model_unavailable", "capability_unsupported", "protocol_invalid", "text_prefix_changed"].includes(failure.reason)) return undefined
+    "model_unavailable", "capability_unsupported", "protocol_invalid", "checkpoint_duplicate", "text_prefix_changed"].includes(failure.reason)) return undefined
   // A generic Pi startup error gets one chance on the initial, unsent
   // request. It cannot extend another retry chain or borrow a send receipt.
   if (recovery.retryOpen && !recovery.sendDispatched) return undefined

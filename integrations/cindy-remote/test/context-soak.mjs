@@ -31,6 +31,10 @@ function peer(directory) {
     try {
       const item = store.takeTool("branch","tool-"+i)
       outcome = item?.runId === "run-"+i ? "won" : "miss"
+      if (outcome === "won") {
+        item.claim.dispatch()
+        item.claim.consume()
+      }
     } catch (e) {
       outcome = classifyFailure(e,false).reason
     }
@@ -65,7 +69,7 @@ async function compete() {
         return pending
       }))
       assert.equal(responses.filter(r=>r.completed).length,1,"single completed native handle")
-      assert.deepEqual(responses.map(r=>r.outcome).sort(),["session_closed","session_closed","session_closed","won"])
+      assert.deepEqual(responses.map(r=>r.outcome).sort(),["checkpoint_duplicate","checkpoint_duplicate","checkpoint_duplicate","won"])
       elapsed.push(performance.now()-start)
       assert.ok(store.save("pressure-"+i,"tip",native))
       peak=Math.max(peak,readdirSync(directory).length)

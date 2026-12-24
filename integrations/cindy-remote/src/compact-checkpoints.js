@@ -69,7 +69,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   }
   function duplicate(diagnostics) {
     diagnostics?.mark({checkpoint_duplicate:true})
-    throw diagnosticError("session_closed")
+    throw diagnosticError("checkpoint_duplicate")
   }
   function take(scope,digest,diagnostics,tool,liveRun,followup=false) {
     if (!scope) return
