@@ -21,7 +21,7 @@ const sourceCodes = new Set(["DIRECT_CAPACITY_FULL", "DIRECT_QUEUE_FULL", "ACCES
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["summary_hidden_sends", "segments_reused", "upload_peak", "upload_wall_ms", "followup_messages", "branch_parts", "branch_part", "branch_input_tokens", "branch_summary_sends", "rebuild_threshold", "open_queue_wait_ms", "open_queue_depth", "open_inflight", "open_cooldown_ms", "local_rebuild_tokens", "local_rebuild_limit", "handoff_estimate", "summary_parts", "summary_part", "summary_target_tokens", "summary_output_tokens", "remote_epoch", "remote_context_tokens", "remote_window", "remote_pre_tokens", "remote_post_tokens", "remote_compact_at", "rebuild_estimate", "rebuild_limit", "rebuild_saved_tokens", "upload_bytes", "upload_chunks", "requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
-const lifecycle = new Set(["checkpoint_claimed", "checkpoint_dispatched", "checkpoint_consumed", "checkpoint_released", "start_timed_out", "start_cleanup_ok"])
+const lifecycle = new Set(["tool_result_acknowledged", "checkpoint_claimed", "checkpoint_dispatched", "checkpoint_consumed", "checkpoint_released", "start_timed_out", "start_cleanup_ok"])
 const flags = new Set(["open_warmup", "superseded_run_released", "tool_result_pending", "authorization_recovered", "followup_checkpoint_hit", "branch_compacted", "cancelled_checkpoint_saved", "cancelled_checkpoint_restored", "rebuild_blocked", "open_cooldown", "open_probe", "local_rebuild_error", "handoff_estimate_error", "checkpoint_saved", "checkpoint_restored", "checkpoint_duplicate", "checkpoint_error", "open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
   "summary_over_target", "pi_summary", "remote_compacted", "remote_auto", "history_resumed", "history_fallback", "history_cached", "session_scoped", "open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
@@ -139,7 +139,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       [key]:(authTimes[key] || 0) + Math.max(0, Math.round(now() - phaseAt)) }
   }
   const snapshot = () => ({ schema: 1, diagnostic_id, started_at_ms, stage, elapsed_ms: elapsed(),
-    ...(deadline && { first_content_budget_ms: deadline.firstBudget }),
+    ...(deadline && { first_content_budget_ms: deadline.firstBudget, ...deadline.toolMetrics?.() }),
     stage_elapsed_ms: Math.max(0, Math.round(now() - stageAt)), ...meta, ...state, ...milestones, ...authSnapshot(),
     ...(state.poll_batch_reasons ? { poll_batch_reasons: { ...state.poll_batch_reasons } } : {}),
     stage_ms: { ...stageTotals, [stage]: (stageTotals[stage] || 0) + Math.max(0, Math.round(now() - stageAt)) },

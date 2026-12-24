@@ -85,6 +85,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
       if (op.op==="close" && f.failClose) throw Error("close failed")
       if (op.op==="poll") {
         const {runId,cursor}=op.runs[0], frames=runs.get(runId).splice(0)
+        if (!frames.length && f.afterReply) return f.afterReply(runId,cursor)
         if (!frames.length && f.abortMode) { f.ctl.abort(); throw f.ctl.signal.reason }
         if (f.stall && frames[0]?.t==="started") {
           f.stall--
@@ -836,4 +837,46 @@ test("segment records survive late writes, corruption, expiry and revocation saf
   writer.save(3,"revoked")
   assert.equal(load().completed,0)
   store.close()
+})
+
+function toolStall(f,mode="delivered",snapshots=[]) {
+  f.abortMode=mode
+  f.limits={first_content:2500,tool_first_content:90}
+  f.afterReply=(runId,cursor)=>{
+    const item=snapshots.shift()
+    if (!item) return new Promise(()=>{})
+    const bytes=Buffer.from(JSON.stringify(item)+"\n")
+    return {runs:[{runId,from:cursor,cursor:cursor+bytes.length,data:bytes.toString("base64")}]}
+  }
+}
+
+for(const http of [true,false]) test("only the actual MCP reply starts the tool clock, direct="+http,async t=>{
+  const f=fixture(t)
+  f.http=http
+  await f.result()
+  const state={t:"state",state:{turnRunning:true,id:"private-remote-native-path"}}
+  toolStall(f,"delivered",Array(77).fill(state))
+  const out=await f.ask()
+  const d=f.logs.at(-1)
+  assert.equal(d.deadline_kind,"tool_first_content")
+  assert.equal(d.tool_result_acknowledged,true)
+  assert.equal(d.tool_running,true)
+  assert.equal(d.tool_progress_events,0)
+  assert.ok(d.poll_count>=77)
+  assert.ok(d.tool_wait_ms>=90)
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,http?1:2)
+  assert.equal(f.sends().length,1)
+  assert.equal(d.replayed,false)
+  assert.doesNotMatch(JSON.stringify([out,d]),/private-remote-native-path|private actual output/)
+})
+
+for(const mode of ["permission-only","refused"]) test("no tool budget on "+mode,async t=>{
+  const f=fixture(t)
+  await f.result()
+  toolStall(f,mode)
+  f.limits.first_content=150
+  await f.ask()
+  const d=f.logs.at(-1)
+  assert.equal(d.deadline_kind,"first_content")
+  assert.equal(d.tool_result_acknowledged,undefined)
 })

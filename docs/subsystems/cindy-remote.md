@@ -361,3 +361,19 @@ and loses the close receipt during foreground startup. The third verifies
 a missing run, reopens and sends the foreground input once. The fixture
 decodes uploaded payloads and checks the original correction, checkpoint
 sequence, redaction and SSE completion.
+
+## Waiting for visible output after a Pi tool result
+
+The [turn clock](../../integrations/cindy-remote/src/turn-deadline.js)
+starts a separate 150-second first-output budget once, when the actual
+MCP result or a claimed checkpoint send receives its transport receipt.
+The receipt confirms the RPC returned. It cannot prove that inference
+completed. An approval alone, a negative receipt and additional replies
+do not renew the budget. Visible output and client cancellation still win.
+
+The [run reader](../../integrations/cindy-remote/src/core/cindy-agent.js)
+observes only subsequent polls on that run. tool_running reflects a
+boolean turnRunning snapshot. tool_progress_events counts foreground
+thinking deltas and compaction boundaries. Poll traffic alone counts as
+neither. tool_wait_ms measures time from the acknowledgement. Diagnostic
+records contain no thinking text, tool content or raw state.

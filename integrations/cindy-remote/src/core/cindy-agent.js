@@ -206,6 +206,13 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   // Cindy v1 consumes a pending request ID once. Match runClient.deliverReply:
   // even if only the ACK was lost, reuse the identical upload reference or
   // inline payload on the original peer. Never retry approval, open or send.
+  let acknowledgedTool = false;
+  const acknowledgeTool = ack => {
+    if (agentKind !== "pi" || acknowledgedTool || !(ack === true || confirmedClose(ack))) return;
+    acknowledgedTool = true;
+    diagnostics?.mark({tool_result_acknowledged:true});
+    diagnostics?.deadline?.toolReply?.();
+  };
   const replyToTool = async (requestId, rpcId, result, row) => {
     const payload = await preparePayload(mcpResult(rpcId, result, row), caps, dispatch, signal, diagnostics, connection);
     const operation = { op: "reply", runId, requestId, payload };
@@ -214,6 +221,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       : await recovery.deliverResult(() => dispatch(operation), () => connection.reconnect());
     if (delivered || ack === false || ack?.ok === false || ack?.accepted === false) eligible = false;
     delivered = true;
+    acknowledgeTool(ack);
     return ack;
   };
   const parse = (parser, value) => {
@@ -296,6 +304,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       // processing a received response below may advance the consumed cursor.
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
       const wasDelivered = delivered;
+      const afterReply = acknowledgedTool;
       atBoundary = eligible && observed && !pending.length && !awaiting.length;
       const polled = firstPoll ?? parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
         connection.reconnect ? () => connection.reconnect() : undefined, startup?.signal));
@@ -322,6 +331,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           pending = pending.subarray(newline + 1);
           const item = parse(parseRemoteAgentStreamItem, line);
           if (!item) continue;
+          // A buffered frame following a request in the same poll predates
+          // our reply. It cannot prove activity after that reply.
+          if (afterReply) diagnostics?.deadline?.observeTool?.(item);
           // The host may append a handle snapshot after every text event.
           // Passive snapshots do not interrupt a text burst. A stop or
           // switch hint is still a control boundary, even mixed with text.
@@ -444,7 +456,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             diagnostics?.mark({ send_attempted: true, send_dispatched: true });
             onStage("sending");
             try {
-              await invoke({ op: "call", runId, callId, method: "send", payload: sendPayload });
+              const ack = await invoke({ op: "call", runId, callId, method: "send", payload: sendPayload });
+              if (history?.claim) acknowledgeTool(ack);
             } catch (error) {
               // Only this send's explicit transport receipt proves it never
               // reached the wire. A failed later poll cannot clear this flag.

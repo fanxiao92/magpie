@@ -6,9 +6,10 @@ const limits = { validation: 20_000, authorization: 20_000, catalog_lookup: 30_0
 
 export function turnDeadline(client, overrides, now = () => performance.now()) {
   const budgets = { ...limits, ...overrides }
+  budgets.tool_first_content ??= budgets.first_content
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
-  let startup, opening
+  let startup, opening, tool
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -16,6 +17,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     if (stopped || signal.aborted || due === Infinity) return
     const lag = now() - due
     if (lag < 0) return
+    if (tool) tool.end ??= now()
     expired = { deadline_kind: kind, deadline_ms: budget, deadline_lag_ms: Math.round(lag) }
     controller.abort(new DOMException("Cindy Remote deadline exceeded", "TimeoutError"))
   }
@@ -32,10 +34,46 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
     due = Math.min(end, firstDue)
-    kind = due === firstDue ? "first_content" : name
+    kind = due === firstDue ? (tool ? "tool_first_content" : "first_content") : name
     budget = budgets[kind]
     schedule()
   }
+  // An MCP result can follow an approval, an upload and a reconnect.
+  // Start once, after the result RPC returns. A permission alone never
+  // earns more time. Poll retries still use this absolute deadline.
+  function toolReply() {
+    check()
+    signal.throwIfAborted()
+    if (tool || stopped || firstDue === Infinity) return
+    tool = {at:now(), progress:0}
+    firstDue = tool.at + budgets.tool_first_content
+    due = firstDue
+    kind = "tool_first_content"
+    budget = budgets.tool_first_content
+    schedule()
+  }
+  function observeTool(item) {
+    if (!tool || tool.end !== undefined || signal.aborted || stopped) return
+    const event = item.event
+    if (item.t === "state" && typeof item.state.turnRunning === "boolean") {
+      tool.running = item.state.turnRunning
+      tool.stateAt = now()
+    }
+    if (item.t !== "event" || event?.turnScope === "background" || event?.agentMeta?.parentUuid) return
+    const data = event?.data
+    if ((event?.type === "thinking" && data?.stage === "delta" && typeof data.text === "string" && data.text.trim()) ||
+        (event?.type === "compact_boundary" && ["manual","auto"].includes(data?.trigger))) {
+      tool.progress++
+      tool.progressAt = now()
+    }
+  }
+  function toolMetrics() {
+    if (!tool) return
+    return {tool_first_content_budget_ms:budgets.tool_first_content,
+      tool_wait_ms:Math.max(0,Math.round((tool.end ?? now())-tool.at)),
+      tool_running:tool.running, tool_progress_events:tool.progress}
+  }
+
   // Keep the request clock alive long enough to verify a lost open ACK.
   // Retain the actual stage deadline, including time spent preparing payloads.
   function watchOpening(parent) {
@@ -95,11 +133,13 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
+    toolReply, observeTool, toolMetrics,
     signal, stage, finish, watchStartup, watchOpening, failOpening, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {
       check()
       signal.throwIfAborted()
+      if (tool) tool.end ??= now()
       firstDue = due = Infinity
       clear()
     },

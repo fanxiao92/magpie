@@ -188,3 +188,43 @@ test("a delayed connection granted after cancellation is released once",async t=
   await delay(5)
   assert.equal(closed,1)
 })
+
+test("tool acknowledgement owns one first-output window, including poll backoff",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{first_content:150,tool_first_content:120},()=>now)
+  try {
+    d.stage("sending")
+    now=80
+    d.toolReply()
+    d.stage("waiting_completion")
+    now=145
+    d.toolReply()
+    d.stage("poll_resume_wait")
+    now=199
+    d.check()
+    now=200
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_kind,"tool_first_content")
+    assert.equal(d.expired.deadline_ms,120)
+  } finally { d.finish() }
+})
+
+test("a late tool receipt cannot resurrect an expired clock or restart visible output",()=>{
+  for (const visible of [false,true]) {
+    let now=0
+    const d=turnDeadline(undefined,{first_content:150},()=>now)
+    try {
+      if (visible) d.content()
+      now=151
+      if (visible) {
+        d.toolReply()
+        now=999999
+        d.check()
+        assert.equal(d.toolMetrics(),undefined)
+      } else {
+        assert.throws(()=>d.toolReply(),{name:"TimeoutError"})
+        assert.equal(d.expired.deadline_kind,"first_content")
+      }
+    } finally { d.finish() }
+  }
+})
