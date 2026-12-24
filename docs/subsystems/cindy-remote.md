@@ -279,3 +279,19 @@ turn ends. A claim alone cannot prove whether another host sent its
 reply. Do not delete receipts or repeat the tool. A startup timeout
 that returned the checkpoint says so separately. An ordinary closed
 session retains its existing HTTP 409 response.
+
+## Reading the 0.1.48 health report
+
+[stream-health.mjs](../../integrations/cindy-remote/scripts/stream-health.mjs)
+reports a single request per diagnostic ID within the start window.
+The startup section separates scheduled and started retries from completed
+recoveries, lost terminal events and missing cleanup confirmations.
+The checkpoints section counts claims, dispatches, acknowledgments,
+releases and duplicate attempts. A dispatch without a consumption receipt
+is uncertain. No retry policy relies on these retrospective counters.
+
+Host events use their own observation time. Compare read delays, host
+launches, Windows CPU activity and slow scheduler samples with turn-level
+deadline and loop lag. Activity from concurrent work is included.
+See [host measurements](provider-plugins.md#measuring-plugin-host-transitions)
+and the [offline timing tests](../../integrations/cindy-remote/test/runtime-timing.test.mjs).

@@ -671,3 +671,16 @@ sibling or a list edit retains the normal replacement behavior. The
 separate grace for active tool replies still applies to ordinary edits.
 See [path snapshots](../../internal/plugin/pathstamp.go) and
 [host transition tests](../../internal/plugin/pathstamp_test.go).
+
+## Measuring plugin host transitions
+
+[Host measurements](../../internal/plugin/host_pressure.go) record one
+plugin_host event for a start, replacement, retained host or failed launch.
+A deferred path read records the beginning and its recovery, expiry or
+superseding change. Only these transitions sample the scheduler. No new
+background probes run. Each record carries observation time, elapsed
+milliseconds, the runnable goroutine count when supported and the number
+of sampled scheduling delays in buckets starting at 100 ms or longer.
+Windows can also report machine CPU utilization over the interval.
+Unavailable CPU deltas are omitted. The samples cannot establish why a
+remote request timed out. No paths, errors or process IDs are included.

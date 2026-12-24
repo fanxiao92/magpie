@@ -220,6 +220,11 @@ func holdPluginWalk(t *testing.T, dir string) func() {
 func pathReadFixture(t *testing.T) (string, string) {
 	t.Helper()
 	storeSandbox(t)
+	// The fixture must first observe a good walk, even on a saturated
+	// race builder. The test then injects a one-minute overdue gate.
+	wait := pathWait
+	pathWait = 15 * time.Second
+	t.Cleanup(func() { pathWait = wait })
 	every := pathsEvery
 	pathsEvery = 0
 	t.Cleanup(func() { pathsEvery = every })

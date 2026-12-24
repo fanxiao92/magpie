@@ -21,7 +21,8 @@ const sourceCodes = new Set(["DIRECT_CAPACITY_FULL", "DIRECT_QUEUE_FULL", "ACCES
   "UNAUTHORIZED", "FORBIDDEN", "TOKEN_EXPIRED", "RATE_LIMITED", "ABORT_ERR"])
 const numbers = new Set(["upload_peak", "upload_wall_ms", "followup_messages", "branch_parts", "branch_part", "branch_input_tokens", "branch_summary_sends", "rebuild_threshold", "open_queue_wait_ms", "open_queue_depth", "open_inflight", "open_cooldown_ms", "local_rebuild_tokens", "local_rebuild_limit", "handoff_estimate", "summary_parts", "summary_part", "summary_target_tokens", "summary_output_tokens", "remote_epoch", "remote_context_tokens", "remote_window", "remote_pre_tokens", "remote_post_tokens", "remote_compact_at", "rebuild_estimate", "rebuild_limit", "rebuild_saved_tokens", "upload_bytes", "upload_chunks", "requested_context", "verified_context", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "output_bytes", "poll_count",
   "event_count", "received_bytes", "cursor", "cleanup_ms", "poll_resume_count", "poll_resume_successes"])
-const flags = new Set(["checkpoint_claimed", "checkpoint_dispatched", "checkpoint_consumed", "checkpoint_released", "superseded_run_released", "tool_result_pending", "authorization_recovered", "followup_checkpoint_hit", "branch_compacted", "cancelled_checkpoint_saved", "cancelled_checkpoint_restored", "rebuild_blocked", "open_cooldown", "open_probe", "local_rebuild_error", "handoff_estimate_error", "checkpoint_saved", "checkpoint_restored", "checkpoint_duplicate", "checkpoint_error", "open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
+const lifecycle = new Set(["checkpoint_claimed", "checkpoint_dispatched", "checkpoint_consumed", "checkpoint_released", "start_timed_out", "start_cleanup_ok"])
+const flags = new Set(["superseded_run_released", "tool_result_pending", "authorization_recovered", "followup_checkpoint_hit", "branch_compacted", "cancelled_checkpoint_saved", "cancelled_checkpoint_restored", "rebuild_blocked", "open_cooldown", "open_probe", "local_rebuild_error", "handoff_estimate_error", "checkpoint_saved", "checkpoint_restored", "checkpoint_duplicate", "checkpoint_error", "open_cleanup_ok", "pi_text_block_join", "pi_text_message_boundary", "text_conflict_anonymous",
   "summary_over_target", "pi_summary", "remote_compacted", "remote_auto", "history_resumed", "history_fallback", "history_cached", "session_scoped", "open_dispatched", "open_acknowledged", "send_attempted", "send_dispatched", "send_acknowledged", "terminal_seen", "send_result_seen", "tool_handoff", "group_switch_offered", "group_switch_requested", "catalog_cache_hit", "metadata_cache_hit", "metadata_coalesced", "run_parked", "run_resumed", "permission_result_delivered", "permission_queued"])
 const eventTypes = new Set(["compact_boundary", "text", "done", "error", "status", "tool_use", "tool_result", "thinking", "session_id", "account_usage"])
 const summaryEfforts = new Set(["none", "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
@@ -199,6 +200,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
       }
+      if (mode === "start_retry") meta.start_retry_started = true
       if (mode === "open_retry") meta.open_retry_started = true
       meta.attempt = attempt; meta.max_attempts = max; meta.retry_count = attempt - 1
       meta.recovery_mode = ["initial", "reconnect", "open_retry", "start_retry", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
@@ -206,6 +208,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
     retry(error, mode, delayMs) {
       if (finished) return
       if (!["reconnect", "open_retry", "start_retry", "group_switch", "transient_retry"].includes(mode)) return
+      if (mode === "start_retry") meta.start_retry_scheduled = true
       if (mode === "open_retry") meta.open_retry_scheduled = true
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
@@ -265,7 +268,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           state[key] = value
           if (key === "open_acknowledged" && value && meta.recovery_mode === "open_retry") meta.open_retry_acknowledged = true
         }
-        else if (["start_timed_out","start_cleanup_ok"].includes(key) && typeof value === "boolean") meta[key] = value
+        else if (lifecycle.has(key) && typeof value === "boolean") meta[key] = value
         else if (key === "authorization_step" && ["credential","refresh","share_list","share_session"].includes(value)) state[key] = value
         else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
         else if (key === "open_failure_detail") state[key] = safeOpenDetail(value)

@@ -102,3 +102,27 @@ test("the real RPC wrapper closes the sampler on a failed poll",async()=>{
   assert.equal(row.rpc_totals.poll.failures,1)
   assert.equal(f.cleared(),1)
 })
+
+test("summarize host transitions, startup recovery and claims without copying identifiers",async()=>{
+  const host=(action,fields={})=>"log "+JSON.stringify({schema:1,event:"plugin_host",at_ms:15,action,...fields})
+  const event=(n,fields)=>JSON.stringify({schema:1,started_at_ms:10,diagnostic_id:"cr_00000000-0000-4000-8000-"+String(n).padStart(12,"0"),
+    event:"complete",model_send_attempts:0,...fields})
+  const dup=event(3,{event:"failure",checkpoint_duplicate:true})
+  const out=await streamHealth([],[
+    host("replaced",{elapsed_ms:70,system_cpu_pct:93,runnable:32,slow_schedules:5}),
+    host("retained"),host("read_deferred"),host("read_recovered",{elapsed_ms:2300}),
+    host("started",{system_cpu_pct:105}),host("private-token"),host("failed",{at_ms:20}),
+    event(1,{event:"retry",checkpoint_claimed:true,start_timed_out:true,start_retry_scheduled:true}),
+    event(1,{checkpoint_claimed:true,start_timed_out:true,start_retry_scheduled:true,start_retry_started:true,
+      start_cleanup_ok:true,checkpoint_dispatched:true,checkpoint_consumed:true}),
+    event(2,{event:"failure",deadline_kind:"waiting_start",checkpoint_claimed:true,checkpoint_released:true}),
+    dup,dup,event(4,{event:"failure",checkpoint_claimed:true,checkpoint_dispatched:true}),
+    event(5,{event:"failure",start_timed_out:true,start_cleanup_ok:false}),
+    event(6,{started_at_ms:20,checkpoint_claimed:true}),event(7,{event:"retry",start_retry_scheduled:true}),
+  ],10,20)
+  assert.deepEqual(out.plugin_host,{started:1,replaced:1,retained:1,failed:0,read_deferred:1,read_recovered:1,
+    read_expired:0,read_changed:0,max_launch_ms:70,max_read_ms:2300,max_system_cpu_pct:93,max_runnable:32,slow_schedules:5})
+  assert.deepEqual(out.checkpoints,{claimed:3,dispatched:2,consumed:1,released:1,duplicates:1,uncertain:1})
+  assert.deepEqual(out.startup,{timeouts:3,scheduled:2,started:1,recovered:1,unconfirmed:1,cleanup_unconfirmed:1})
+  assert.doesNotMatch(JSON.stringify(out),/private|cr_/)
+})

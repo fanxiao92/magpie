@@ -50,12 +50,50 @@ function runtimeStats(rows) {
   return stats
 }
 
+// Host events use their own observation time and have no request ID.
+// Only accept the fixed actions, numeric counters and boolean flags here.
+function hostStats(host,d,from,to) {
+  if (!Number.isSafeInteger(d.at_ms) || d.at_ms < from || d.at_ms >= to) return
+  if (!["started","replaced","retained","failed","read_deferred","read_recovered","read_expired","read_changed"].includes(d.action)) return
+  host[d.action]++
+  const key = d.action.startsWith("read_") ? "max_read_ms" : "max_launch_ms"
+  host[key] = Math.max(host[key],metric(d.elapsed_ms))
+  if (Number.isSafeInteger(d.system_cpu_pct) && d.system_cpu_pct >= 0 && d.system_cpu_pct <= 100) {
+    host.max_system_cpu_pct = Math.max(host.max_system_cpu_pct ?? 0,d.system_cpu_pct)
+  }
+  host.max_runnable = Math.max(host.max_runnable,metric(d.runnable))
+  host.slow_schedules += metric(d.slow_schedules)
+}
+
+function lifecycleStats(out,records) {
+  const cp={claimed:0,dispatched:0,consumed:0,released:0,duplicates:0,uncertain:0}
+  const start={timeouts:0,scheduled:0,started:0,recovered:0,unconfirmed:0,cleanup_unconfirmed:0}
+  for (const row of records.values()) {
+    if (row.claimed) cp.claimed++
+    if (row.dispatched) cp.dispatched++
+    if (row.consumed) cp.consumed++
+    if (row.released) cp.released++
+    if (row.duplicate) cp.duplicates++
+    if (row.dispatched && !row.consumed) cp.uncertain++
+    if (row.timeout) start.timeouts++
+    if (row.scheduled) start.scheduled++
+    if (row.started) start.started++
+    if (row.started && row.complete && !row.failed) start.recovered++
+    if (row.scheduled && !row.complete && !row.failed) start.unconfirmed++
+    if (row.noClose) start.cleanup_unconfirmed++
+  }
+  if (Object.values(cp).some(Boolean)) out.checkpoints=cp
+  if (Object.values(start).some(Boolean)) out.startup=start
+}
+
 // The usage row owns the window and request count. Terminal diagnostics
 // supply outcomes. Never print error bodies, selectors or correlation keys.
 export async function streamHealth(usage, diagnostics, from, to) {
   if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw Error("invalid interval")
   const out = { requests:0, succeeded:0, failed:0, cancelled:0, unconfirmed:0,
     http_200_failed:0, http_200_reasons:{}, malformed:0 }
+  const host={started:0,replaced:0,retained:0,failed:0,read_deferred:0,read_recovered:0,read_expired:0,read_changed:0,
+    max_launch_ms:0,max_read_ms:0,max_runnable:0,slow_schedules:0}
   const rows = [], wanted = new Map(), reopens = new Map(), recovery = new Map()
   const access = new Map(), holds = new Set(), timings = new Map()
   for await (const line of usage) {
@@ -76,6 +114,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
     let d
     try { d = JSON.parse(line.slice(offset)) } catch { out.malformed++; continue }
     if (d?.schema !== 1) continue
+    if (d.event === "plugin_host") { hostStats(host,d,from,to); continue }
     if (Number.isSafeInteger(d.started_at_ms) && from <= d.started_at_ms && d.started_at_ms < to &&
         typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id)) {
       if (["complete","failure"].includes(d.event) && Number.isSafeInteger(d.loop_lag_ms) &&
@@ -105,6 +144,17 @@ export async function streamHealth(usage, diagnostics, from, to) {
         typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id) &&
         ["retry","complete","failure"].includes(d.event)) {
       const item = recovery.get(d.diagnostic_id) || {}
+      item.claimed ||= d.checkpoint_claimed === true
+      item.dispatched ||= d.checkpoint_dispatched === true
+      item.consumed ||= d.checkpoint_consumed === true
+      item.released ||= d.checkpoint_released === true
+      item.duplicate ||= d.checkpoint_duplicate === true
+      item.timeout ||= d.start_timed_out === true || d.deadline_kind === "waiting_start"
+      item.scheduled ||= d.start_retry_scheduled === true
+      item.started ||= d.start_retry_started === true
+      item.noClose ||= d.start_cleanup_ok === false
+      item.complete ||= d.event === "complete"
+      item.failed ||= d.event === "failure"
       item.connection ||= d.connection_retries > 0
       item.same ||= d.same_run_recovery === true
       item.replay ||= d.model_send_attempts > 1
@@ -143,6 +193,8 @@ export async function streamHealth(usage, diagnostics, from, to) {
     } else if (status === 200 && d?.event === "complete") out.succeeded++
     else out.unconfirmed++
   }
+  if (Object.values(host).some(Boolean)) out.plugin_host=host
+  lifecycleStats(out,recovery)
   if (timings.size) out.runtime = runtimeStats(timings)
   if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
   if (access.size || holds.size) {

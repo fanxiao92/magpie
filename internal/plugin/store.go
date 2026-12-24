@@ -359,6 +359,7 @@ var listSeen struct {
 	set          bool
 	pathDeadline time.Time
 	readDeadline time.Time
+	readSample   hostSample
 }
 
 // seeList notes the current list and what the host loads from it
@@ -374,6 +375,7 @@ func seeList(set bool) {
 	listSeen.stamp, listSeen.host, listSeen.set = st, hp, set
 	listSeen.pathDeadline = time.Time{}
 	listSeen.readDeadline = time.Time{}
+	listSeen.readSample = hostSample{}
 	listSeen.Unlock()
 }
 
@@ -441,8 +443,22 @@ func checkList() bool {
 	moved := listSeen.set && listSeen.stamp != st
 	prev, was := listSeen.stamp, listSeen.host
 	if moved && len(held) > 0 && prev == ls+"|"+known && deferPathRead(time.Now(), ls, held) {
+		if listSeen.readSample.when.IsZero() {
+			listSeen.readSample = sampleHost()
+			defer listSeen.readSample.report("read_deferred")
+		}
 		listSeen.Unlock()
 		return false
+	}
+	if sample := listSeen.readSample; !sample.when.IsZero() {
+		action := "read_changed"
+		if !moved {
+			action = "read_recovered"
+		} else if !time.Now().Before(listSeen.readDeadline) {
+			action = "read_expired"
+		}
+		listSeen.readSample = hostSample{}
+		defer sample.report(action)
 	}
 	listSeen.readDeadline = time.Time{}
 	// Keep comparing the old stamp until the host can be replaced. Never

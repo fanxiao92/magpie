@@ -75,7 +75,8 @@ func selectHost(ctx context.Context, launch func(context.Context) (*host, error)
 	stale := hostStale.Swap(false)
 	old := current
 	var retry loadRecovery
-	if old != nil && old.alive() {
+	replacing := old != nil && old.alive()
+	if replacing {
 		moved := old.proxyMoved()
 		if !stale && !moved {
 			if !old.recovery.due(time.Now()) || old.reloadHeld.Load() || len(old.streams) > 0 {
@@ -92,6 +93,7 @@ func selectHost(ctx context.Context, launch func(context.Context) (*host, error)
 		old = nil
 		current = nil
 	}
+	start := sampleHost()
 	next, err := launch(ctx)
 	if err == nil && !next.alive() {
 		err = errors.New("plugin host exited during initialization")
@@ -104,6 +106,7 @@ func selectHost(ctx context.Context, launch func(context.Context) (*host, error)
 		}
 		retry.failed(time.Now())
 		old.recovery = retry
+		start.report("retained")
 		log.Printf("[cindy-remote] adapter replacement not ready, kept previous host (retry pending: %t)", !retry.after.IsZero())
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -118,6 +121,7 @@ func selectHost(ctx context.Context, launch func(context.Context) (*host, error)
 		if next != nil {
 			go next.retire()
 		}
+		start.report("failed")
 		return nil, err
 	}
 	if !next.cindyReady() && next.cindyMissing() {
@@ -127,5 +131,10 @@ func selectHost(ctx context.Context, launch func(context.Context) (*host, error)
 	}
 	current = next
 	next.publish()
+	if replacing {
+		start.report("replaced")
+	} else {
+		start.report("started")
+	}
 	return next, nil
 }

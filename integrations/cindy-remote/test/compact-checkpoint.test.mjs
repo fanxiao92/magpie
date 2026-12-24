@@ -790,6 +790,10 @@ for(const followup of [true,false]) test("a single startup retry retains the exa
   assert.equal(f.logs.at(-1).model_send_attempts,1)
   assert.equal(f.logs.at(-1).retry_count,1)
   assert.equal(f.logs.at(-1).replayed,false)
+  assert.equal(f.logs.at(-1).checkpoint_claimed,true)
+  assert.equal(f.logs.at(-1).start_retry_scheduled,true)
+  assert.equal(f.logs.at(-1).start_retry_started,true)
+  assert.equal(f.logs.at(-1).start_cleanup_ok,true)
 })
 
 test("a second stalled start releases the original claim without opening a third time",async t=>{

@@ -328,3 +328,21 @@ Compare slow_poll_requests (at least 15 seconds) with slow_poll_with_lag
 loop_lag_ms can also occur outside polling. host_cpu_ms and
 host_rss_peak_mib include the entire plugin process. These signals help
 investigate a timeout without assuming the remote server caused it.
+
+### Startup recovery in 0.1.48
+
+If a Pi run opened but did not start, the adapter can wait once and
+reconnect after receiving a close acknowledgement. The original
+first-output deadline still applies. The same task and a verified
+native checkpoint can continue without calling the tool again.
+Unconfirmed sends and missing close receipts stop this path.
+
+HTTP 422 checkpoint_duplicate means that another attempt claimed the
+same tool result. Check the original turn before sending a new user
+instruction. Preserve the result and avoid rerunning the tool. Ordinary
+closed sessions keep HTTP 409. The stream health report adds startup,
+checkpoints and plugin_host sections when those events are present.
+
+Install the corresponding Magpie executable to get path-read grace
+and host scheduling measurements. The adapter alone can report its
+own startup and checkpoint events. Pi Magpie remains at 0.1.13.
