@@ -758,3 +758,40 @@ for(const disk of [true,false]) test("only a current unsent owner may return a c
   assert.throws(()=>stale.claim.dispatch())
   assert.equal(other.takeTool("scope","other"),undefined)
 })
+
+for(const followup of [true,false]) test("a single startup retry retains the exact reservation, follow-up="+followup,async t=>{
+  const f=fixture(t)
+  await f.result()
+  f.restart()
+  f.stall=1
+  f.limits={waiting_start:120}
+  if(followup) f.messages.push({role:"user",content:"keep latest"})
+  assert.equal((await f.ask()).cindy_context?.epoch,1)
+  assert.equal(f.opens().length,3)
+  assert.deepEqual(f.opens()[1].payload,f.opens()[2].payload)
+  assert.equal(f.sends().length,2)
+  const text=f.sends()[1].payload.json[0].content[0].text
+  assert.doesNotMatch(text,/initial history/)
+  assert.equal(text.includes("keep latest"),followup)
+  assert.equal(f.logs.at(-1).checkpoint_consumed,true)
+  assert.equal(f.logs.at(-1).model_send_attempts,1)
+  assert.equal(f.logs.at(-1).retry_count,1)
+  assert.equal(f.logs.at(-1).replayed,false)
+})
+
+test("a second stalled start releases the original claim without opening a third time",async t=>{
+  const f=fixture(t)
+  await f.result()
+  f.restart()
+  f.stall=2
+  f.limits={waiting_start:80}
+  const before=f.opens().length
+  assert.equal((await f.ask()).error.reason,"timeout")
+  assert.equal(f.opens().length-before,2)
+  assert.equal(f.logs.at(-1).checkpoint_released,true)
+  assert.equal(f.logs.at(-1).model_send_attempts,0)
+  f.restart()
+  f.limits=undefined
+  assert.equal((await f.ask()).cindy_context.epoch,1)
+  assert.equal(f.sends().length,2)
+})

@@ -128,7 +128,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   const reader = recovery?.pollRecovery || createPollRecovery({ signal, diagnostics, ...pollRecovery });
   // A group can cold-start Codex on another member before replying. Keep a
   // bounded startup/long-poll budget without replaying an ambiguous request.
-  let cleaning = false;
+  let cleaning = false, startup;
   const dispatch = async operation => {
     const cleanup = operation.op === "close" || operation.method === "abort";
     if (!cleanup) {
@@ -149,7 +149,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const pending = connection.invoke(REMOTE_AGENT_CHANNEL, [operation], timeout);
       // Release the open gate even when an RPC ignores cancellation. Give
       // close a short chance to acknowledge a checkpoint before releasing.
-      const result = await boundedOnAbort(pending, signal, cleanup ? 750 : 0);
+      const result = await boundedOnAbort(pending, startup?.signal ?? signal, cleanup ? 750 : 0);
       ok = true;
       return result;
     }
@@ -234,6 +234,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       onStage("opening");
       await invoke({ op: "open", runId, agentKind, payload: { json: payload } });
       diagnostics?.mark({ open_acknowledged: true });
+      if (agentKind === "pi" && recovery?.canRetryStart && !recovery.segmented && !recovery.sendDispatched) {
+        startup = diagnostics?.deadline?.watchStartup?.(signal);
+      }
       if (history) history.waitingStart = true;
       diagnostics?.stage("waiting_start");
     }
@@ -248,7 +251,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const wasDelivered = delivered;
       atBoundary = eligible && observed && !pending.length && !awaiting.length;
       const polled = parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
-        connection.reconnect ? () => connection.reconnect() : undefined));
+        connection.reconnect ? () => connection.reconnect() : undefined, startup?.signal));
+      startup?.check();
       atBoundary = false;
       let batchBytes = 0;
       for (const run of polled.runs) {
@@ -279,6 +283,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           } else if (item.t === "event" && item.event?.type === "text") hasText = true;
           else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
           if (item.t === "started") {
+            startup?.check();
+            startup?.finish();
+            startup = undefined;
             if (history) history.waitingStart = false;
             if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
             remember(item.handle?.id);
@@ -468,6 +475,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
 
     }
   } finally {
+    if (startup?.expired && !signal?.aborted && !sent) {
+      recovery.startTimedOut = true;
+      diagnostics?.mark({start_timed_out:true});
+    }
+    startup?.finish();
     // Cleanup must not replace the last failed operation in the diagnostic.
     cleaning = true;
     signal?.removeEventListener("abort", abort);
@@ -477,6 +489,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
         const closed = confirmedClose(result);
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
+        if (recovery?.startTimedOut) recovery.startClosed = closed;
         if (closed && history) {
           history.closed = true;
           if (done && returned && nativeId) history.completed = { nativeId, task: sessionId };
@@ -485,6 +498,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           }
         }
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
+      if (recovery?.startTimedOut) diagnostics?.mark({start_cleanup_ok:!!recovery.startClosed});
       if (recovery?.openFailure) {
         diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_failure_detail: recovery.openFailure.detail, open_cleanup_ok: recovery.openFailure.closed });
       }

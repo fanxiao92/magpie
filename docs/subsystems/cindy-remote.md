@@ -255,3 +255,17 @@ A live tool reply remains single use.
 Dispatch seals the reservation before transport. Acknowledgement marks it
 consumed. Cancellation, lost close receipts and uncertain sends never
 release it. See the [interruption tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs).
+
+## Waiting for Pi to start
+
+After a successful open, the first Pi startup can time out independently
+of the first-content clock. [Recovery](../../integrations/cindy-remote/src/recovery.js)
+allows one start_retry only before dispatch and after an acknowledged
+close. A new run uses the same authorized task, peer and native binding.
+It rechecks share access, capabilities and the connection after backoff.
+Only the original request owns the reservation during that interval.
+
+The [turn deadline](../../integrations/cindy-remote/src/turn-deadline.js)
+still covers both attempts and their wait. A client abort, lost close
+receipt, exhausted attempt budget or prior model send excludes this retry.
+See the [startup guard tests](../../integrations/cindy-remote/test/open-recovery.test.mjs).

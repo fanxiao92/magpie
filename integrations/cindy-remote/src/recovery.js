@@ -30,7 +30,8 @@ export function untilCancelled(operation, signal) {
 function retryOnLink({ signal, diagnostics, wait, random = Math.random }, kind) {
   const result = kind === "tool_result"
   let used = 0
-  return async (operation, reconnect) => {
+  const parent = signal
+  return async (operation, reconnect, signal = parent) => {
     let resuming = false
     for (;;) {
       signal?.throwIfAborted()
@@ -92,6 +93,10 @@ function modeFor(error, recovery, exposed, signal) {
   // A generic Pi startup error gets one chance on the initial, unsent
   // request. It cannot extend another retry chain or borrow a send receipt.
   if (recovery.retryOpen && !recovery.sendDispatched) return undefined
+  if (recovery.startTimedOut) {
+    if (recovery.startClosed && !recovery.sendDispatched && recovery.canRetryStart) return "start_retry"
+    return undefined
+  }
   const rejected = recovery.openFailure
   if (rejected && (!rejected.closed || recovery.sendDispatched || ["policy","request","rate_limit","ambiguous"].includes(rejected.detail))) return undefined
   if (failure.reason === "unknown" && rejected?.closed &&
@@ -116,7 +121,8 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
   for (let attempt = 1; attempt <= budget; attempt++) {
     signal?.throwIfAborted()
     diagnostics?.beginAttempt(attempt, budget, mode)
-    const recovery = { sessionId, sendDispatched: false, retryOpen: mode === "open_retry", pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
+    const recovery = { sessionId, sendDispatched: false, canRetryStart: attempt === 1 && attempt < budget,
+      retryOpen: mode === "open_retry" || mode === "start_retry", pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
     let exposed = false
     try {
       for await (const event of stream(recovery)) {

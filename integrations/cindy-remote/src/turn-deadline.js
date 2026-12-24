@@ -8,6 +8,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   const budgets = { ...limits, ...overrides }
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
+  let startup
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -28,14 +29,38 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     // A delayed event loop can deliver a resolved promise before a timer.
     check()
     if (signal.aborted || stopped) return
-    const ms = budgets[name]
+    const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
     due = Math.min(end, firstDue)
     kind = due === firstDue ? "first_content" : name
     budget = budgets[kind]
     schedule()
   }
+  // An initial Pi start may time out without cancelling the whole turn.
+  // Keep the original first-output deadline running across backoff and
+  // reauthorization. Poll retries cannot renew this run's startup budget.
+  function watchStartup(parent) {
+    check()
+    const ms = budgets.waiting_start
+    if (!ms || stopped || signal.aborted || now()+ms >= firstDue) return
+    const local = new AbortController(), end = now()+ms
+    const combined = AbortSignal.any([parent ?? signal,local.signal])
+    const expire = () => local.abort(new DOMException("Pi startup timed out","TimeoutError"))
+    const timer = setTimeout(expire,ms)
+    startup = {
+      signal:combined,
+      check() {
+        check()
+        if (now() >= end) expire()
+        combined.throwIfAborted()
+      },
+      get expired() { return local.signal.aborted && combined.reason === local.signal.reason },
+      finish() { clearTimeout(timer); startup = undefined },
+    }
+    return startup
+  }
   function finish() {
+    startup?.finish()
     stopped = true
     clear()
     signal.removeEventListener("abort", clear)
@@ -43,7 +68,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
-    signal, stage, finish, firstBudget: budgets.first_content, get expired() { return expired },
+    signal, stage, finish, watchStartup, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {
       check()

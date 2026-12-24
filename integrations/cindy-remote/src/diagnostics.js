@@ -194,18 +194,18 @@ export function createDiagnostics({ write = line => console.error(line), now = (
       if (finished) return
       if (attempt > 1) {
         priorSends = sends()
-        if (mode === "open_retry" || mode === "reconnect") meta.connection_retries = (meta.connection_retries || 0) + 1
+        if (mode === "open_retry" || mode === "start_retry" || mode === "reconnect") meta.connection_retries = (meta.connection_retries || 0) + 1
         state = { ...Object.fromEntries(["pi_summary", "summary_kind", "summary_effort", "summary_target_tokens", "prompt_bytes", "instruction_bytes", "tool_count", "message_count", "poll_resume_count", "poll_resume_successes", "reply_resume_count", "reply_resume_successes"].filter(k => state[k] !== undefined).map(k => [k, state[k]])),
           open_dispatched: false, send_dispatched: false, terminal_seen: false }
         history.length = 0; rpc.length = 0
       }
       if (mode === "open_retry") meta.open_retry_started = true
       meta.attempt = attempt; meta.max_attempts = max; meta.retry_count = attempt - 1
-      meta.recovery_mode = ["initial", "reconnect", "open_retry", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
+      meta.recovery_mode = ["initial", "reconnect", "open_retry", "start_retry", "group_switch", "transient_retry"].includes(mode) ? mode : "initial"
     },
     retry(error, mode, delayMs) {
       if (finished) return
-      if (!["reconnect", "open_retry", "group_switch", "transient_retry"].includes(mode)) return
+      if (!["reconnect", "open_retry", "start_retry", "group_switch", "transient_retry"].includes(mode)) return
       if (mode === "open_retry") meta.open_retry_scheduled = true
       emit({ ...snapshot(), event: "retry", ...classifyFailure(error, false), next_attempt: (meta.attempt || 1) + 1,
         recovery_mode: mode, ...(Number.isSafeInteger(delayMs) && delayMs >= 0 ? { retry_delay_ms: delayMs } : {}) })
@@ -265,6 +265,7 @@ export function createDiagnostics({ write = line => console.error(line), now = (
           state[key] = value
           if (key === "open_acknowledged" && value && meta.recovery_mode === "open_retry") meta.open_retry_acknowledged = true
         }
+        else if (["start_timed_out","start_cleanup_ok"].includes(key) && typeof value === "boolean") meta[key] = value
         else if (key === "authorization_step" && ["credential","refresh","share_list","share_session"].includes(value)) state[key] = value
         else if (key === "open_retry_peer_ready" && typeof value === "boolean") meta.open_retry_peer_ready = value
         else if (key === "open_failure_detail") state[key] = safeOpenDetail(value)

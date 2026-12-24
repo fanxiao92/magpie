@@ -361,3 +361,56 @@ test("a negative close result forbids reopen even when the RPC resolved",async t
     assert.deepEqual(f.sends,[])
   }
 })
+
+const stallFirstStart=(op,n)=>op==="poll" && n===1 ? new Promise(()=>{}) : undefined
+for(const stream of [true,false]) test("a timed out Pi startup closes, checks the peer and sends once, stream="+stream,async t=>{
+  const f=await fixture(t,{fail:stallFirstStart})
+  const result=await f.ask({stream},undefined,{waiting_start:75})
+  assert.equal(result.status,200)
+  assert.deepEqual(f.calls.filter(x=>["open","close","check","send","wait"].includes(x)),
+    ["open","close","wait","check","open","send","close"])
+  assert.notEqual(f.opens[0].runId,f.opens[1].runId)
+  assert.deepEqual(f.opens[0].payload,f.opens[1].payload)
+  assert.equal(f.logs.at(-1).recovery_mode,"start_retry")
+  assert.equal(f.logs.at(-1).model_send_attempts,1)
+  assert.equal(f.logs.at(-1).replayed,false)
+  assert.equal(f.logs.at(-1).connection_retries,1)
+})
+
+for(const mode of ["twice","lost","cancel","revoked","first content","limited"]) test("startup recovery guard: "+mode,async t=>{
+  const f=await fixture(t,{
+    fail:(op,n)=>mode==="twice" && op==="poll" ? new Promise(()=>{}) : stallFirstStart(op,n),
+    closeReceipt:mode==="lost"?null:undefined,
+    onWait:ctl=>{if(mode==="cancel")ctl.abort()},
+    onList:n=>mode==="revoked" && n>2?[]:undefined,
+    maxAttempts:mode==="limited"?1:4,
+  })
+  const result=await f.ask({},undefined,{waiting_start:70,first_content:mode==="first content"?35:2000})
+  assert.ok(result.status>=400)
+  assert.equal(f.opens.length,mode==="twice"?2:1)
+  assert.equal(f.waits.length,["twice","cancel","revoked"].includes(mode)?1:0)
+  assert.equal(f.sends.length,0)
+  if(mode==="twice") assert.equal(f.logs.at(-1).deadline_kind,"waiting_start")
+  if(mode==="revoked") assert.equal(f.logs.at(-1).reason,"authorization_revoked")
+})
+
+test("startup backoff cannot renew the first-content budget or send from a late poll",async t=>{
+  let resume
+  const pending=new Promise(resolve=>{resume=resolve})
+  const f=await fixture(t,{fail:(name,n)=>name==="poll" && n===1 ? pending : undefined,
+    onWait:async()=>{resume();await new Promise(resolve=>setTimeout(resolve,180))}})
+  const result=await f.ask({},undefined,{first_content:170,waiting_start:55})
+  assert.equal(result.status,409)
+  assert.equal(f.logs.at(-1).deadline_kind,"first_content")
+  assert.equal(f.opens.length,1)
+  assert.equal(f.sends.length,0)
+})
+
+test("a startup retry cannot move a fresh request to another peer",async t=>{
+  const f=await fixture(t,{fail:stallFirstStart,onList:n=>n>2?[{...share,hostDeviceId:"different"}]:undefined})
+  assert.ok((await f.ask({},undefined,{waiting_start:75})).status>=400)
+  assert.equal(f.logs.at(-1).reason,"authorization_revoked")
+  assert.equal(f.calls.includes("check"),false)
+  assert.equal(f.opens.length,1)
+  assert.equal(f.sends.length,0)
+})

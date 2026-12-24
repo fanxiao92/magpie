@@ -116,6 +116,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       let retained = false
       try {
         diagnostics?.stage("model_lookup")
+        if (recovery?.retryOpen && request.startPeer && request.startPeer !== keyOf(row)) {
+          throw diagnosticError("authorization_revoked")
+        }
         // Another request can refill the cache while this one backs off.
         // Require a live capabilities/catalog round trip on an open retry.
         const { caps, rows } = await discover(current, row, signal, diagnostics, !!(recovery?.groupSwitchToken || recovery?.retryOpen))
@@ -246,6 +249,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const openGate = route.agentKind !== "pi" ? undefined : open =>
           opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
         const run = (prompt, attempt = recovery) => {
+          if (attempt?.canRetryStart) request.startPeer = keyOf(row)
           // A native restore already has the prefix. On fallback rebuild
           // the entire branch, using only this request's attachment bytes.
           const rows = request.imageTokens ? (history.resume ? binding.suffixRows || transcript.slice(-1) : transcript) : undefined
@@ -293,6 +297,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
                 diagnostics?.deadline?.expired?.deadline_kind === "waiting_start") history.claim.release()
             // No second paid operation, even if the send receipt was lost.
             if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.openBlocked || error.status === 422) throw error
+            if (recovery.startTimedOut) {
+              if (recovery.startClosed) request.retryBinding = { key, binding }
+              throw error
+            }
             if (recovery.openFailure) {
               if (history.checkpoint && !history.closed) recovery.resumed = true
               request.retryBinding = { key, binding }
@@ -311,6 +319,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             // The verified restore failed. A fresh rebuild must spend
             // the same reservation before it can dispatch.
             diagnostics?.mark({history_fallback:true})
+            // A fallback has already tried a different native binding.
+            recovery.canRetryStart = false
             history = history.claim ? {claim:history.claim} : {}
             request.remoteContext = remoteContext()
             delete recovery.nextGroupSwitchToken
