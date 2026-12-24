@@ -346,3 +346,23 @@ checkpoints and plugin_host sections when those events are present.
 Install the corresponding Magpie executable to get path-read grace
 and host scheduling measurements. The adapter alone can report its
 own startup and checkpoint events. Pi Magpie remains at 0.1.13.
+
+### Interrupted compaction and cold starts in 0.1.49
+
+An identical scoped request can reuse completed intermediate summaries
+after a host exits. The adapter stores these summaries encrypted under
+the account-specific compact-v1 directory for up to two hours of reuse.
+Summaries can include private conversation details. Protect the directory
+and its local key together. The adapter checks access again and keeps
+the last tool exchange and follow-up instructions in the foreground input.
+A different session, subagent, input, model or window starts a separate plan.
+
+If a Pi open times out, the adapter checks the original run. A live run
+continues from the verified poll. A missing run needs a confirmed close
+before another open. One startup retry is shared across all segments and
+the final reply. Uncertain sends and failed cleanup stop automatic recovery.
+
+Look for segments_reused, branch_summary_sends, summary_hidden_sends,
+open_run_state and open_warmup. On a new host, concurrent requests share
+relay warmup. One initial Pi open per remote host establishes readiness
+before normal concurrency resumes.

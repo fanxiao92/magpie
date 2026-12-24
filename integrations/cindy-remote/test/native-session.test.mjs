@@ -458,3 +458,30 @@ for (const mode of ["lost close","revoked","twice","limited","post-send","cancel
     assert.equal(waits.length,Number(["revoked","twice","cancelled"].includes(mode)))
   })
 }
+
+test("revocation between segments clears progress before a replacement host can see it",async t=>{
+  const options={directory:temporaryStore(t)}
+  const a=await fixture(t,false,12000,n=>{ if(n===2) options.revoked=true },undefined,options)
+  const body=longBranch(a.route.id)
+  const run=f=>chatResponse(body,f.route,f.backend,undefined,createDiagnostics({write(){}}),"client")
+  assert.ok((await run(a)).status>=400)
+  assert.equal(a.sends.length,2)
+  a.backend.close()
+  options.revoked=false
+  const b=await fixture(t,false,12000,undefined,undefined,options)
+  assert.equal((await run(b)).status,200)
+  assert.ok(b.sends[1].startsWith("Segment 1 of "))
+})
+
+test("an unscoped standalone summary cannot read or publish another session's progress",async t=>{
+  const directory=temporaryStore(t)
+  const f=await fixture(t,false,12000,undefined,undefined,{directory})
+  const body=summaryBody(historyStart+large+historyEnd)
+  for(const session of [undefined,["client","child"],undefined]) {
+    const before=f.sends.length
+    const response=await chatResponse(body,f.route,f.backend,undefined,createDiagnostics({write(){}}),session)
+    assert.equal(response.status,200)
+    assert.ok(f.sends[before].includes("Segment 1 of "))
+    if (before===1) assert.equal(readdirSync(directory).some(file=>file.endsWith(".part.bin")),false)
+  }
+})

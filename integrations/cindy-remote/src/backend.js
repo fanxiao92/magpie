@@ -58,6 +58,15 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
   const checkpoints = createCheckpoints({directory:checkpointDir})
   const opens = createOpenGate()
   let revision = 0, checkpointGeneration = 0
+  function revoked() {
+    revision++
+    checkpointGeneration++
+    cache.clear()
+    parked.clear()
+    sessions.clear()
+    checkpoints.clear()
+    throw diagnosticError("authorization_revoked")
+  }
   const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
   // Keep only a share key, never the completed HTTP request or its transcript.
   const holdFor = key => async ({ runId, cursor }, parent) => {
@@ -110,7 +119,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       const current = await session(signal, diagnostics)
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
-      if (!row) { revision++; checkpointGeneration++; cache.clear(); parked.clear(); sessions.clear(); checkpoints.clear(); throw diagnosticError("authorization_revoked") }
+      if (!row) revoked()
       diagnostics?.stage("share_connect")
       const connection = await leaseFor(current, row, signal)
       let retained = false
@@ -271,7 +280,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           const live = await session(signal, diagnostics)
           signal?.throwIfAborted()
           const peer = live.shares.find(item => matches(item) && keyOf(item) === keyOf(row))
-          if (!peer) throw diagnosticError("authorization_revoked")
+          if (!peer) revoked()
           return {live,peer}
         }
         const refreshSegment = async () => {

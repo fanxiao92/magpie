@@ -350,3 +350,14 @@ hands that slot to one waiter under the existing cooldown rules. Success
 restores the supplier-limited concurrency. The most recent 128 warmed host
 identifiers stay in memory. The open_warmup flag identifies cold opens.
 No speculative model call, new credential or background timer is required.
+
+### Offline restart regression
+
+Run `node --test test/segmented-restart.test.mjs` from integrations/cindy-remote.
+The [three-process fixture](../../integrations/cindy-remote/test/segmented-restart.test.mjs)
+constructs a 396,703-token branch for a 272,000-token model. The first host
+exits after segment one. The second completes the remaining two segments
+and loses the close receipt during foreground startup. The third verifies
+a missing run, reopens and sends the foreground input once. The fixture
+decodes uploaded payloads and checks the original correction, checkpoint
+sequence, redaction and SSE completion.
