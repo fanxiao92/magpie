@@ -52,6 +52,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
           if (!f.unmeasured) queue.push(frame("account_usage",{usage:{inputTokens:(f.total ?? 32750)-250,outputTokens:250}}))
           if (f.park) {queue.push(callback(1));return {}}
         }
+        if (f.quota) { queue.push(...f.quota); return {} }
         if (f.abortSuccessor) { f.ctl.abort(); throw f.ctl.signal.reason }
         if (f.parkSuccessor) queue.push(callback(2))
         else queue.push(frame("done",{result:"finished"}))
@@ -77,6 +78,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
       }
       if (op.op==="close" && f.abortMode==="bad-close") return {closed:false}
       if (op.op==="reply") {
+        if (f.quota) { queue.push(...f.quota); return {} }
         if (f.boundary) queue.push(frame("compact_boundary",f.boundary))
         if (f.receipt) queue.push(frame("account_usage",{usage:f.receipt}))
         if (f.more) queue.push(callback(f.more))
@@ -1057,4 +1059,27 @@ for (const finish of [true,false]) test("fresh foreground work extends the reply
   assert.doesNotMatch(JSON.stringify([out,d]),/private reasoning/)
   if (finish) assert.equal(out.choices[0].message.content,"finished")
   else assert.equal(out.error.code,"tool_reply_incomplete")
+})
+
+for (const restart of [false,true]) test("quota after "+(restart?"restored":"live")+" tool delivery never replays the result",async t=>{
+  const f=fixture(t)
+  f.http=true
+  await f.result()
+  if(restart) f.restart()
+  f.quota=[{t:"state",state:{providerGroupSwitch:"private_switch_token_12345"}},
+    {t:"event",event:{type:"error",data:{usageLimit:true,isTerminal:true}}}]
+  const res=await f.ask()
+  assert.equal(res.status,422)
+  assert.equal(res.error.reason,"usage_limit")
+  assert.equal(res.shouldRetry,"false")
+  assert.equal(f.logs.at(-1).tool_result_acknowledged,true)
+  assert.equal(f.logs.at(-1).group_switch_offered,true)
+  assert.equal(f.logs.at(-1).retry_count,0)
+  f.restart()
+  const duplicate=await f.ask()
+  assert.equal(duplicate.error.reason,"checkpoint_duplicate")
+  assert.equal(f.opens().length,restart ? 2 : 1)
+  assert.equal(f.sends().length,restart ? 2 : 1)
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,restart ? 0 : 1)
+  assert.doesNotMatch(JSON.stringify([f.logs,res]),/private_switch_token|private actual output/)
 })

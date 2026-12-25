@@ -66,9 +66,19 @@ function hostStats(host,d,from,to) {
 }
 
 function lifecycleStats(out,records) {
+  const quota={requests:0,resumed:0,offered:0,switch_scheduled:0,recovered:0,failed:0,unconfirmed:0}
   const cp={claimed:0,dispatched:0,consumed:0,released:0,duplicates:0,uncertain:0}
   const start={timeouts:0,scheduled:0,started:0,recovered:0,unconfirmed:0,cleanup_unconfirmed:0}
   for (const row of records.values()) {
+    if (row.quota) {
+      quota.requests++
+      if (row.quotaResume) quota.resumed++
+      if (row.quotaOffer) quota.offered++
+      if (row.quotaSwitch) quota.switch_scheduled++
+      if (row.failed) quota.failed++
+      else if (row.complete && row.quotaSwitch) quota.recovered++
+      else quota.unconfirmed++
+    }
     if (row.claimed) cp.claimed++
     if (row.dispatched) cp.dispatched++
     if (row.consumed) cp.consumed++
@@ -82,6 +92,7 @@ function lifecycleStats(out,records) {
     if (row.scheduled && !row.complete && !row.failed) start.unconfirmed++
     if (row.noClose) start.cleanup_unconfirmed++
   }
+  if (quota.requests) out.usage_limits=quota
   if (Object.values(cp).some(Boolean)) out.checkpoints=cp
   if (Object.values(start).some(Boolean)) out.startup=start
 }
@@ -156,6 +167,12 @@ export async function streamHealth(usage, diagnostics, from, to) {
         typeof d.diagnostic_id === "string" && diagnosticId.test(d.diagnostic_id) &&
         ["retry","complete","failure"].includes(d.event)) {
       const item = recovery.get(d.diagnostic_id) || {}
+      if (d.reason === "usage_limit") {
+        item.quota = true
+        item.quotaResume ||= d.history_resumed === true
+        item.quotaOffer ||= d.group_switch_offered === true
+        item.quotaSwitch ||= d.event === "retry" && d.recovery_mode === "group_switch"
+      }
       item.claimed ||= d.checkpoint_claimed === true
       item.dispatched ||= d.checkpoint_dispatched === true
       item.consumed ||= d.checkpoint_consumed === true

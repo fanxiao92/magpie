@@ -137,6 +137,21 @@ async function summaryRunState(connection,runId,cursor) {
   } catch { return "unknown"; }
 }
 
+// Protocol v1 can append a stopped state or closed frame to the rejection.
+// Unread output, a changed offer or even a partial record is ambiguous.
+function passiveQuotaTail(pending, token) {
+  if (!pending.length) return true;
+  if (pending.at(-1) !== 10) return false;
+  try {
+    return pending.toString("utf8").trimEnd().split("\n").every(line => {
+      const item = parseRemoteAgentStreamItem(line);
+      if (item?.t === "closed") return !item.error;
+      return item?.t === "state" && item.state.turnRunning === false &&
+        (item.state.providerGroupSwitch === undefined || item.state.providerGroupSwitch === token);
+    });
+  } catch { return false; }
+}
+
 /** Existing remote-agent v1 protocol, isolated to client-declared tools.
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
@@ -151,6 +166,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   };
   let budgetCall;
   let parked = false;
+  // A switch offer belongs to one task. Only a foreground rejection on
+  // a clean send may carry that task over to a fresh native session.
+  let quotaRejected = false, offeredAfterSend = false;
+  let quotaBlocked = !!(prior || history?.claim || history?.cancelled || recovery?.toolBoundary);
   // Keep only indexes into the verified transcript, never the tool results.
   const awaiting = prior?.awaiting ?? [];
   // A cancelled continuation is reusable only at a fully consumed poll
@@ -367,9 +386,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             remember(item.handle?.id);
           }
           if (item.t === "state") remember(item.state?.id);
-          if (item.t === "state" && recovery && validGroupSwitchToken(item.state.providerGroupSwitch)) {
-            recovery.nextGroupSwitchToken = item.state.providerGroupSwitch;
-            diagnostics?.mark({ group_switch_offered: true });
+          if (item.t === "state" && recovery && item.state.providerGroupSwitch !== undefined) {
+            const token = item.state.providerGroupSwitch;
+            recovery.nextGroupSwitchToken = validGroupSwitchToken(token) ? token : undefined;
+            offeredAfterSend = sent && !!recovery.nextGroupSwitchToken;
+            if (recovery.nextGroupSwitchToken) diagnostics?.mark({ group_switch_offered: true });
           }
           if (item.t === "start-failed") throw diagnosticError("remote_start_failed", item.error);
           if (item.t === "cancel" && item.requestId === answeredId) throw diagnosticError("session_closed");
@@ -377,6 +398,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             if (item.requestId === answeredId) throw diagnosticError("protocol_invalid");
             signal?.throwIfAborted();
             const toolCall = sent && clientToolCall(item.request, tools);
+            if (toolCall || item.request.type === "interaction") quotaBlocked = true;
             if (awaiting.length && item.request.type === "interaction") {
               const next = toolCall && pendingRequest(item.request);
               if (!next || awaiting.length >= 16 || awaiting.some(entry =>
@@ -474,6 +496,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             onStage("sending");
             try {
               const ack = await invoke({ op: "call", runId, callId, method: "send", payload: sendPayload });
+              if (ack === false || ack?.ok === false || ack?.accepted === false) quotaBlocked = true;
               if (history?.claim) acknowledgeTool(ack);
             } catch (error) {
               // Only this send's explicit transport receipt proves it never
@@ -490,6 +513,9 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           } else if (item.t === "event" && sent) {
             const event = item.event;
             diagnostics?.event(event?.type);
+            if (["tool_use", "tool_result", "done", "compact_boundary"].includes(event?.type) ||
+                (["thinking", "text"].includes(event?.type) && event.data?.text) ||
+                (event?.type === "account_usage" && event.data?.usage)) quotaBlocked = true;
             if (eligible && event?.turnScope !== "background") {
               if (event?.type === "tool_result") {
                 const ids = event.data?.toolUseIds ?? (event.data?.toolUseId ? [event.data.toolUseId] : []);
@@ -507,7 +533,16 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
                   (typeof message === "string" && /\b(?:context_length_exceeded|context window exceeded|maximum context length (?:is|exceeded)|exceeds the context window)\b/i.test(message))) {
                 throw clientError("Context window exceeded", 400, "context_length_exceeded");
               }
-              if (usageLimit !== true) diagnostics?.remoteError?.(event.data);
+              // The relay's offer alone cannot prove the send outcome. A
+              // partial frame or a conflicting access error also fails closed.
+              if (usageLimit === true) {
+                quotaRejected = offeredAfterSend && returned && !quotaBlocked &&
+                  event.turnScope !== "background" && !event.agentMeta?.parentUuid && event.turnContinuationId === undefined &&
+                  [undefined,true].includes(event.data.isTerminal) && [undefined,false].includes(event.data.willRetry) &&
+                  ![errorStatus,status].some(n => n === 401 || n === 403) &&
+                  !["UNAUTHORIZED","FORBIDDEN","ACCESS_REVOKED","TOKEN_EXPIRED"].includes(code) &&
+                  passiveQuotaTail(pending,recovery.nextGroupSwitchToken);
+              } else diagnostics?.remoteError?.(event.data);
               throw diagnosticError(usageLimit === true ? "usage_limit" : "remote_model_error", { code, status: httpStatus });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
@@ -571,6 +606,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
         const closed = confirmedClose(result);
         summaryClosed = closed;
+        if (quotaRejected && closed && !signal?.aborted) recovery.quotaTask = sessionId;
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
         if (recovery?.startTimedOut) recovery.startClosed = closed;
         if (closed && history) {

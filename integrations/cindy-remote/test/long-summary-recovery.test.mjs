@@ -7,6 +7,8 @@ import { gunzipSync } from "node:zlib"
 import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse, parseChat } from "../src/chat.js"
+import { restoreBranch } from "../src/branch-summary.js"
+import { transcriptKey } from "../src/continuations.js"
 import { turnDeadline } from "../src/turn-deadline.js"
 import { createDiagnostics } from "../src/diagnostics.js"
 
@@ -68,6 +70,11 @@ async function host(t,directory,mode) {
           [150000,[{t:"state",state:{turnRunning:true}}]])
       } else if (n===4 && mode==="generating") {
         run.push([90000,[result,event("text",{text:"private-"})]],[90000,[done]])
+      } else if (!n && mode==="seed") {
+        run.push([10,[result,event("compact_boundary",{trigger:"auto",preTokens:245000,postTokens:34000}),done]])
+      } else if (!n && mode==="quota" && sends.filter(x=>!x.n).length<=2) {
+        run.push([10,[result,{t:"state",state:{providerGroupSwitch:"authorized_member_"+sends.length}},
+          event("error",{usageLimit:true,isTerminal:true,message:"secret quota detail"})]])
       } else run.push([n===1 && mode==="interrupt" ? 121000 : 10,[result,done]])
     }
     if (op.op==="poll") {
@@ -82,6 +89,7 @@ async function host(t,directory,mode) {
   const backend=shareBackend({account:{},region:"cn",bridge:{close(){}},checkpointDir:directory,
     list:async()=>({shares:[share]}),connect})
   t.after(()=>backend.close())
+  backend.recovery.wait=async()=>{}
   const [route]=await backend.catalog()
   async function ask(body) {
     const clock=turnDeadline(undefined,{},()=>now)
@@ -156,4 +164,58 @@ test("a slow first part changes the unsent layout once and another host resumes 
   const rows=[...a.sends,...b.sends].flatMap(s=>s.prompt.match(/private-row-\d+/g) || [])
   assert.deepEqual(rows,Array.from({length:914},(_,i)=>"private-row-"+i))
   assert.match(b.sends[0].prompt,/private-summary-1/)
+})
+
+test("810494 tokens survive two quota switches after a host change without repeating private summaries",{timeout:90000},async t=>{
+  const directory=storage(t), body=branch()
+  const a=await host(t,directory,"seed")
+  const original=await a.ask(body)
+  assert.equal(original.status,200)
+  assert.equal(original.end.checkpoint_saved,true)
+  assert.deepEqual(a.sends.map(row=>row.n),[1,2,3,4,0])
+  const task=a.opens.at(-1).sessionId
+  a.close()
+  const b=await host(t,directory,"quota")
+  body.messages.push({role:"assistant",content:"finished"},{role:"user",content:"new goal"},{role:"user",content:"last correction"})
+  const r=await b.ask(body)
+  assert.equal(r.status,200,r.output.slice(0,150))
+  assert.equal(r.end.segments_reused,4)
+  assert.equal(r.end.model_send_attempts,3)
+  assert.deepEqual(b.sends.map(row=>row.n),[0,0,0])
+  assert.equal(b.opens[0].options.resumeSessionId,"native-5")
+  assert.deepEqual(b.opens.map(row=>row.sessionId),[task,task,task])
+  assert.deepEqual(b.opens.map(row=>row.groupSwitchToken),[undefined,"authorized_member_1","authorized_member_2"])
+  for(const open of b.opens.slice(1)) assert.equal(open.options.resumeSessionId,undefined)
+  assert.equal(b.sends[1].prompt,b.sends[2].prompt)
+  assert.match(b.sends[1].prompt,/private-summary-4[\s\S]*previous answer[\s\S]*notice-4[\s\S]*finished[\s\S]*new goal[\s\S]*last correction/)
+  assert.doesNotMatch(b.sends[1].prompt,/private-row-/)
+  assert.doesNotMatch(r.output,/secret quota detail|authorized_member_/)
+})
+
+test("a switched segmented foreground retains the prepared prompt without sharing its offer with hidden runs",{timeout:90000},async t=>{
+  const f=await host(t,storage(t),"quota")
+  const r=await f.ask(branch())
+  assert.equal(r.status,200)
+  assert.deepEqual(f.sends.map(row=>row.n),[1,2,3,4,0,0,0])
+  assert.equal(new Set(f.sends.slice(4).map(x=>x.prompt)).size,1)
+  assert.equal(new Set(f.opens.slice(4).map(o=>o.sessionId)).size,1)
+  assert.ok(f.opens.slice(0,5).every(o=>o.groupSwitchToken===undefined))
+  assert.deepEqual(f.opens.slice(5).map(o=>o.groupSwitchToken),["authorized_member_5","authorized_member_6"])
+  assert.equal(r.end.model_send_attempts,3)
+  assert.equal(r.end.branch_summary_sends,4)
+})
+
+test("a reused branch needs a complete scoped checkpoint and a tail that fits",async()=>{
+  const transcript=[{role:"user",text:"older"},{role:"assistant",text:"retained"},{role:"user",text:"goal"}]
+  const quotaScope="authorized"
+  const branchRef={scope:"id",count:2,cut:1,prefix:transcriptKey([quotaScope,transcript.slice(0,1)])}
+  const request={branchRef,quotaScope,transcript}
+  const store={segments:()=>({completed:2,text:"sealed checkpoint"})}
+  assert.match((await restoreBranch(request,store,8192)).prompt,/sealed checkpoint[\s\S]*retained[\s\S]*goal/)
+  assert.equal(await restoreBranch(request,{segments:()=>({completed:1,text:"partial"})},8192),undefined)
+  assert.equal(await restoreBranch({...request,quotaScope:"other share"},store,8192),undefined)
+  assert.equal(await restoreBranch({...request,imageTokens:1},store,8192),undefined)
+  assert.equal(await restoreBranch(request,store,20),undefined)
+  transcript[0].text="edited"
+  assert.equal(await restoreBranch(request,store,8192),undefined)
 })

@@ -73,6 +73,13 @@ function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   // Pi also classifies the serialized error text. Keep timing details
   // in diagnostics and use an unambiguous terminal reason on the wire.
+  if (record?.reason === "usage_limit") {
+    const reason = "usage_limit"
+    return { message: "Cindy Remote 上游额度已受限，已停止自动重试。请核对本轮进度，待额度恢复或选择其他可用账号后继续。" +
+      " [diagnostic_id=" + record.diagnostic_id + " stage=" + record.stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false,
+      diagnostic_id:record.diagnostic_id, stage:record.stage }
+  }
   if (record?.reason === "summary_incomplete" || (record?.summary_pending && record.reason === "timeout")) {
     const reason = "summary_incomplete"
     const part = record.branch_part ?? record.summary_part
@@ -305,6 +312,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   if (route.agentKind === "pi") {
     request.remoteContext = remoteContext()
     request.messageCount = transcript.length
+    if (transcript.findLast(row=>row.role !== "user")?.role === "tool") request.toolBoundary = true
     request.rebuildLimit = route.context
   }
   if (summary && sessionKey) request.summarySession = sessionKey

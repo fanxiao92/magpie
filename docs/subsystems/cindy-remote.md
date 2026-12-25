@@ -469,3 +469,30 @@ in `integrations/cindy-remote`. The offline fixture uses 920 synthetic
 messages, 810,494 rendered tokens and a 272,000-token window. It checks
 a stalled fourth segment across three retries, genuine output over
 180 seconds, a later batch of four notifications and restart after a split.
+
+## Quota rejection after a Pi resume in 0.1.52
+
+[The protocol reader](../../integrations/cindy-remote/src/core/cindy-agent.js)
+requires a terminal foreground usageLimit event, a matching send result,
+a current authenticated group offer and a confirmed close. Output, tool
+activity, consumed tool claims, ambiguous frames and cancellation prevent
+another send. [Recovery](../../integrations/cindy-remote/src/recovery.js)
+retains the issuing task across authorized members. Each run gets its own
+identifier. A private segment has a separate task and cannot inherit the
+foreground credential. Startup retries share the four-attempt budget.
+A terminal quota failure returns usage_limit with automatic retry disabled.
+
+[The backend](../../integrations/cindy-remote/src/backend.js) refreshes
+authorization and the catalog, verifies the share, model, window and effort,
+and rebuilds the branch without claiming another member's native handle.
+The completed binding may reference an encrypted cumulative summary.
+[Restoration](../../integrations/cindy-remote/src/branch-summary.js)
+verifies the exact prefix, segment count and available window before
+appending the verbatim tail. A missing or incompatible checkpoint falls
+back to ordinary budget checks. The ready prompt lives only for this request.
+
+[Native session tests](../../integrations/cindy-remote/test/native-session.test.mjs)
+exercise the retry limits and unsafe outcomes. [Long branch tests](../../integrations/cindy-remote/test/long-summary-recovery.test.mjs)
+cover a host restart and consecutive switches after compaction.
+[Tool tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
+check that a result stays spent after a quota rejection.

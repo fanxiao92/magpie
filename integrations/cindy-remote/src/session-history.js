@@ -36,7 +36,7 @@ export function createHistory({ ttl = 30 * 60_000 } = {}) {
       if (records.size >= 64) drop(records.keys().next().value)
       const timer = setTimeout(drop, ttl, key)
       timer.unref?.()
-      records.set(key, {nativeId:native.nativeId, task:native.task, ...(native.context ? {context:native.context} : {}), digest, timer, expires:Date.now()+ttl})
+      records.set(key, {nativeId:native.nativeId, task:native.task, ...(native.branchRef && {branchRef:native.branchRef}), ...(native.context ? {context:native.context} : {}), digest, timer, expires:Date.now()+ttl})
       return true
     },
     clear() { for (const key of records.keys()) drop(key) },

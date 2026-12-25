@@ -312,6 +312,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
       if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
       if (native.cancelled && !native.runId) record.cancelled=true
+      if (native.branchRef && !native.runId && !native.cancelled) record.branchRef=native.branchRef
       if (native.runId) {
         if (pressure) record.pressure={tokens:pressure.tokens,window:pressure.window}
         record.runId=native.runId

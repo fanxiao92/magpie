@@ -111,3 +111,15 @@ test("private summary recovery reports bounded outcomes once per ID without clie
     duplicates_blocked:1,unconfirmed_close:1,adapted_requests:1,batched_resumes:1,max_wait_ms:360000})
   assert.doesNotMatch(JSON.stringify(report),/private|cr_/)
 })
+
+test("quota metrics count a request once across offers, retries and missing usage IDs",async()=>{
+  const row=(n,event,extra={})=>openRow(n,event,{open_retry_scheduled:false,model_send_attempts:1,
+    reason:"usage_limit",history_resumed:true,group_switch_offered:true,private:"sensitive",...extra})
+  const retry=row(1,"retry",{recovery_mode:"group_switch"})
+  const logs=[retry,retry,row(1,"complete",{reason:undefined,model_send_attempts:2}),
+    row(2,"failure"),row(3,"retry",{recovery_mode:"group_switch",history_resumed:false}),
+    row(4,"failure",{started_at_ms:101000})]
+  const report=await streamHealth([],logs,100000,101000)
+  assert.deepEqual(report.usage_limits,{requests:3,resumed:2,offered:3,switch_scheduled:2,recovered:1,failed:1,unconfirmed:1})
+  assert.doesNotMatch(JSON.stringify(report),/sensitive|cr_|chatcmpl/)
+})

@@ -22,7 +22,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
         const result=options.poll(op,opens)
         if (result) return result
       }
-      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow,supportsImageInput:true}]}}]}
+      if (!op) return {providers:[{id:"p",models:{pi:[{id:"chatgpt/gpt-6.3-astra",contextWindow:options.window ?? contextWindow,supportsImageInput:true}]}}]}
       if (op.op === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
         localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op === "open") {
@@ -40,7 +40,9 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
         sendOptions.push(op.payload.json[1])
         sends.push(op.payload.json[0].content[0].text)
         onSend?.(sends.length)
-        runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
+        const frames = options.frames?.(sends.length,op.callId)
+        if (frames) runs.get(op.runId).push(...frames)
+        else runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
           ...(sends.length===1 && !options.uncompacted ? [{t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:245000,postTokens:34000}}}] : []),
           {t:"event",event:{type:"done",data:{result:"answer-" + sends.length}}})
       }
@@ -55,6 +57,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
     }})
   })
   t.after(()=>backend.close())
+  if (options.frames) backend.recovery.wait=async()=>{}
   const [route] = await backend.catalog()
   const messages = [{role:"user",content:firstContent}]
   async function ask(session) {
@@ -580,4 +583,150 @@ test("an over-limit batch cannot use a native history without room for every not
   assert.equal(f.sends.length,2)
   assert.equal(f.opens.at(-1).options.resumeSessionId,undefined)
   assert.match(f.sends[1],/first input[\s\S]*second input[\s\S]*extra/)
+})
+
+const offer = "test_authorized_member_"
+function quotaFrames(callId, n, extra = {}) {
+  return [
+    {t:"result",callId,ok:true},
+    {t:"state", state:{providerGroupSwitch:offer+n}},
+    {t:"event",event:{type:"error",data:{usageLimit:true,isTerminal:true,message:"secret quota detail",...extra}}},
+  ]
+}
+async function quotaRequest(f, stream=false) {
+  const logs=[]
+  const diagnostics=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const response=await chatResponse({model:f.route.id,messages:f.messages,stream},f.route,f.backend,undefined,diagnostics,"stable-id")
+  const output=await response.text()
+  assert.doesNotMatch(output+JSON.stringify(logs),/test_authorized_member_|secret quota detail|native-\d/)
+  return {status:response.status,output,logs,headers:response.headers}
+}
+
+for (const uncompacted of [true,false]) test("Pi switches a quota-rejected completed "+(uncompacted?"memory":"disk")+" history and binds the replacement",async t=>{
+  const directory=temporaryStore(t)
+  const f=await fixture(t,false,272000,undefined,"first input",{directory,uncompacted,
+    frames:(n,id)=>n===2 ? quotaFrames(id,n) : undefined})
+  f.messages.push({role:"user",content:"another notification"})
+  const r=await quotaRequest(f,!uncompacted)
+  assert.equal(r.status,200,r.output)
+  assert.match(r.output,/answer-3/)
+  assert.equal(f.opens.length,3)
+  assert.equal(f.opens[1].options.resumeSessionId,"native-1")
+  assert.equal(f.opens[2].options.resumeSessionId,undefined)
+  assert.equal(f.opens[2].groupSwitchToken,offer+2)
+  assert.equal(f.opens[2].sessionId,f.opens[0].sessionId)
+  for(const part of ["first input","answer-1","second input","another notification"]) assert.equal(f.sends[2].split(part).length,2)
+  assert.equal(r.logs.find(e=>e.event==="retry")?.recovery_mode,"group_switch")
+  assert.equal(r.logs.at(-1).model_send_attempts,2)
+  f.messages.push({role:"assistant",content:"answer-3"},{role:"user",content:"third input"})
+  assert.equal((await quotaRequest(f)).status,200)
+  assert.equal(f.opens[3].options.resumeSessionId,"native-3")
+  assert.equal(f.opens[3].groupSwitchToken,undefined)
+  assert.equal(f.sends.at(-1),"third input")
+})
+
+for (const scenario of ["missing offer","invalid offer","revoked offer","no result","lost close","access conflict",
+  "background","subagent","partial text","thinking","tool_use","tool_result","measured usage","ambiguous tail","server failure"]) {
+  test("a resumed quota attempt stops on "+scenario,async t=>{
+    let closes=0
+    const f=await fixture(t,false,272000,undefined,"first input",{
+      close(){return scenario==="lost close" && ++closes===2 ? {closed:false} : {}},
+      frames(n,id) {
+        if (n===1) return
+        const frames=quotaFrames(id,n)
+        const event=frames.at(-1).event
+        if (scenario==="missing offer") frames.splice(1,1)
+        if (scenario==="invalid offer") frames[1].state.providerGroupSwitch="invalid"
+        if (scenario==="revoked offer") frames.splice(2,0,{t:"state",state:{providerGroupSwitch:null}})
+        if (scenario==="no result") frames.shift()
+        if (scenario==="access conflict") event.data.errorStatus=403
+        if (scenario==="background") event.turnScope="background"
+        if (scenario==="subagent") event.agentMeta={parentUuid:"parent"}
+        if (scenario==="server failure") event.data={errorStatus:503}
+        if (scenario==="ambiguous tail") frames.push({t:"event",event:{type:"tool_use",data:{}}})
+        if (["tool_use","tool_result","partial text","thinking","measured usage"].includes(scenario)) {
+          const type=scenario==="partial text" ? "text" : scenario==="measured usage" ? "account_usage" : scenario
+          frames.splice(1,0,{t:"event",event:{type,data:{text:"open response",usage:{inputTokens:3,outputTokens:2}}}})
+        }
+        return frames
+      }
+    })
+    const r=await quotaRequest(f,scenario==="partial text")
+    assert.equal(f.sends.length,2)
+    assert.equal(f.opens.length,2)
+    assert.equal(r.logs.at(-1).retry_count,0)
+    if(scenario==="partial text"){
+      assert.equal(r.status,200)
+      assert.match(r.output,/open response/)
+      assert.match(r.output,/"code":"usage_limit"/)
+      assert.doesNotMatch(r.output,/\[DONE\]/)
+    } else if(scenario==="server failure") assert.equal(r.status,409)
+    else {
+      assert.equal(r.status,422,r.output)
+      assert.equal(JSON.parse(r.output).error.code,"usage_limit")
+      assert.equal(r.headers.get("x-should-retry"),"false")
+    }
+  })
+}
+
+test("quota offers across four unavailable members stop at the global attempt budget",async t=>{
+  const f=await fixture(t,false,272000,undefined,"first input",{frames:(n,id)=>n>1 ? quotaFrames(id,n) : undefined})
+  const waits=[]
+  f.backend.recovery={maxAttempts:99,random:()=>0,wait:async ms=>waits.push(ms)}
+  const r=await quotaRequest(f,true)
+  assert.equal(r.status,422)
+  assert.equal(JSON.parse(r.output).error.retryable,false)
+  assert.deepEqual(waits,[5000,10000,30000])
+  assert.equal(r.logs.at(-1).model_send_attempts,4)
+  assert.equal(f.opens.length,5)
+  assert.deepEqual(f.opens.slice(1).map(o=>o.groupSwitchToken),[undefined,offer+2,offer+3,offer+4])
+  assert.equal(new Set(f.opens.map(o=>o.sessionId)).size,1)
+  assert.equal(new Set(f.sends.slice(2)).size,1)
+})
+
+test("access lost during a quota switch stops before the replacement open",async t=>{
+  const options={frames:(n,id)=>n===2 ? quotaFrames(id,n) : undefined}
+  const f=await fixture(t,false,272000,undefined,"first input",options)
+  f.backend.recovery.wait=async()=>{options.revoked=true}
+  const r=await quotaRequest(f)
+  assert.equal(r.logs.at(-1).reason,"authorization_revoked")
+  assert.equal(f.opens.length,2)
+  assert.equal(f.sends.length,2)
+})
+
+test("an ambiguous replacement send never spends a third quota attempt",async t=>{
+  const f=await fixture(t,false,272000,n=>{
+    if(n===3) throw Object.assign(Error("lost receipt"),{code:"INVOKE_TIMEOUT"})
+  },"first input",{frames:(n,id)=>n===2 ? quotaFrames(id,n) : undefined})
+  const r=await quotaRequest(f)
+  assert.equal(r.status,409)
+  assert.equal(f.opens.length,3)
+  assert.equal(f.sends.length,3)
+})
+
+test("a clean stopped-state tail after the quota rejection permits the offered switch",async t=>{
+  const f=await fixture(t,false,272000,undefined,"first input",{frames:(n,id)=>n===2 ?
+    [...quotaFrames(id,n),{t:"state",state:{turnRunning:false}},{t:"closed",reason:"completed"}] : undefined})
+  assert.equal((await quotaRequest(f)).status,200)
+  assert.equal(f.opens[2].groupSwitchToken,offer+2)
+})
+
+test("a fresh Pi quota offer still switches once, with no native state to transfer",async t=>{
+  const f=await fixture(t,false,272000,undefined,"first input",{frames:(n,id)=>n===2 ? quotaFrames(id,n) : undefined})
+  f.messages.splice(0,f.messages.length,{role:"user",content:"separate conversation"})
+  const r=await quotaRequest(f)
+  assert.equal(r.status,200)
+  assert.equal(f.opens[1].options.resumeSessionId,undefined)
+  assert.equal(f.opens[1].sessionId,f.opens[2].sessionId)
+  assert.equal(f.opens[2].groupSwitchToken,offer+2)
+  assert.equal(f.sends[1],f.sends[2])
+})
+
+test("a changed window cannot inherit a quota switch prompt",async t=>{
+  const options={frames:(n,id)=>n===2 ? quotaFrames(id,n) : undefined}
+  const f=await fixture(t,false,272000,undefined,"first input",options)
+  f.backend.recovery.wait=async()=>{options.window=12000}
+  const r=await quotaRequest(f)
+  assert.equal(r.logs.at(-1).reason,"authorization_revoked")
+  assert.equal(f.opens.length,2)
 })

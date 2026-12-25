@@ -90,6 +90,12 @@ function modeFor(error, recovery, exposed, signal) {
   const failure = classifyFailure(error, false)
   if (["context_length_exceeded", "cancelled", "request_invalid", "payload_too_large", "authorization_revoked", "authentication_failed",
     "model_unavailable", "capability_unsupported", "protocol_invalid", "checkpoint_duplicate", "text_prefix_changed"].includes(failure.reason)) return undefined
+  // A resumed send has one exception to the no-replay rule. The protocol
+  // reader must have seen the quota rejection and confirmed the close.
+  if (failure.reason === "usage_limit") {
+    return recovery.quotaTask && validGroupSwitchToken(recovery.nextGroupSwitchToken) ? "group_switch" : undefined
+  }
+  if (recovery.quotaSwitch && recovery.sendDispatched) return undefined
   // A generic Pi startup error gets one chance on the initial, unsent
   // request. It cannot extend another retry chain or borrow a send receipt.
   if (recovery.retryOpen && !recovery.sendDispatched) return undefined
@@ -119,7 +125,7 @@ function modeFor(error, recovery, exposed, signal) {
 
 export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts = maxRecoveryAttempts, wait, random = Math.random } = {}) {
   const budget = Number.isInteger(maxAttempts) ? Math.max(1, Math.min(maxRecoveryAttempts, maxAttempts)) : maxRecoveryAttempts
-  const sessionId = randomUUID()
+  let sessionId = randomUUID(), quotaSwitch = false
   const pollRecovery = createPollRecovery({ signal, diagnostics, wait, random })
   const deliverResult = retryOnLink({ signal, diagnostics, wait, random }, "tool_result")
   async function backoff(error, mode, attempt) {
@@ -134,24 +140,40 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
   for (let attempt = 1; attempt <= budget; attempt++) {
     signal?.throwIfAborted()
     diagnostics?.beginAttempt(attempt, budget, mode)
-    const recovery = { sessionId, sendDispatched: false, canRetryStart: attempt === 1 && attempt < budget,
+    const recovery = { sessionId, quotaSwitch, sendDispatched: false, canRetryStart: attempt === 1 && attempt < budget,
       retryOpen: mode === "open_retry" || mode === "start_retry", pollRecovery, deliverResult, ...(nextToken ? { groupSwitchToken: nextToken } : {}) }
     // Keep the caller's loop and prepared prompt alive. This one startup
     // allowance is shared by all hidden parts and the final visible run.
     recovery.segment = async function* (task, run, refresh) {
-      const part = { sessionId:task, pollRecovery, canRetryStart:recovery.canRetryStart }
+      // Only the visible branch run shares the caller's task and offer.
+      // Hidden summary tasks must never receive or export that capability.
+      const foreground = task === sessionId
+      const base = { sessionId:task, pollRecovery,
+        ...(foreground && {groupSwitchToken:recovery.groupSwitchToken, toolBoundary:recovery.toolBoundary}) }
+      async function* execute(part) {
+        try {
+          yield* run(part)
+        } finally {
+          if (foreground && part.quotaTask) {
+            recovery.quotaTask = part.quotaTask
+            recovery.nextGroupSwitchToken = part.nextGroupSwitchToken
+          }
+        }
+      }
+      const part = {...base,canRetryStart:recovery.canRetryStart}
       try {
-        yield* run(part)
+        yield* execute(part)
       } catch (error) {
         if (!part.canRetryStart || part.sendDispatched || part.resumed) throw error
         const retry = modeFor(error,part,false,signal)
         if (retry !== "open_retry" && retry !== "start_retry") throw error
         recovery.canRetryStart = false
         await backoff(error,retry,attempt)
-        diagnostics?.beginAttempt(attempt+1,budget,retry)
+        attempt++
+        diagnostics?.beginAttempt(attempt,budget,retry)
         await refresh()
         signal?.throwIfAborted()
-        yield* run({sessionId:task,pollRecovery,retryOpen:true})
+        yield* execute({...base,retryOpen:true})
       }
     }
     let exposed = false
@@ -163,8 +185,13 @@ export async function* recoveryEvents(stream, { signal, diagnostics, maxAttempts
       }
       return
     } catch (error) {
-      const nextMode = !recovery.segmented && !recovery.resumed && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
+      const eligible = !!recovery.quotaTask || (!recovery.segmented && !recovery.resumed)
+      const nextMode = eligible && attempt < budget ? modeFor(error, recovery, exposed, signal) : undefined
       if (!nextMode || (nextMode === "open_retry" && attempt !== 1)) throw error
+      if (recovery.quotaTask) {
+        sessionId = recovery.quotaTask
+        quotaSwitch = true
+      }
       await backoff(error,nextMode,attempt)
       // A transport retry of a handoff keeps O's still-valid exclusions.
       nextToken = nextMode === "group_switch" ? recovery.nextGroupSwitchToken : recovery.groupSwitchToken

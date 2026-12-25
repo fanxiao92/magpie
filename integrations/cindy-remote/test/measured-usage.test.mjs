@@ -42,7 +42,7 @@ for (const [message,status,fields={},attempts=1] of [
   ["maximum context length is 272000",400],["unknown failure",409],
   ["structured overflow",400,{reason:"context_length_exceeded"}],
   ["temporary",409,{errorStatus:503,status:400},2],
-  ["quota",409,{errorStatus:429,usageLimit:true}],
+  ["quota",422,{errorStatus:429,usageLimit:true}],
 ]) {
   test("sanitized remote failure "+message,async()=>{
     let sent=false, opens=0
@@ -63,7 +63,13 @@ for (const [message,status,fields={},attempts=1] of [
     const {error}=await res.json()
     assert.equal(opens,attempts)
     assert.equal(res.status,status)
-    assert.equal(error.code,status===400?"context_length_exceeded":"remote_turn_incomplete")
+    if (fields.usageLimit) {
+      assert.equal(error.code,"usage_limit")
+      assert.equal(error.reason,"usage_limit")
+      assert.equal(error.retryable,false)
+      assert.equal(res.headers.get("x-should-retry"),"false")
+      assert.match(error.message,/额度/)
+    } else assert.equal(error.code,status===400?"context_length_exceeded":"remote_turn_incomplete")
     assert.doesNotMatch(error.message,/secret/)
   })
 }

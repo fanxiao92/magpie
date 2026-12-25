@@ -6,7 +6,7 @@ import { confirmedClose, createCheckpoints, resultSuffix } from "./compact-check
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
 import { maxSegments } from "./segment-plan.js"
-import { compactBranch } from "./branch-summary.js"
+import { compactBranch, restoreBranch } from "./branch-summary.js"
 import { remoteContext } from "./remote-context.js"
 import { createHistory, userSuffixStart } from "./session-history.js"
 import { checkRebuild, planToolPressure, toolPressure } from "./rebuild.js"
@@ -152,16 +152,23 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           diagnostics?.stage("model_lookup")
         }
         const thinking = thinkingForModel(selected, request.thinkingEnabled === false ? "none" : request.effort)
+        // A relay may change the serving member, never the authorized
+        // share, model or context used to prepare the replacement prompt.
+        const quotaScope = transcriptKey([keyOf(row),route.legacyId,route.model,route.agentKind,
+          selected.context,selected.contextWindowBudget,thinking])
+        if (recovery?.quotaSwitch && request.quotaScope !== quotaScope) throw diagnosticError("authorization_revoked")
+        request.quotaScope = quotaScope
+        if (recovery && request.toolBoundary) recovery.toolBoundary = true
         const transcript = request.transcript
         if (transcript?.at(-1)?.role === "tool") diagnostics?.mark({tool_result_pending:false})
         let continuation, fingerprint, followup, resultIndex
-        if (transcript && recovery && route.agentKind === "pi" && !recovery.groupSwitchToken) {
+        if (transcript && recovery && route.agentKind === "pi" && (!recovery.groupSwitchToken || recovery.quotaSwitch)) {
           const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
           resultIndex = transcript.length - 1
           while (resultIndex > 0 && transcript[resultIndex].role === "user") resultIndex--
           const assistant = transcript[resultIndex-1], result = transcript[resultIndex]
           const call = assistant?.tool_calls?.[0]
-          if (!recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id) {
+          if (!recovery.groupSwitchToken && !recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id) {
             const digest = continuationKey(scope, transcriptKey(transcript.slice(0, resultIndex-1)), call, assistant.text)
             if (resultIndex === transcript.length - 1) fingerprint = digest
             else followup = digest
@@ -216,7 +223,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             recovery.resumed = true
             throw diagnosticError("session_closed")
           }
-        } else if (key) {
+        } else if (key && !recovery.groupSwitchToken) {
           // Prefer a verified closed history after cancellation. Otherwise
           // look only immediately before the trailing user messages.
           const suffixStart = userSuffixStart(transcript)
@@ -271,6 +278,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             if (!signal?.aborted && (!tool || retained) && retire()) diagnostics?.mark({superseded_run_released:true})
           }
         }
+        if (binding?.branchRef) request.branchRef = binding.branchRef
         delete request.retryBinding
         let history = binding ? {task:binding.task, resume:binding.nativeId, claim:binding.claim, checkpoint:!!binding.fromCheckpoint,
           cancelled:binding.cancelled, expectedWindow:binding.context?.window ?? selected.context} : {}
@@ -340,9 +348,20 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           plan.restore(progress.splits)
           if (progress.completed > plan.length-Number(!!request.piSummary)) throw diagnosticError("protocol_invalid")
           diagnostics?.mark({summary_splits:plan.splits.length})
-          return progress
+          return {...progress,scope:digest}
         }
         const rebuild = async () => {
+          if (recovery?.quotaSwitch) {
+            const ready = request.preparedBranch || await restoreBranch(request,checkpoints,selected.context)
+            if (ready) {
+              request.prompt = ready.prompt
+              request.rebuildTokens = ready.tokens
+              request.preparedBranch = ready
+              diagnostics?.mark({segments_reused:request.branchRef?.count,branch_compacted:true,
+                branch_input_tokens:ready.tokens,prompt_bytes:Buffer.byteLength(ready.prompt)})
+              return
+            }
+          }
           if (pressurePlan) await reauthorize()
           else request.rebuildTokens = await checkRebuild(selected, request, continuation, diagnostics)
           if (!request.branchPlan) return
@@ -352,8 +371,13 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
               recovery:attempt,
             }),refreshSegment)
-          const result = await compactBranch(request.branchPlan,summarize,reauthorize,recovery,signal,diagnostics,
-            progressFor(request.branchPlan))
+          const plan = request.branchPlan, progress = progressFor(plan)
+          const result = await compactBranch(plan,summarize,reauthorize,recovery,signal,diagnostics,progress)
+          // The ready prompt lives only for this HTTP request. Persist a
+          // reference to the sealed checkpoint, never a second copy of text.
+          request.preparedBranch = result
+          request.branchRef = plan.cut && progress ? {scope:progress.scope,count:plan.length,cut:plan.cut,
+            prefix:transcriptKey([quotaScope,transcript.slice(0,plan.cut)])} : undefined
           request.prompt = result.prompt
           request.rebuildTokens = result.tokens
         }
@@ -423,7 +447,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         if (key && history.completed && !signal?.aborted) {
           request.saveSession = text => {
-            const native = {...history.completed, context:{...remoteContext(request.remoteContext),
+            const native = {...history.completed, branchRef:request.branchRef, context:{...remoteContext(request.remoteContext),
               baseTokens:request.remoteContext.tokens}}
             const stored = !!text && native.context.epoch > 0 && checkpoints.save(key,
               transcriptKey([...transcript,{role:"assistant",text}]), native, diagnostics)
