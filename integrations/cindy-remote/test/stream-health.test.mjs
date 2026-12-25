@@ -95,3 +95,19 @@ test("branch recovery diagnostics count a failed authorization without a usage I
     compacted:1,blocked:1,handoffs_with_failed_holds:1})
   assert.doesNotMatch(JSON.stringify(report),/private|secret|cr_/)
 })
+
+test("private summary recovery reports bounded outcomes once per ID without client data",async()=>{
+  const row=(n,fields)=>JSON.stringify({schema:1,diagnostic_id:id(n),started_at_ms:100000,event:"failure",...fields})
+  const batch=[
+    row(1,{deadline_kind:"summary_idle",branch_summary_sends:4,summary_run_state:"unknown",summary_wait_ms:154000}),
+    row(2,{summary_duplicate:true,segments_reused:3,summary_run_state:"private"}),
+    row(3,{deadline_kind:"summary_total",summary_hidden_sends:1,summary_run_state:"closed",summary_wait_ms:360000}),
+    row(4,{summary_splits:1,branch_summary_sends:2,event:"complete",summary_last_ms:88000}),
+    row(5,{history_resumed:true,followup_messages:4,event:"complete"}),
+    row(6,{started_at_ms:101000,summary_duplicate:true}),
+  ]
+  const report=await streamHealth([],batch.concat(batch),100000,101000)
+  assert.deepEqual(report.summary_recovery,{sends:7,reused:3,idle_timeouts:1,total_timeouts:1,
+    duplicates_blocked:1,unconfirmed_close:1,adapted_requests:1,batched_resumes:1,max_wait_ms:360000})
+  assert.doesNotMatch(JSON.stringify(report),/private|cr_/)
+})

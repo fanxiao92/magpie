@@ -1,5 +1,13 @@
 import { transcriptKey } from "./continuations.js"
 
+// Only a contiguous suffix of new user records can follow a completed
+// assistant turn. Tool-result and cancellation claims have separate rules.
+export function userSuffixStart(transcript) {
+  let i = transcript.length
+  while (i && transcript[i-1].role === "user") i--
+  return i
+}
+
 // Account-local. Never infer identity from user text, and never persist native paths.
 // A matching prefix is a single-use capability: concurrent branches cannot mutate
 // the same supplier history. The client remains authoritative after /compact.
@@ -16,7 +24,7 @@ export function createHistory({ ttl = 30 * 60_000 } = {}) {
     take(key, transcript) {
       if (!key || transcript.at(-1)?.role !== "user") return
       const entry = drop(key)
-      if (!entry || entry.expires <= Date.now() || entry.digest !== transcriptKey(transcript.slice(0,-1))) return
+      if (!entry || entry.expires <= Date.now() || entry.digest !== transcriptKey(transcript.slice(0,userSuffixStart(transcript)))) return
       return entry
     },
     save(key, transcript, text, native) {

@@ -5,9 +5,10 @@ import { untilCancelled } from "./recovery.js"
 import { confirmedClose, createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
 import { renderHistory, rebuildThreshold } from "./rebuild-budget.js"
 import { runSummaryParts } from "./summary-parts.js"
+import { maxSegments } from "./segment-plan.js"
 import { compactBranch } from "./branch-summary.js"
 import { remoteContext } from "./remote-context.js"
-import { createHistory } from "./session-history.js"
+import { createHistory, userSuffixStart } from "./session-history.js"
 import { checkRebuild, planToolPressure, toolPressure } from "./rebuild.js"
 import { createMetadataCache } from "./metadata.js"
 import { createContinuations, continuationKey, transcriptKey } from "./continuations.js"
@@ -218,8 +219,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         } else if (key) {
           // Prefer a verified closed history after cancellation. Otherwise
           // look only immediately before the trailing user messages.
+          const suffixStart = userSuffixStart(transcript)
+          const batch = transcript.length-suffixStart > 1 && transcript[suffixStart-1]?.role === "assistant"
           let checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
-            checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,-1)), diagnostics)
+            checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,batch ? suffixStart : -1)), diagnostics)
           if (live && checkpoint?.runId !== live.runId) {
             recovery.resumed = true
             throw diagnosticError("session_closed")
@@ -256,6 +259,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             } else binding = {...checkpoint, suffix:renderHistory(suffix), suffixRows:suffix, followup:!!followup}
           } else if (checkpoint && !fingerprint) binding = checkpoint
           if (!binding && !pressurePlan) binding = sessions.take(key, transcript)
+          if (binding && batch && !binding.suffixRows) {
+            const suffixRows = transcript.slice(suffixStart)
+            binding = {...binding,suffixRows,suffix:renderHistory(suffixRows),followup:true}
+            diagnostics?.mark({followup_messages:suffixRows.length})
+          }
         }
         if (key && followup && !binding) {
           const retire = parked.replacement(transcript[resultIndex].tool_call_id, followup)
@@ -328,7 +336,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           const digest = transcriptKey([scope,keyOf(row),route.legacyId,route.model,selected.context,
             selected.contextWindowBudget,thinking,request.instructions,request.tools,request.piSummary,
             plan.length,request.piSummary ? request.prompt : transcript])
-          return checkpoints.segments(digest, plan.length - Number(!!request.piSummary), diagnostics)
+          const progress = checkpoints.segments(digest, maxSegments - Number(!!request.piSummary), diagnostics)
+          plan.restore(progress.splits)
+          if (progress.completed > plan.length-Number(!!request.piSummary)) throw diagnosticError("protocol_invalid")
+          diagnostics?.mark({summary_splits:plan.splits.length})
+          return progress
         }
         const rebuild = async () => {
           if (pressurePlan) await reauthorize()

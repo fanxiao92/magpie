@@ -390,3 +390,29 @@ Each hidden segment incurs a separate model call. The encrypted
 reservation can be saved before the first native compaction.
 Check tool_pressure_tokens, branch_summary_sends and segments_reused.
 Images, outstanding groups of replies and estimates alone are excluded.
+
+### Pi session recovery in 0.1.51
+
+Several user messages can arrive together when Pi delivers subagent
+notifications. The adapter verifies the complete earlier conversation and
+the native window before appending the new messages in order. A changed
+prefix, different session or insufficient room keeps the rebuild safeguards.
+
+A private summary can run for up to six minutes after send acknowledgement.
+It must make progress at least once every 150 seconds. Growing foreground
+text or a nonempty thinking delta counts. A poll, heartbeat or repeated
+snapshot does not. After a slow segment the adapter can divide a large
+unsent segment at a record boundary. Each extra segment is a separate
+model call. The limit remains eight segments.
+
+HTTP 422 `summary_incomplete` means a private summary could not be confirmed
+or the same segment is already claimed. Automatic retries are disabled.
+Check the original session before continuing. Use `/compact` when you
+need a shorter branch. The same scoped segment is protected against
+duplicate sends for up to two hours. Completed summaries remain reusable.
+
+The `summary_recovery` section in `scripts/stream-health.mjs` counts
+hidden sends, reused segments, adaptive requests, stalled and capped waits,
+blocked duplicates and batched resumes. Per-request diagnostics include
+`summary_run_state`, `summary_progress_events` and `summary_idle_ms` for a
+stalled segment. Summary text and remote run identifiers stay private.

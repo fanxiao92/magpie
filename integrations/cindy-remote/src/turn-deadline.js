@@ -7,9 +7,11 @@ const limits = { validation: 20_000, authorization: 20_000, catalog_lookup: 30_0
 export function turnDeadline(client, overrides, now = () => performance.now()) {
   const budgets = { ...limits, ...overrides }
   budgets.tool_first_content ??= budgets.first_content
+  budgets.summary_idle ??= budgets.first_content
+  budgets.summary_total ??= 360_000
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
-  let startup, opening, tool, phase
+  let startup, opening, tool, phase, summary
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -30,6 +32,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
       }
     }
     if (tool) tool.end ??= at
+    if (summary) summary.end = at
     expired = { deadline_kind: kind, deadline_ms: Math.round(budget), deadline_lag_ms: Math.round(lag) }
     controller.abort(new DOMException("Cindy Remote deadline exceeded", "TimeoutError"))
   }
@@ -47,9 +50,37 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
     due = Math.min(end, firstDue)
-    kind = due === firstDue ? (tool ? "tool_first_content" : "first_content") : name
+    kind = due !== firstDue ? name : summary ? (firstDue === summary.cap ? "summary_total" : "summary_idle")
+      : tool ? "tool_first_content" : "first_content"
     budget = kind === "tool_first_content" ? firstDue-tool.at : budgets[kind]
     schedule()
+  }
+  // A hidden run has no visible first byte. Start its own bounded wait
+  // only after send acknowledgement. Polls and retries never renew it.
+  function startSummary() {
+    check()
+    signal.throwIfAborted()
+    if (summary || tool || stopped || firstDue === Infinity) return
+    const at = now()
+    summary = {at, last:at, cap:at+budgets.summary_total, text:0, thinking:0}
+    firstDue = Math.min(summary.cap,at+budgets.summary_idle)
+    stage("waiting_completion")
+  }
+  function summaryProgress(type) {
+    check()
+    signal.throwIfAborted()
+    if (!summary || stopped || (type !== "text" && type !== "thinking")) return
+    summary[type]++
+    summary.last = now()
+    firstDue = Math.min(summary.cap,summary.last+budgets.summary_idle)
+    stage("waiting_completion")
+  }
+  function summaryMetrics() {
+    if (!summary) return
+    const at = summary.end ?? now()
+    return {summary_idle_budget_ms:budgets.summary_idle,summary_total_budget_ms:budgets.summary_total,
+      summary_wait_ms:Math.round(at-summary.at),summary_idle_ms:Math.round(at-summary.last),
+      summary_progress_events:summary.text+summary.thinking,summary_text_events:summary.text}
   }
   // An MCP result can follow an approval, an upload and a reconnect.
   // Start once, after the result RPC returns. A permission alone never
@@ -158,7 +189,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
-    toolReply, observeTool, toolMetrics,
+    toolReply, observeTool, toolMetrics, startSummary, summaryProgress, summaryMetrics,
     signal, stage, finish, watchStartup, watchOpening, failOpening, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {
@@ -173,8 +204,11 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     checkpoint() {
       check()
       signal.throwIfAborted()
+      const elapsed = summaryMetrics()?.summary_wait_ms
+      summary = undefined
       firstDue = now() + budgets.first_content
       stage("authorization")
+      return elapsed
     },
   }
 }

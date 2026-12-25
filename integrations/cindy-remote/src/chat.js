@@ -73,6 +73,16 @@ function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   // Pi also classifies the serialized error text. Keep timing details
   // in diagnostics and use an unambiguous terminal reason on the wire.
+  if (record?.reason === "summary_incomplete" || (record?.summary_pending && record.reason === "timeout")) {
+    const reason = "summary_incomplete"
+    const part = record.branch_part ?? record.summary_part
+    const parts = record.branch_parts ?? record.summary_parts
+    const label = part && parts ? "第 " + part + "/" + parts + " 段" : "分段"
+    return { message: label + "历史摘要未确认完成。已阻止重复发送，请先核对原会话，必要时用 /compact 整理当前分支。" +
+      " [diagnostic_id=" + record.diagnostic_id + " stage=" + record.stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false,
+      diagnostic_id:record.diagnostic_id, stage:record.stage }
+  }
   if (record?.tool_result_acknowledged && record.reason === "timeout") {
     const reason = "tool_reply_incomplete"
     return { message: "工具结果已回传，尚未确认任务完成。请先核对任务进度，再在原分支发送新指令，勿重复执行工具。" +
@@ -253,9 +263,19 @@ async function* completionDeltas(events, tools = [], diagnostics, result, reques
 
 // Consume internal checkpoints through the same snapshot and terminal
 // validation as a visible reply, without publishing their text or usage.
-export async function readCheckpoint(events) {
+export async function readCheckpoint(events, deadline) {
+  async function* foreground() {
+    for await (const event of events) {
+      deadline?.check()
+      if (event.turnScope === "background" || event.agentMeta?.parentUuid) continue
+      if (event.type === "thinking" && event.data?.stage === "delta" &&
+          typeof event.data.text === "string" && event.data.text.trim()) deadline?.summaryProgress("thinking")
+      yield event
+    }
+  }
   let text = ""
-  for await (const delta of completionDeltas(events, [], undefined, {}, { remoteContext: remoteContext() }, "pi")) {
+  for await (const delta of completionDeltas(foreground(), [], undefined, {}, { remoteContext: remoteContext() }, "pi")) {
+    if (delta.content?.trim()) deadline?.summaryProgress("text")
     text += delta.content || ""
   }
   return text

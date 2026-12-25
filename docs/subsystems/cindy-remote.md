@@ -426,3 +426,46 @@ one summary and one foreground result, then receives 77 state polls
 without useful progress. A third process checks that the spent claim
 cannot start a new run. The [clock integration cases](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
 also test visible completion immediately before and at the hard limit.
+
+## Pi notification batches and private summaries in 0.1.51
+
+[Completed histories](../../integrations/cindy-remote/src/session-history.js)
+and encrypted completed checkpoints match the prefix before the contiguous
+suffix of user messages. The adapter sends the suffix once in order with
+its corresponding attachments. For multiple messages it verifies the
+native session identity, window, measured occupancy and space for the
+whole suffix below the 90% admission boundary. The pending tool protocol
+still owns the interval spanning an assistant tool call and its results.
+
+The [summary reader](../../integrations/cindy-remote/src/summary-parts.js)
+starts an independent clock on a hidden send acknowledgement. Foreground
+thinking deltas and newly appended nonblank text renew a 150-second idle
+budget. A 360-second cap applies even while output grows. No hidden text
+reaches the visible stream. The original startup clocks still guard opens.
+A validated checkpoint starts the next first-content budget.
+
+A segment taking at least 100 seconds can split the next unsent segment
+if it occupies at least half its input budget and both resulting groups
+contain at least a quarter of the segment. The [planner](../../integrations/cindy-remote/src/segment-plan.js)
+uses existing group boundaries and a maximum of eight segments. The
+encrypted cumulative checkpoint holds the split positions for recovery
+on another host. A separate key namespace keeps adaptive boundaries
+distinct from the original fixed layout.
+
+Each scoped hidden send acquires an exclusive marker before dispatch,
+then checks for a competing completed checkpoint under that claim.
+The marker stores only a random owner token and expires after two hours.
+A timeout after dispatch keeps the claim even when cleanup succeeds.
+A confirmed close establishes that the run stopped. If the close receipt
+is lost, a bounded read of the same run and cursor checks its state.
+None of these outcomes authorizes another automatic send. A duplicate
+or unconfirmed summary returns HTTP 422 with retryable=false and
+x-should-retry=false. Unscoped standalone compaction cannot share
+a cross-request checkpoint or claim. See the [adapter guide](../../integrations/cindy-remote/README.md)
+for the health report and operator response.
+
+Run `node --test test/long-summary-recovery.test.mjs test/summary-recovery.test.mjs test/native-session.test.mjs`
+in `integrations/cindy-remote`. The offline fixture uses 920 synthetic
+messages, 810,494 rendered tokens and a 272,000-token window. It checks
+a stalled fourth segment across three retries, genuine output over
+180 seconds, a later batch of four notifications and restart after a split.

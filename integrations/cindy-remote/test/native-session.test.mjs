@@ -41,7 +41,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
         sends.push(op.payload.json[0].content[0].text)
         onSend?.(sends.length)
         runs.get(op.runId).push({t:"result",callId:op.callId,ok:true},
-          ...(sends.length===1 ? [{t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:245000,postTokens:34000}}}] : []),
+          ...(sends.length===1 && !options.uncompacted ? [{t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:245000,postTokens:34000}}}] : []),
           {t:"event",event:{type:"done",data:{result:"answer-" + sends.length}}})
       }
       if (op.op === "poll") {
@@ -61,7 +61,7 @@ async function fixture(t, mismatch = false, contextWindow = 272000, onSend, firs
     const res = await chatResponse({model:route.id,messages},route,backend,undefined,undefined,session)
     const data = await res.json()
     assert.equal(res.status,200,data.error?.message)
-    assert.equal(data.cindy_context.epoch, sends.length===1 || opens.at(-1).options.resumeSessionId ? 1 : 0)
+    assert.equal(data.cindy_context.epoch, !options.uncompacted && (sends.length===1 || opens.at(-1).options.resumeSessionId) ? 1 : 0)
     return data.choices[0].message
   }
   const first = await ask("stable-id")
@@ -484,4 +484,100 @@ test("an unscoped standalone summary cannot read or publish another session's pr
     assert.ok(f.sends[before].includes("Segment 1 of "))
     if (before===1) assert.equal(readdirSync(directory).some(file=>file.endsWith(".part.bin")),false)
   }
+})
+
+for (const uncompacted of [true,false]) test("four appended notifications resume only the completed prefix, memory="+uncompacted,async t=>{
+  const f=await fixture(t,false,272000,undefined,"earlier private task",{uncompacted})
+  const tail=["child-1","child-2","child-3","child-4"]
+  f.messages.splice(-1,1,...tail.map(content=>({role:"user",content})))
+  await f.ask("stable-id")
+  assert.equal(f.opens[1].options.resumeSessionId,"native-1")
+  assert.equal(f.sends.length,2)
+  assert.deepEqual(f.sends[1].match(/child-\d/g),tail)
+  assert.doesNotMatch(f.sends[1],/earlier private task|answer-1/)
+  f.messages.push({role:"assistant",content:"answer-2"},{role:"user",content:"next"})
+  await f.ask("stable-id")
+  assert.equal(f.sends[2],"next")
+})
+
+test("edited prefixes cannot use a multi-notification binding",async t=>{
+  const f=await fixture(t)
+  f.messages[0].content="edited root"
+  f.messages.push({role:"user",content:"new notification"})
+  await f.ask("stable-id")
+  assert.equal(f.opens.at(-1).options.resumeSessionId,undefined)
+  assert.match(f.sends.at(-1),/edited root[\s\S]*second input[\s\S]*new notification/)
+})
+
+for (const state of ["closed","missing","live","unknown"]) test("a timed-out private segment is checked and never resent on a replacement host: "+state,async t=>{
+  const directory=temporaryStore(t)
+  let time=0, sends=0, probes=0
+  const options={directory,
+    poll(op) {
+      const [{runId,cursor}]=op.runs
+      if (op.waitMs===0) {
+        probes++
+        if (state==="unknown") return {runs:[{runId:"unrelated",cursor,missing:true}]}
+        return {runs:[{runId,cursor,from:cursor,missing:state==="missing"}]}
+      }
+      if (sends===3 && cursor>0) time=151
+    },
+    close:()=>sends===3 && state!=="closed" ? {closed:false} : {},
+  }
+  const a=await fixture(t,false,12000,n=>{sends=n},undefined,options)
+  const body=longBranch(a.route.id,true)
+  const logs=[]
+  const d=turnDeadline(undefined,{summary_idle:150},()=>time)
+  const diag=createDiagnostics({deadline:d,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const response=await chatResponse(body,a.route,a.backend,d.signal,diag,"scoped")
+  assert.equal(response.status,422)
+  assert.equal(response.headers.get("x-should-retry"),"false")
+  const data=await response.json()
+  assert.equal(data.error.code,"summary_incomplete")
+  assert.equal(data.error.retryable,false)
+  assert.doesNotMatch(JSON.stringify(data),/timeout|timed out|output-0|answer-2/i)
+  assert.equal(logs.at(-1).summary_run_state,state)
+  assert.equal(logs.at(-1).deadline_kind,"summary_idle")
+  assert.equal(logs.at(-1).branch_summary_sends,2)
+  assert.equal(logs.at(-1).model_send_attempts,0)
+  assert.equal(probes,Number(state!=="closed"))
+  a.backend.close()
+  const b=await fixture(t,false,12000,undefined,undefined,{directory})
+  for (let i=0;i<3;i++) {
+    const next=createDiagnostics({write(){}})
+    const res=await chatResponse(body,b.route,b.backend,undefined,next,"scoped")
+    assert.equal(res.status,422)
+    assert.equal((await res.json()).error.code,"summary_incomplete")
+    assert.equal(next.complete().segments_reused,1)
+    assert.equal(next.complete().summary_duplicate,true)
+  }
+  assert.equal(b.sends.length,1)
+  assert.equal(b.opens.length,1)
+  assert.doesNotMatch(JSON.stringify(logs),/answer-2|output-0|private task/)
+})
+
+test("a lost summary send acknowledgement remains spent even before the progress clock starts",async t=>{
+  const directory=temporaryStore(t)
+  const f=await fixture(t,false,12000,n=>{
+    if(n===2) throw Object.assign(Error("lost private receipt"),{code:"INVOKE_TIMEOUT"})
+  },undefined,{directory})
+  const body=longBranch(f.route.id)
+  const first=createDiagnostics({write(){}})
+  const res=await chatResponse(body,f.route,f.backend,undefined,first,"scoped")
+  assert.equal(res.status,422)
+  assert.equal(first.complete().summary_run_state,"closed")
+  const b=await fixture(t,false,12000,undefined,undefined,{directory})
+  const next=await chatResponse(body,b.route,b.backend,undefined,createDiagnostics({write(){}}),"scoped")
+  assert.equal(next.status,422)
+  assert.equal(b.sends.length,1)
+})
+
+test("an over-limit batch cannot use a native history without room for every notification",async t=>{
+  const f=await fixture(t,false,40000)
+  f.messages.push({role:"user",content:" extra".repeat(2400)})
+  const res=await chatResponse({model:f.route.id,messages:f.messages},f.route,f.backend,undefined,createDiagnostics({write(){}}),"stable-id")
+  assert.equal(res.status,200)
+  assert.equal(f.sends.length,2)
+  assert.equal(f.opens.at(-1).options.resumeSessionId,undefined)
+  assert.match(f.sends[1],/first input[\s\S]*second input[\s\S]*extra/)
 })

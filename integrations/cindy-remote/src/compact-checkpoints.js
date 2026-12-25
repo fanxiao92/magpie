@@ -36,7 +36,7 @@ function directoryKey(directory) {
 
 export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   const memory = new Map(), pending = new Map(), receipts = new Map()
-  const parts = new Map()
+  const parts = new Map(), attempts = new Map()
   let secret, nextPrune = 0, writes = 0, generation = 0
   const key = () => secret ??= directoryKey(directory)
   const nameOf = (scope,tool) => tool
@@ -52,7 +52,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     // A flood of finished sessions cannot evict an outstanding tool.
     const groups = {complete:[], pending:[], receipts:[], parts:[]}
     for (const name of readdirSync(directory)) {
-      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.part\.bin|\.used|\.lock)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
+      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.part\.bin|\.used|\.lock|\.inflight)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
       const file = join(directory,name)
       let modified
       try { modified = statSync(file).mtimeMs } catch { continue }
@@ -60,7 +60,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       // from a crashed process without waiting out the full session TTL.
       const ageLimit = name.endsWith(".lock") ? Math.min(ttl,60_000) : ttl
       if (clear || now()-modified > ageLimit) discard(file)
-      else if (!name.endsWith(".tmp") && !name.endsWith(".lock")) {
+      else if (!name.endsWith(".tmp") && !name.endsWith(".lock") && !name.endsWith(".inflight")) {
         const group = name.endsWith(".part.bin") ? groups.parts : name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
         group.push({file,modified})
       }
@@ -214,10 +214,57 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   // and an interrupted write leaves the preceding checkpoint readable.
   function segments(scope,count,diagnostics) {
     const version = generation, maxBytes = 256 * 1024
-    const nameAt = i => transcriptKey(["parts-v1",scope,i]) + ".part.bin"
-    const progress = { completed:0, save }
-    for (let i=count; i>0; i--) {
-      const name = nameAt(i)
+    const nameAt = (i,adaptive) => transcriptKey([adaptive ? "parts-v2" : "parts-v1",scope,i]) + ".part.bin"
+    const progress = { completed:0, save, guard }
+    // Only a random owner token reaches disk. An unresolved dispatch remains
+    // spent across host replacement, including a crash before close.
+    function guard(i, acquire=false) {
+      const name = transcriptKey(["hidden-send-v1",scope,i]) + ".inflight"
+      const path = directory && join(directory,name)
+      const owner = randomUUID()
+      const blocked = () => {
+        diagnostics?.mark({summary_duplicate:true})
+        throw diagnosticError("summary_incomplete")
+      }
+      if (version !== generation) throw diagnosticError("authorization_revoked")
+      try {
+        if (path) {
+          try {
+            if (now()-statSync(path).mtimeMs <= ttl) blocked()
+            unlinkSync(path)
+          } catch (error) { if (error.code !== "ENOENT") throw error }
+          if (!acquire) return
+          mkdirSync(directory,{recursive:true,mode:0o700})
+          writeFileSync(path,owner,{flag:"wx",mode:0o600})
+        } else {
+          for (const [key,item] of attempts) if (item.until <= now()) attempts.delete(key)
+          if (attempts.has(name)) blocked()
+          if (!acquire) return
+          if (attempts.size >= capacity) blocked()
+          attempts.set(name,{owner,until:now()+ttl})
+        }
+      } catch (error) {
+        if (error.code === "EEXIST") blocked()
+        if (error.code) diagnostics?.mark({checkpoint_error:true})
+        throw diagnosticError("summary_incomplete")
+      }
+      const release = () => {
+        try {
+          if (path) {
+            if (readFileSync(path,"utf8") === owner) unlinkSync(path)
+          } else if (attempts.get(name)?.owner === owner) attempts.delete(name)
+        } catch (error) { if (error.code !== "ENOENT") diagnostics?.mark({checkpoint_error:true}) }
+      }
+      // A competing host may have published and released the same part
+      // while this host was opening. Recheck under exclusive ownership.
+      if (segments(scope,count).completed >= i) {
+        release()
+        blocked()
+      }
+      return release
+    }
+    for (let i=count; i>0; i--) for (const adaptive of [true,false]) {
+      const name = nameAt(i,adaptive)
       try {
         let record = parts.get(name)
         if (directory) {
@@ -227,7 +274,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         }
         if (record?.expires > now() && typeof record.text === "string" && record.text.trim()) {
           diagnostics?.mark({segments_reused:i})
-          return {...progress,completed:i,text:record.text}
+          return {...progress,completed:i,text:record.text,...(adaptive && {splits:record.splits})}
         }
       } catch (error) {
         if (error.code !== "ENOENT") diagnostics?.mark({checkpoint_error:true})
@@ -235,9 +282,10 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     }
     return progress
 
-    function save(i,text) {
+    function save(i,text,splits=[]) {
       if (version !== generation || i < 1 || i > count || !text.trim()) return
-      const name = nameAt(i), record = {text,expires:now()+ttl}
+      const name = nameAt(i,splits.length), record = {text,expires:now()+ttl}
+      if (splits.length) record.splits = splits.map(row=>row.slice())
       const temp = directory && join(directory,randomUUID()+".tmp")
       try {
         if (Buffer.byteLength(JSON.stringify(record))+28 > maxBytes) throw Error("Oversized segment")
@@ -251,7 +299,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     }
   }
 
-  function clearMemory() { generation++; parts.clear(); memory.clear(); pending.clear(); receipts.clear() }
+  function clearMemory() { generation++; parts.clear(); attempts.clear(); memory.clear(); pending.clear(); receipts.clear() }
   return {
     segments,
     save(scope,digest,native,diagnostics) {

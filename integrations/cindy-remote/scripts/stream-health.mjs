@@ -95,7 +95,7 @@ export async function streamHealth(usage, diagnostics, from, to) {
   const host={started:0,replaced:0,retained:0,failed:0,read_deferred:0,read_recovered:0,read_expired:0,read_changed:0,
     max_launch_ms:0,max_read_ms:0,max_runnable:0,slow_schedules:0}
   const rows = [], wanted = new Map(), reopens = new Map(), recovery = new Map()
-  const access = new Map(), holds = new Set(), timings = new Map()
+  const access = new Map(), holds = new Set(), timings = new Map(), summaries = new Map()
   for await (const line of usage) {
     let row
     try { row = JSON.parse(line) } catch { out.malformed++; continue }
@@ -124,6 +124,18 @@ export async function streamHealth(usage, diagnostics, from, to) {
           cpu:metric(d.host_cpu_ms), memory:metric(d.host_rss_peak_mib), deadlineLag:metric(d.deadline_lag_ms),
           authTimeout:d.event === "failure" && d.stage === "authorization" && d.reason === "timeout",
           superseded:d.superseded_run_released === true})
+      }
+      if (["complete","failure"].includes(d.event) && (d.branch_summary_sends || d.summary_hidden_sends ||
+          d.summary_duplicate || d.segments_reused || (d.history_resumed && d.followup_messages > 1))) {
+        summaries.set(d.diagnostic_id,{
+          sends:metric(d.branch_summary_sends)+metric(d.summary_hidden_sends),reused:metric(d.segments_reused),
+          idle_timeouts:Number(d.deadline_kind==="summary_idle"),total_timeouts:Number(d.deadline_kind==="summary_total"),
+          duplicates_blocked:Number(d.summary_duplicate===true),
+          unconfirmed_close:Number(["unknown","live"].includes(d.summary_run_state)),
+          adapted_requests:Number(metric(d.summary_splits)>0),
+          batched_resumes:Number(d.history_resumed===true && metric(d.followup_messages)>1),
+          max_wait_ms:Math.max(metric(d.summary_wait_ms),metric(d.summary_last_ms),metric(d.summary_peak_ms)),
+        })
       }
       if (d.event === "handoff_end" && d.hold_failures > 0) holds.add(d.diagnostic_id)
       if (["complete","failure"].includes(d.event) &&
@@ -197,6 +209,13 @@ export async function streamHealth(usage, diagnostics, from, to) {
   lifecycleStats(out,recovery)
   if (timings.size) out.runtime = runtimeStats(timings)
   if (reopens.size) out.open_recovery = openRecoveryStats(reopens)
+  if (summaries.size) {
+    const totals = {}
+    for (const item of summaries.values()) for (const [key,value] of Object.entries(item)) {
+      totals[key] = key==="max_wait_ms" ? Math.max(totals[key] ?? 0,value) : (totals[key] ?? 0)+value
+    }
+    out.summary_recovery = totals
+  }
   if (access.size || holds.size) {
     const totals = {auth_retry:0,auth_recovered:0,auth_failed:0,pending:0,restored:0,compacted:0,blocked:0,handoffs_with_failed_holds:holds.size}
     for (const item of access.values()) for (const key of Object.keys(item)) if (item[key]) totals[key]++
