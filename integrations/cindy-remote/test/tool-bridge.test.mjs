@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import manifest from "../package.json" with { type:"json" }
 import { askCindyShare, clientOnlyReply } from "../src/core/cindy-agent.js"
 import { chatResponse, readChat } from "../src/chat.js"
 
@@ -8,6 +9,11 @@ const startupId = "00000000-0000-0000-0000-000000000001", deniedId = "00000000-0
 const request = (method, params = {}, path = "/mcp/pi_client") => ({ type: "http", method: "POST", path,
   headers: [], body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 42, method, params })).toString("base64") })
 const decode = reply => JSON.parse(Buffer.from(reply.body, "base64").toString("utf8"))
+
+test("MCP initialization identifies the installed Magpie adapter version", () => {
+  const value = decode(clientOnlyReply(request("initialize")))
+  assert.deepEqual(value.result.serverInfo,{name:manifest.name,version:manifest.version})
+})
 
 function remote(agentKind, options = {}) {
   const operations = []

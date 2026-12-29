@@ -1,7 +1,8 @@
 import { untilCancelled } from "../recovery.js";
 import { accessFailure, readShares } from "../share-access.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdir, writeFile, link, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CindyAuthClient } from "./cindy-upstream/auth.js";
@@ -13,18 +14,42 @@ export const CINDY_GLOBAL = Object.freeze({ region: "global", auth: "https://aut
 export const CINDY_CN = Object.freeze({ region: "cn", auth: "https://auth.cindy.com.cn", link: "https://device-link.cindy.com.cn",
   callback: "https://auth.cindy.com.cn/api/auth/desktop/callback" });
 
-export async function loadCindyDevice(agentDir) {
-  const path = join(agentDir, "cindy-remote-device.json");
+const identityName = "cindy-remote-device.json";
+const identityHome = () => process.platform === "win32" && process.env.LOCALAPPDATA
+  ? join(process.env.LOCALAPPDATA, "Magpie", "cindy-remote")
+  : join(homedir(), ".magpie", "cindy-remote");
+
+async function readDevice(path) {
   try {
     const value = JSON.parse(await readFile(path, "utf8"));
-    if (typeof value.id !== "string" || !/^pi-[0-9a-f-]{36}$/.test(value.id)) throw new Error("Invalid Pi remote device identity");
-    return value;
+    if (typeof value?.id !== "string" || !/^pi-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.id)) {
+      throw new Error("Invalid Magpie remote device identity");
+    }
+    return { id: value.id, name: "Magpie Cindy remote" };
   } catch (error) { if (error.code !== "ENOENT") throw error; }
-  await mkdir(agentDir, { recursive: true });
-  const device = { id: `pi-${randomUUID()}`, name: "Pi CLI remote providers" };
-  try { await writeFile(path, JSON.stringify(device) + "\n", { flag: "wx", mode: 0o600 }); }
-  catch (error) { if (error.code === "EEXIST") return loadCindyDevice(agentDir); throw error; }
-  return device;
+}
+
+// Adopt the existing installation once. Profiles, plugin upgrades and parallel
+// initializers must all see the winner before starting a device handoff.
+export async function loadCindyDevice(agentDir, identityDir = identityHome()) {
+  const path = join(identityDir, identityName);
+  const existing = await readDevice(path);
+  if (existing) return existing;
+  const legacy = await readDevice(join(agentDir, identityName));
+  const device = legacy ?? { id: "pi-" + randomUUID(), name: "Magpie Cindy remote" };
+  await mkdir(identityDir, { recursive: true, mode: 0o700 });
+  const temp = path + "." + randomUUID() + ".tmp";
+  await writeFile(temp, JSON.stringify(device) + "\n", { flag: "wx", mode: 0o600 });
+  try {
+    // Publishing a complete inode avoids both overwrite and partial JSON.
+    await link(temp, path);
+    return device;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const winner = await readDevice(path);
+    if (!winner) throw error;
+    return winner;
+  } finally { await unlink(temp); }
 }
 
 function expiration(token) {

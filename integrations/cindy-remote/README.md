@@ -53,7 +53,7 @@ OpenAI function tools are advertised to the isolated supplier as the application
 
 - `plugin-auth.json` contains only a nonsecret adoption marker and the selected profile, source device ID and account key. No Cindy refresh/access token is copied into it or this package.
 - The selected profile's `Local State` and `.enc` records are read through Windows DPAPI. Source refresh uses Cindy's device identity; rotated credentials are committed under Cindy's existing account-vault lock and commit rule. Access tokens renew five minutes before expiry.
-- `<Magpie config>/cindy-remote/cindy-remote-device.json` keeps Magpie's own device identity, separate from the fallback Pi package. A supported device handoff obtains its device session; the resulting short-lived credentials stay in memory and renew as needed.
+- The first start adopts Magpie's existing `<Magpie config>/cindy-remote/cindy-remote-device.json`. On Windows the canonical identity is `%LOCALAPPDATA%\Magpie\cindy-remote\cindy-remote-device.json`, shared by all Magpie profiles for this Windows user. The fallback is `~/.magpie/cindy-remote/cindy-remote-device.json`. Keep this file when upgrading or moving a profile on the same computer. The independent Pi package and Cindy Desktop retain their own identities. Device handoff credentials stay in memory.
 - Each request checks the source account and re-reads live share authorization before sending. Model and capability metadata are cached for at most 120 seconds. Logout/account changes stop reuse; sign in again to adopt an intended account. No automatic share application is sent.
 - The native plugin runs once in Magpie's existing plugin host; it starts no second HTTP server. Its models use a nonresolving `.invalid` API URL because all requests are handled by its custom fetch. No request goes to that hostname.
 - The source repository and plugin package exclude local configuration. `npm pack` runs a private-file guard in addition to its file allowlist; it fails if a selected file is `providers.json`, `plugin-auth.json`, `local.env`, `.enc` or another credential store. This is a distribution check, not network isolation: inference still sends the request and necessary credentials to the selected service. Do not distribute your entire runtime configuration directory or bypass the package guard.
@@ -473,3 +473,18 @@ Pi 返回单个文本工具结果后，适配器会把结果的本地 token 数�
 下次会优先核对远端会话、窗口、实际用量和新指令所需空间，通过后只发送新增指令。
 可在日志中查看 `tool_compact_saved` 和 `tool_compact_restored`。核验未通过时，
 会按原分支历史和可用的加密摘要执行重建检查。工具原文不会写入恢复记录。
+
+### 0.1.55 供应商组访客直连
+
+Magpie 首次运行时优先沿用原配置目录里的设备 ID。迁移后以当前系统用户的固定身份文件为准。
+并发启动只采用成功写入的那一份。身份文件损坏或不可读时，启动会失败，请恢复原文件。
+升级时请保留该文件，不要手工复制到另一台电脑。握手和 MCP 版本均来自插件清单。
+
+每个新任务先向组主机请求分配，再校验执行机能力。执行机负责上传、打开、轮询、工具回传和关闭。
+同一 Pi 会话使用相同的任务 UUID，子代理和分段摘要各自隔离。当前使用 Device Link，不声明 Agent-Net 能力。
+在适配器诊断中，`guest_direct=true` 表示这次运行使用了授权直连。`false` 表示受限的兼容中继。
+分配超时、拒绝授权、执行机不可用或响应无法校验时不会自动转发到组主机。
+
+等待本地工具时仍保持续租和状态心跳。租约失效时客户端会停止等待，不能靠重复发送原任务恢复。
+更换宿主后，直连检查点只允许在重新获准的原执行机上关闭旧运行。正常结束、取消和宿主有序退出会尝试释放租约。
+强制终止、断电或持续断网可能阻止释放送达，此时依赖服务端租约到期回收。

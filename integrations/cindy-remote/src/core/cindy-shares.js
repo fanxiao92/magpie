@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
+import manifest from "../../package.json" with { type: "json" };
+import { createGuestRouter } from "../guest-execution.js";
 import { CINDY_CN, CINDY_GLOBAL, cindyRequest, resolveCindyAuthorization } from "./cindy-account.js";
 import { DeviceLinkClient, providerShareHostPeer, createProviderShareApi, PROVIDER_SHARE_RELAY_CAPABILITY, REMOTE_AGENT_CHANNEL } from "./cindy-upstream/link.js";
 
@@ -76,7 +78,7 @@ function shareClient(account, session) {
   return new DeviceLinkClient({
     getWsUrl: () => session().endpoints.link.replace(/^http/, "ws") + "/api/device-link/ws",
     authorizationScheme: session().authorizationScheme, getToken: () => session().getToken(),
-    getHello: () => ({ deviceName: account.device.name, platform: process.platform, appVersion: "0.1.0",
+    getHello: () => ({ deviceName: account.device.name, platform: process.platform, appVersion: manifest.version,
       remoteControlEnabled: false, busy: false, capabilities: [SHARE_CAPABILITY] }),
     createWebSocket: (url, headers) => new WebSocket(url, { headers }),
     peerFailurePolicy: "isolate-peer",
@@ -94,27 +96,35 @@ async function invokeShare(client, peer, channel, args, timeoutMs) {
   return result.result;
 }
 
+function stopTransport(state) {
+  if (state.closed) return state.stopping;
+  state.closed = true;
+  const stop = () => {
+    for (const peer of state.peers) state.client.closeLink(peer, "user");
+    state.client.stop();
+  };
+  const drain = state.router.stop();
+  if (drain) state.stopping = drain.finally(stop);
+  else stop();
+  return state.stopping;
+}
+
 export function closeSharedConnections(account) {
   closedSharedAccounts.add(account);
   const state = sharedTransports.get(account);
   if (!state) return;
   sharedTransports.delete(account);
-  for (const peer of state.peers) state.client.closeLink(peer, "user");
-  state.client.stop();
+  return stopTransport(state);
 }
 
-async function readySharedPeer(account, state, peer, signal) {
+async function readySharedPeer(account, state, peer, signal, refresh = false) {
   const { client } = state;
   const check = () => {
     signal?.throwIfAborted();
-    if (closedSharedAccounts.has(account) || sharedTransports.get(account) !== state) {
-      throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
-    }
+    if (state.closed) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
   };
   check();
-  // Catalog discovery and concurrent turns can arrive together on a new
-  // host. Warm the account relay once, then share only same-peer handshakes.
-  // Each caller keeps its own cancellation and authorization lifetime.
+  // Catalog discovery and concurrent turns share only same-peer handshakes.
   if (!state.online) {
     const pending = Promise.resolve(client.waitUntilOnline(15_000));
     state.online = pending;
@@ -123,11 +133,11 @@ async function readySharedPeer(account, state, peer, signal) {
   }
   await waitForCaller(state.online, signal);
   check();
-  if (!client.isLinkReady(peer)) {
+  if (refresh || state.opening.has(peer) || !client.isLinkReady(peer)) {
     let opening = state.opening.get(peer);
     if (!opening) {
       state.peers.add(peer);
-      opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: "0.1.0",
+      opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: manifest.version,
         capabilities: [SHARE_CAPABILITY] }, 20_000);
       state.opening.set(peer, opening);
       const clear = () => { if (state.opening.get(peer) === opening) state.opening.delete(peer); };
@@ -141,63 +151,74 @@ async function readySharedPeer(account, state, peer, signal) {
   }
 }
 
-async function sharedConnection(account, session, share, signal) {
-  if (closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared transport is closed"), { code: "NOT_CONNECTED" });
-  let state = sharedTransports.get(account);
+export async function connectShare(account, session, share, { signal, shared = false } = {}) {
+  if (share.status !== "active") throw new Error("This provider share is paused");
+  signal?.throwIfAborted();
+  const disconnected = () => Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
+  if (shared && closedSharedAccounts.has(account)) throw disconnected();
+  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
+  let state = shared && sharedTransports.get(account);
   if (!state) {
     state = { session, peers: new Set(), opening: new Map() };
     state.client = shareClient(account, () => state.session);
-    sharedTransports.set(account, state);
+    state.router = createGuestRouter({
+      ready: (target, active, refresh) => readySharedPeer(account, state, target, active, refresh),
+      rpc: (target, op, timeout) => invokeShare(state.client, target, REMOTE_AGENT_CHANNEL, [op], timeout),
+    });
+    if (shared) sharedTransports.set(account, state);
     try { state.client.start(); }
-    catch (error) { sharedTransports.delete(account); state.client.stop(); throw error; }
+    catch (error) { if (shared) sharedTransports.delete(account); stopTransport(state); throw error; }
   } else {
     if (state.session.endpoints.link !== session.endpoints.link || state.session.authorizationScheme !== session.authorizationScheme) {
       throw new Error("Shared transport authorization realm changed");
     }
     state.session = session;
   }
-  const { client } = state;
-  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
-  await readySharedPeer(account, state, peer, signal);
+  const { client, router } = state;
+  try { await readySharedPeer(account, state, peer, signal); }
+  catch (error) { if (!shared) stopTransport(state); throw error; }
   let released = false;
-  return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
-    if (released || closedSharedAccounts.has(account)) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
-    const operation = args?.[0];
-    const cleanup = channel === REMOTE_AGENT_CHANNEL && (operation?.op === "close" || (operation?.op === "call" && operation?.method === "abort"));
-    if (!cleanup) signal?.throwIfAborted();
-    return invokeShare(client, peer, channel, args, timeoutMs);
-  }, reconnect: async () => {
-    if (released) throw Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
-    // Restore only this peer on the account's existing relay. Never stop or
-    // replace the client that sibling runs are still using.
-    await readySharedPeer(account, state, peer, signal);
-    if (released) {
-      throw Object.assign(new Error("Shared peer is no longer ready"), { code: "NOT_CONNECTED" });
+  const check = () => { if (released || state.closed) throw disconnected(); };
+  async function prepareRun(options) {
+    check();
+    const run = await router.prepare(peer, share.shareId, { ...options, signal });
+    // Keep the shared upload window keyed by transport and actual executor.
+    return { ...run, client };
+  }
+  async function invoke(channel, args, timeoutMs = 30_000) {
+    check();
+    const op = args?.[0];
+    if (channel === REMOTE_AGENT_CHANNEL && op?.op !== "caps") {
+      // No implicit owner route for an open, an upload or an unknown run.
+      if (!["close", "poll"].includes(op?.op)) throw new Error("Missing provider-share run binding");
+      return router.dispatch(peer, op, timeoutMs, signal);
     }
-  }, close: () => { released = true; } };
-}
-
-export async function connectShare(account, session, share, { signal, shared = false } = {}) {
-  if (share.status !== "active") throw new Error("This provider share is paused");
-  signal?.throwIfAborted();
-  if (shared) return sharedConnection(account, session, share, signal);
-  const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
-  const client = shareClient(account, () => session);
-  const stop = () => client.stop();
-  signal?.throwIfAborted();
-  signal?.addEventListener("abort", stop, { once: true });
-  client.start();
-  try {
-    await client.waitUntilOnline(15_000);
-    signal?.throwIfAborted();
-    await client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: "0.1.0",
-      capabilities: [SHARE_CAPABILITY] }, 20_000);
-    // The run owns cancellation after opening: it must send abort/close before
-    // its caller tears down the shared transport.
-    signal?.removeEventListener("abort", stop);
-  } catch (error) { signal?.removeEventListener("abort", stop); client.stop(); throw error; }
-  return { peer, client, invoke: async (channel, args, timeoutMs = 30_000) => {
     signal?.throwIfAborted();
     return invokeShare(client, peer, channel, args, timeoutMs);
-  }, close: () => { signal?.removeEventListener("abort", stop); client.closeLink(peer, "user"); client.stop(); } };
+  }
+  async function closeCheckpoint(record, agentKind, model) {
+    const op = { op: "close", runId: record.runId, mode: "close", reason: "navigation" };
+    if (router.has(record.runId)) return invoke(REMOTE_AGENT_CHANNEL, [op]);
+    check();
+    signal?.throwIfAborted();
+    // Older encrypted records refer to relayed runs. A direct record on a
+    // replacement host must reacquire its exact executor before touching it.
+    if (!record.executorDeviceId) return invokeShare(client, peer, REMOTE_AGENT_CHANNEL, [op], 30_000);
+    const run = await prepareRun({ runId: record.runId, sessionId: record.task, agentKind, model,
+      preferredExecutorDeviceId: record.executorDeviceId });
+    try {
+      if (run.executorDeviceId !== record.executorDeviceId) throw new Error("Shared executor changed");
+      return await run.invoke(REMOTE_AGENT_CHANNEL, [op]);
+    } finally { await run.finish(); }
+  }
+  return { peer, client, invoke, prepareRun, closeCheckpoint,
+    abandon: runId => router.abandon(peer, runId),
+    reconnect: async () => {
+      check();
+      await readySharedPeer(account, state, peer, signal);
+      check();
+    }, close: () => {
+      released = true;
+      if (!shared) return stopTransport(state);
+    } };
 }

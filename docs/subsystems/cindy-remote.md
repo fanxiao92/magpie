@@ -8,7 +8,7 @@ Pi clients use [Pi Magpie](../../integrations/pi-magpie/README.md) for native ga
 
 - Explicit `magpie plugin login cindy-remote` adopts the current Cindy account. Its profile's Windows-encrypted records own the source login. The plugin keeps only a nonsecret marker and profile/device/account selectors in Magpie's native plugin auth store.
 - The [pinned core](../../integrations/cindy-remote/third-party/VENDOR.json), extracted from Cindy at the recorded revision and reused from the fallback package, owns source renewal and account-vault commits. Tokens are not in the fork or plugin package. Source logout, account switches and logout tombstones prevent continued reuse, including with an access token cached in memory.
-- [backend.js](../../integrations/cindy-remote/src/backend.js) owns Magpie's independent device identity under its config, its device handoff, live share/model discovery and remote connection. It does not read the fallback Pi login/device/settings or start the local Pi CLI. The supplier continues to use its existing remote Agent protocol.
+- [backend.js](../../integrations/cindy-remote/src/backend.js) adopts Magpie's existing profile identity into a stable OS-user location and handles device handoff, live share/model discovery and remote connection. It does not read the fallback Pi login/device/settings or start the local Pi CLI. The supplier continues to use its existing remote Agent protocol.
 - [catalog.js](../../integrations/cindy-remote/src/catalog.js) merges the supplier's Pi, Codex and Claude Code directories for available engines. Deduplication is scoped to the engine. Matching Pi and Codex models keep separate native IDs and reasoning settings. Public routes use `<owner-alias>/<engine>/<model>`, with Pi's `chatgpt/` namespace omitted from the public model segment. Multiple providers from the same owner add a normalized provider label; remaining collisions fail discovery rather than pick one. Internal `shareId`, `legacyId`, engine and native model ID retain the authorization identity. Only readable IDs are listed, while exact legacy routes remain accepted. The backend re-reads live share authorization and resolves short-lived provider metadata before sending a turn, verifies the original share route, engine and native ID, and opens that engine. Removing a share/model prevents a cached route from granting access. The owner-filtered tunnel directory controls visibility; a default-hidden row explicitly made visible remains available. Missing limit metadata uses conservative values instead of excluding a model.
 
 ## Image input and tool replies
@@ -585,3 +585,45 @@ and [deadline tests](../../integrations/cindy-remote/test/turn-deadline.test.mjs
 The fixtures exercise a 25-to-33 tool expansion, a 1,079-message branch,
 an active fourth segment past 360 seconds, new instructions after restart,
 and the single-use guard on an interrupted first or fourth send.
+
+## Provider-share guest execution in 0.1.55
+
+[The guest router](../../integrations/cindy-remote/src/guest-execution.js) follows Cindy's
+[remote-agent messages](https://github.com/makecindy/cindy/blob/fd153396130991a7311ef9a93dcfde0b21a767a7/packages/device-link/src/remoteAgent.ts)
+and [guest controller](https://github.com/makecindy/cindy/blob/fd153396130991a7311ef9a93dcfde0b21a767a7/apps/desktop/src/main/remote-agent/controller/service.ts).
+Use the SDK's `providerShareHostPeer` for both owner and executor. It handles the
+reserved member slot and padding. The provider catalog remains on its discovery
+channel. All task messages use `maker:remote-agent:v1`. This adapter uses Device
+Link and has no linked Agent-Net guest association.
+
+1. The device handoff adopts the existing Magpie ID under the current OS user
+   on first start. New installations publish one complete identity by atomic
+   link. Corrupt files stop handoff. The device ID is independent of the active
+   share, plugin version and Pi fallback package.
+2. A caller session and subagent map to a stable, installation- and share-scoped
+   UUID. A native or parked task retains its original UUID. Requests without a
+   session header and hidden summary tasks get separate task IDs. Never derive
+   affinity from a prompt. Each new run allocates on the owner, refreshes the
+   proposed peer, then checks its capabilities before any upload or open.
+   Subsequent tool replies, hold polls, reconnects and closes use the same
+   peer. A sealed checkpoint may carry an executor preference, never a grant.
+3. Only a null allocation, an explicit unsupported-operation or old-peer code,
+   or a valid capability reply explicitly disabling guest execution permits
+   relay. The process admits one relay open per owner peer at a time with a
+   two-second minimum interval and at most eight outstanding opens. A failed
+   direct open never triggers a relay retry. `guest_direct` records the route
+   as a boolean without exposing any peer, task or grant ID.
+4. Grants expire by both monotonic and wall time, starting before allocation.
+   Renewal uses the same task and preferred executor after two thirds of the
+   lease or 20 minutes, whichever comes first. A changed target cannot replace
+   a live writer. Running state changes and 30-second heartbeats carry the
+   generation, with coalescing only on advertised batch support. Cleanup
+   releases the current generation, including late grants after cancellation.
+   A pending tool stays leased until claimed, retired or expired. A hard kill
+   or network partition can require server-side lease expiry.
+
+[Routing tests](../../integrations/cindy-remote/test/guest-execution.test.mjs)
+cover expiry, late replies, renewal rotation, relay limits and identity races.
+[Transport tests](../../integrations/cindy-remote/test/shared-connections.test.mjs)
+exercise the Pi chat path with a simulated Device Link peer and verify actual
+operation destinations including uploads and cross-host cleanup.

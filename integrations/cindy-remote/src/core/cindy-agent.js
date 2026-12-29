@@ -1,3 +1,4 @@
+import manifest from "../../package.json" with { type: "json" };
 import { confirmedClose } from "../compact-checkpoints.js";
 import { chunkSize, uploadChunks } from "../chunk-upload.js";
 import { userMessage, toolContent } from "../images.js";
@@ -50,7 +51,7 @@ export function clientOnlyReply(request, allowedModels = [], tools = []) {
   if (message.id === undefined) return response(204);
   if (message.method === "initialize") return response(200, rpcResult(message.id, {
     protocolVersion: message.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} },
-    serverInfo: { name: "pi-remote-providers", version: "0.1.0" },
+    serverInfo: { name: manifest.name, version: manifest.version },
   }));
   if (message.method === "tools/list") return response(200, rpcResult(message.id, { tools }));
   if (message.method === "tools/call") return response(200, rpcResult(message.id, {
@@ -156,9 +157,9 @@ function passiveQuotaTail(pending, token) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, imageRows, instructions = "", signal,
-  effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
+  taskId, effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
   const prior = continuation?.state;
-  const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
+  const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || taskId || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
   diagnostics?.remoteRun?.(runId);
   let nativeId = prior?.nativeId;
   const remember = value => {
@@ -237,7 +238,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       return openGate(() => {
         if (recovery) recovery.openBlocked = false;
         return dispatch(operation);
-      });
+      }, bound);
     }
     return dispatch(operation);
   };
@@ -266,11 +267,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     try { return parser(value); } catch (cause) { throw diagnosticError("protocol_invalid", cause); }
   };
   diagnostics?.stage("capabilities");
-  const caps = cachedCaps ?? parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
-  if (!["pi", "codex", "claude-code"].includes(agentKind) || !caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
-    if (prior) await invoke({ op: "close", runId, mode: "close", reason: "navigation" }).catch(() => {});
-    throw diagnosticError("capability_unsupported");
-  }
+  let caps = cachedCaps ?? parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
+  if (!["pi", "codex", "claude-code"].includes(agentKind)) throw diagnosticError("capability_unsupported");
   const payload = {
     sessionId, virtualWorkspace: true,
     ...(recovery ? { acceptsGroupSwitch: true,
@@ -287,8 +285,21 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   };
   let opened = !!prior, sent = !!prior, done = false, returned = prior?.returned ?? false, cursor = prior?.cursor ?? 0, receivedBytes = 0, pending = Buffer.alloc(0);
   const abort = () => { if (opened) void invoke({ op: "call", runId, callId: randomUUID(), method: "abort", payload: { json: [] } }).catch(() => {}); };
-  signal?.addEventListener("abort", abort, { once: true });
+  let bound, mayClose = !connection.prepareRun;
   try {
+    if (connection.prepareRun) {
+      bound = await connection.prepareRun({ runId, sessionId, model, agentKind, resume: !!prior,
+        preferredExecutorDeviceId: history?.executorDeviceId });
+      connection = bound;
+      mayClose = true;
+      signal = bound.signal;
+      caps = bound.caps ?? caps;
+      diagnostics?.mark({ guest_direct: !!bound.executorDeviceId });
+    }
+    if (!caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
+      throw diagnosticError("capability_unsupported");
+    }
+    signal?.addEventListener("abort", abort, { once: true });
     signal?.throwIfAborted();
     if (prior) {
       // A continuation can never trigger another model send or tool invocation.
@@ -385,6 +396,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           // switch hint is still a control boundary, even mixed with text.
           if (item.t === "state") {
             hasState = true;
+            bound?.report(item.state.turnRunning);
             if (item.state.turnRunning === false || item.state.providerGroupSwitch !== undefined) control = true;
           } else if (item.t === "event" && item.event?.type === "text") hasText = true;
           else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
@@ -450,7 +462,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
                   cursor === from + bytes.length && cursor >= pending.length) {
                 event.park = text => {
                   parked = continuation.park(toolCall, text, {
-                    runId, callId, nativeId, nativeTask: sessionId, cursor: cursor - pending.length, returned,
+                    runId, callId, nativeId, nativeTask: sessionId, executorDeviceId: bound?.executorDeviceId, cursor: cursor - pending.length, returned,
                     requestId: item.requestId, awaiting, acknowledgedTool, ...target
                   });
                   diagnostics?.mark({ run_parked: parked });
@@ -571,7 +583,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               throw diagnosticError(usageLimit === true ? "usage_limit" : "remote_model_error", { code, status: httpStatus });
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
-            if (done) diagnostics?.mark({ terminal_seen: true });
+            if (done) {
+              bound?.report(false);
+              diagnostics?.mark({ terminal_seen: true });
+            }
             yield awaiting.length && event?.type === "text" ? { ...event, standaloneText: true } : event;
           } else if (probeCall && item.t === "result" && item.callId === probeCall) {
             probeCall = undefined;
@@ -647,7 +662,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     // Cleanup must not replace the last failed operation in the diagnostic.
     cleaning = true;
     signal?.removeEventListener("abort", abort);
-    if (opened && !parked) {
+    if (opened && !parked && mayClose) {
       const began = performance.now();
       let runClosed = false;
       const toolTimedOut = acknowledgedTool && ["tool_first_content","tool_total"].includes(diagnostics?.deadline?.expired?.deadline_kind);
@@ -660,10 +675,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
         if (recovery?.startTimedOut) recovery.startClosed = closed;
         if (closed && history) {
           history.closed = true;
-          if (done && returned && nativeId) history.completed = { nativeId, task: sessionId };
+          if (done && returned && nativeId) history.completed = { nativeId, task: sessionId, ...(bound?.executorDeviceId && { executorDeviceId: bound.executorDeviceId }) };
           if (atBoundary && !done && signal?.aborted && nativeId && nativeId === originalNative &&
               (prior?.nativeTask || claimedTool)) {
-            continuation.saveCancelled?.({ nativeId, task: sessionId, compactedTool });
+            continuation.saveCancelled?.({ nativeId, task: sessionId, compactedTool, executorDeviceId: bound?.executorDeviceId });
           }
           if (!done && toolTimedOut) {
             continuation?.saveTimeout?.();
@@ -682,5 +697,6 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       }
       diagnostics?.mark({ cleanup_ms: Math.max(0, Math.round(performance.now() - began)) });
     }
+    if (!parked) await bound?.finish();
   }
 }

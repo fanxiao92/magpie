@@ -1,0 +1,338 @@
+import { createHash } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
+import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, providerShareHostPeer } from "./core/cindy-upstream/link.js"
+import { diagnosticError } from "./diagnostics.js"
+import { untilCancelled } from "./recovery.js"
+
+const maxLease = 30 * 60_000
+const unsupported = error => ["REMOTE_AGENT_PEER_TOO_OLD", "UNSUPPORTED_OPERATION", "UNKNOWN_OPERATION"].includes(error?.code)
+const transient = error => ["NOT_CONNECTED","TIMEOUT","INVOKE_TIMEOUT","LINK_NOT_OPEN","ECONNRESET"].includes(error?.code)
+const expired = () => diagnosticError("authorization_revoked")
+const invalid = () => diagnosticError("protocol_invalid")
+const stopped = () => diagnosticError("session_closed")
+const ignore = () => {}
+const generationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+// UUIDv8, scoped to this installation, share and caller (including subagent).
+// Do not disclose the Pi session header or derive identity from message text.
+export function guestTaskId(deviceId, region, shareId, sessionKey) {
+  if (!sessionKey) return
+  const bytes = createHash("sha256").update(JSON.stringify(["magpie-guest-v1", deviceId, region, shareId, sessionKey])).digest()
+  bytes[6] = (bytes[6] & 15) | 0x80
+  bytes[8] = (bytes[8] & 63) | 0x80
+  return bytes.subarray(0, 16).toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5")
+}
+
+// Include isolated clients and replacement backends in the same process.
+// Serialize only the relay open RPC. Never queue a later model send here.
+const relays = new Map()
+async function relayOpen(owner, signal, open) {
+  const gate = relays.get(owner) ?? { count: 0, after: 0, tail: Promise.resolve() }
+  if (gate.count >= 8) throw diagnosticError("open_queue_full")
+  relays.set(owner, gate)
+  clearTimeout(gate.idle)
+  gate.count++
+  const result = gate.tail.then(async () => {
+    signal.throwIfAborted()
+    const delay = gate.after - performance.now()
+    if (delay > 0) await sleep(Math.ceil(delay), undefined, { signal })
+    signal.throwIfAborted()
+    gate.after = performance.now() + 2000
+    return open()
+  }).finally(() => {
+    if (!--gate.count) {
+      gate.idle = setTimeout(() => relays.delete(owner), 2100)
+      gate.idle.unref?.()
+    }
+  })
+  gate.tail = result.catch(ignore)
+  return result
+}
+
+// One router per Device Link transport. Runs survive HTTP/tool boundaries,
+// while each upload (which carries no runId) is scoped to its own run.
+export function createGuestRouter({ rpc, ready, now = () => performance.now(), wall = Date.now,
+  schedule = setTimeout, clear = clearTimeout }) {
+  const runs = new Map(), tasks = new Set(), pending = new Set()
+  let closing = false
+  const batches = new Map()
+  function flush(owner) {
+    const statuses = batches.get(owner)
+    if (!statuses) return
+    batches.delete(owner)
+    void rpc(owner, { op:"direct-status-batch", statuses }, 5000).catch(ignore)
+  }
+  function enqueueStatus(owner, status) {
+    let list = batches.get(owner)
+    if (list && (list.length >= 32 || list.some(item => item.sessionId === status.sessionId))) {
+      flush(owner)
+      list = undefined
+    }
+    if (!list) {
+      list = []
+      batches.set(owner, list)
+      queueMicrotask(() => flush(owner))
+    }
+    list.push(status)
+  }
+  function track(promise) {
+    pending.add(promise)
+    const done = () => pending.delete(promise)
+    promise.then(done, done)
+    return promise
+  }
+  function timer(fn, ms) {
+    const id = schedule(fn, Math.max(1, Math.ceil(ms)))
+    id.unref?.()
+    return id
+  }
+  function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId }) {
+    const task = JSON.stringify([owner, sessionId])
+    if (tasks.has(task) || runs.has(runId)) throw diagnosticError("open_queue_full")
+    tasks.add(task)
+    const life = new AbortController()
+    let grant, peer, caps, ending, renewTimer, deadlineTimer, heartbeat
+    let running = false, opened = false, closeSent = false, allocating = false, ended = false
+    const elapsed = start => Math.max(now() - start.monotonic, wall() - start.wall)
+    const remaining = () => grant ? grant.duration - elapsed(grant) : Infinity
+    const ownerRpc = (op, timeout = 30_000) => rpc(owner, op, timeout)
+    async function release(row) {
+      flush(owner)
+      const op = { op: "direct-release", sessionId, generation: row.generation }
+      try { await ownerRpc(op, 3000) }
+      catch (error) {
+        // Reconnect only the owner, independently of a cancelled HTTP caller.
+        // A generation-scoped release is idempotent. Never retry a model RPC.
+        if (!closing && transient(error)) {
+          const timeout = AbortSignal.timeout(2000)
+          try { await ready(owner, timeout); await ownerRpc(op, 2000) } catch { /* bounded by server TTL */ }
+        }
+      }
+    }
+    function report(value, force = false) {
+      if (!grant || typeof value !== "boolean" || (!force && value === running)) return
+      running = value
+      const status = { sessionId, running, generation: grant.generation }
+      if (grant.batch) enqueueStatus(owner, status)
+      else void ownerRpc({ op: "direct-status", ...status }, 5000).catch(ignore)
+    }
+    function finish(reason) {
+      if (ending) return ending
+      clear(renewTimer)
+      clear(deadlineTimer)
+      clear(heartbeat)
+      // Mark as closing before abort listeners can call back into this run.
+      ending = Promise.resolve().then(async () => {
+        let close
+        if (opened && !closeSent) {
+          closeSent = true
+          close = rpc(peer, { op: "close", runId, mode: "close", reason: "navigation" }, 3000).catch(ignore)
+        }
+        if (grant) {
+          report(false)
+          await release(grant)
+        }
+        await close
+      }).finally(() => {
+        runs.delete(runId)
+        ended = true
+        if (!allocating) tasks.delete(task)
+      })
+      if (reason) life.abort(reason)
+      return track(ending)
+    }
+    function check() {
+      if (!ending && remaining() <= 0) void finish(expired())
+      life.signal.throwIfAborted()
+      if (ending || closing) throw stopped()
+    }
+    function beat() {
+      if (ending || !grant) return
+      if (remaining() <= 0) return void finish(expired())
+      report(running, true)
+      heartbeat = timer(beat, 30_000)
+    }
+    function arm(row) {
+      clear(renewTimer)
+      clear(deadlineTimer)
+      grant = row
+      check()
+      deadlineTimer = timer(() => void finish(expired()), remaining())
+      renewTimer = timer(() => track(renew()), Math.min(20 * 60_000, row.duration * 2 / 3) - elapsed(row))
+      if (!heartbeat) heartbeat = timer(beat, 30_000)
+      report(running, true)
+    }
+    async function allocate(preferred, signal) {
+      // A cancelled HTTP waiter is free to leave immediately. Keep the task
+      // reserved until a late allocate result is known and cleaned up.
+      allocating = true
+      try { return await requestGrant(preferred, signal) }
+      finally {
+        allocating = false
+        if (ended) tasks.delete(task)
+      }
+    }
+    async function requestGrant(preferred, signal) {
+      await ready(owner, signal)
+      check()
+      signal.throwIfAborted()
+      const start = { monotonic: now(), wall: wall() }
+      // This transport has Device Link only. Never claim a linked Agent-Net
+      // guest route based on an owner's advertised capabilities.
+      const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId,
+        ...(preferred && { preferredExecutorDeviceId: preferred }) })
+      if (result === null) return null
+      if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
+      const { deviceId, generation, leaseDurationMs = maxLease } = result
+      try {
+        check()
+        signal.throwIfAborted()
+        if (typeof generation !== "string" || !generationId.test(generation) ||
+            !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0 || result.linkedShareExecutor === true) throw invalid()
+        const target = providerShareHostPeer(shareId, deviceId)
+        const duration = Math.min(maxLease, leaseDurationMs)
+        if (elapsed(start) >= duration) throw expired()
+        return { ...start, duration, deviceId, generation, target, batch: result.directStatusBatch === true }
+      } catch (error) {
+        // A cancelled caller may have stopped waiting before the grant arrived.
+        if (typeof generation === "string" && generationId.test(generation)) await release(result)
+        throw error
+      }
+    }
+    async function renew() {
+      if (ending) return
+      const previous = grant
+      let next
+      try {
+        next = await allocate(previous.deviceId, life.signal)
+      } catch (error) {
+        if (ending) return
+        if (remaining() > 1000 && transient(error)) {
+          renewTimer = timer(() => track(renew()), Math.min(10_000, remaining() / 2))
+          return
+        }
+        return finish(expired())
+      }
+      try {
+        check()
+        if (!next || next.target !== peer) throw expired()
+        await ready(peer, life.signal, true)
+        check()
+        arm(next)
+      } catch {
+        const end = finish(expired())
+        if (next && grant !== next && next.generation !== grant?.generation) await release(next)
+        await end
+      }
+    }
+    async function authorize(signal) {
+      let row
+      try { row = await allocate(preferredExecutorDeviceId, signal) }
+      catch (error) { if (!unsupported(error)) throw error; row = null }
+      if (row) {
+        if (ending || closing) { await release(row); throw stopped() }
+        grant = row
+        peer = row.target
+        check()
+        signal.throwIfAborted()
+        // A slow handshake must not extend even the initial authorization.
+        deadlineTimer = timer(() => void finish(expired()), remaining())
+        let legacy = false
+        try {
+          await ready(peer, signal, true)
+          check()
+          signal.throwIfAborted()
+          const raw = await rpc(peer, { op: "caps" }, 20_000)
+          check()
+          signal.throwIfAborted()
+          caps = parseRemoteAgentCaps(raw)
+          if (!caps.agents.some(a => a.kind === agentKind && a.available)) throw diagnosticError("capability_unsupported")
+          if (typeof raw.directGuestExecution !== "boolean") throw invalid()
+          legacy = caps.directGuestExecution !== true
+        } catch (error) {
+          if (!unsupported(error)) throw error
+          legacy = true
+        }
+        if (!legacy) {
+          arm(row)
+          return
+        }
+        clear(deadlineTimer)
+        grant = undefined
+        caps = undefined
+        await release(row)
+      }
+      check()
+      signal.throwIfAborted()
+      peer = owner
+    }
+    function bind(parent) {
+      check()
+      const signal = parent ? AbortSignal.any([parent, life.signal]) : life.signal
+      async function invoke(channel, [op], timeout = 30_000) {
+        if (channel !== REMOTE_AGENT_CHANNEL || (op.runId && op.runId !== runId) ||
+            op.runs?.some(item => item.runId !== runId)) throw invalid()
+        const cleanup = op.op === "close" || (op.op === "call" && op.method === "abort")
+        if (!cleanup) { check(); signal.throwIfAborted() }
+        else if (ending) throw stopped()
+        if (op.op === "close") closeSent = true
+        const send = () => {
+          if (op.op === "open") opened = true
+          if (op.op === "call" && op.method === "send") report(true)
+          return rpc(peer, op, timeout)
+        }
+        const result = await (!grant && op.op === "open" ? relayOpen(owner, signal, send) : send())
+        // A suspended machine can deliver a poll before its overdue timer.
+        if (!cleanup) { check(); signal.throwIfAborted() }
+        return result
+      }
+      return { invoke, signal, caps, report, finish, executorDeviceId:grant?.deviceId, peer,
+        reconnect: async () => { check(); await ready(peer, signal); check() } }
+    }
+    const run = { owner, sessionId, agentKind, model, authorize, bind, finish, life }
+    runs.set(runId, run)
+    return run
+  }
+
+  return {
+    async prepare(owner, shareId, options) {
+      if (closing) throw stopped()
+      const { runId, sessionId, agentKind, model, signal, resume } = options
+      signal?.throwIfAborted()
+      if (resume) {
+        const run = runs.get(runId)
+        if (!run || run.owner !== owner || run.sessionId !== sessionId || run.agentKind !== agentKind || run.model !== model) throw stopped()
+        return run.bind(signal)
+      }
+      const run = createRun(owner, shareId, options)
+      const active = signal ? AbortSignal.any([signal, run.life.signal]) : run.life.signal
+      try {
+        await untilCancelled(() => track(run.authorize(active)), active)
+        active.throwIfAborted()
+        return run.bind(signal)
+      } catch (error) {
+        await run.finish(error)
+        throw error
+      }
+    },
+    // Hold polls and deferred closes can arrive on another HTTP checkout.
+    async dispatch(owner, op, timeout, signal) {
+      const id = op.runId ?? op.runs?.[0]?.runId
+      const run = runs.get(id)
+      if (!run || run.owner !== owner) throw stopped()
+      const bound = run.bind(signal)
+      try { return await bound.invoke(REMOTE_AGENT_CHANNEL, [op], timeout) }
+      finally { if (op.op === "close") await bound.finish() }
+    },
+    has: runId => runs.has(runId),
+    abandon(owner, runId) {
+      const run = runs.get(runId)
+      if (run?.owner === owner) return run.finish(stopped())
+    },
+    stop() {
+      closing = true
+      for (const run of runs.values()) void run.finish(stopped())
+      if (pending.size) return Promise.allSettled([...pending])
+    }
+  }
+}

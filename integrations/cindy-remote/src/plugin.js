@@ -13,6 +13,13 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
   const settings = { directory, ...(magpie?.holdReload && { holdReload: magpie.holdReload }), share: options.share, shareRegion: options.shareRegion }
   const backends = new Map()
   const catalogs = new Map()
+  async function closeBackends() {
+    const draining = [...backends.values()]
+    backends.clear()
+    catalogs.clear()
+    await Promise.allSettled(draining.map(async pending => (await pending).close()))
+  }
+  magpie?.onShutdown?.(closeBackends)
   const now = deps.now || Date.now
   const keyOf = metadata => JSON.stringify([metadata?.profile, metadata?.sourceDeviceId, metadata?.accountKey])
   async function backendOf(auth) {
@@ -93,8 +100,7 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
             backend = await make({ profile: options.profile, sourceDeviceId: options.sourceDeviceId }, settings)
             await backend.authorize()
             const metadata = backend.metadata
-            for (const promise of backends.values()) (await promise).close()
-            backends.clear(); catalogs.clear()
+            await closeBackends()
             backends.set(keyOf(metadata), Promise.resolve(backend))
             return { type: "success", key: MARKER, metadata }
           } catch {

@@ -1,5 +1,6 @@
 import { accessFailure } from "./share-access.js"
 import { imageAllowance } from "./images.js"
+import { guestTaskId } from "./guest-execution.js"
 import { createOpenGate } from "./open-gate.js"
 import { untilCancelled } from "./recovery.js"
 import { confirmedClose, createCheckpoints, resultSuffix } from "./compact-checkpoints.js"
@@ -25,7 +26,7 @@ export async function createBackend(config, { directory, share, shareRegion, hol
   const bridge = await createCindySessionBridge(config)
   try {
     const device = await loadCindyDevice(join(directory, "cindy-remote"))
-    const account = createCindyAccount({ device: { ...device, name: "Magpie Cindy remote" }, sessionBridge: bridge,
+    const account = createCindyAccount({ device, sessionBridge: bridge,
       ...(bridge.region === "cn" ? { endpoints: CINDY_CN } : {}) })
     const region = shareRegion || bridge.region
     if (!["cn", "global"].includes(region)) throw new Error("shareRegion must be cn or global")
@@ -123,7 +124,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       if (!row) revoked()
       diagnostics?.stage("share_connect")
       const connection = await leaseFor(current, row, signal)
-      let retained = false
+      let retained = false, claimedRun
       try {
         diagnostics?.stage("model_lookup")
         if (recovery?.retryOpen && request.startPeer && request.startPeer !== keyOf(row)) {
@@ -187,6 +188,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           }
           const state = fingerprint && parked.take(call.id, fingerprint)
           const generation = checkpointGeneration
+          claimedRun = state?.runId
           state?.release()
           let savedNative = false
           continuation = { state, transcript, result: result.text, window:selected.context,
@@ -297,8 +299,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               projection = await planToolPressure(request, selected.context, checkpoint.pressure, diagnostics, addedTools)
               pressurePlan = projection?.plan
             }
-            const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
-              [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
+            const result = await untilCancelled(() => connection.closeCheckpoint
+              ? connection.closeCheckpoint(checkpoint, route.agentKind, route.model)
+              : connection.invoke(REMOTE_AGENT_CHANNEL, [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
             if (!confirmedClose(result)) throw diagnosticError("session_closed")
             signal?.throwIfAborted()
             recovery.resumed = false
@@ -326,7 +329,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         if (live?.branchRef) request.branchRef = live.branchRef
         if (binding?.branchRef) request.branchRef = binding.branchRef
         delete request.retryBinding
-        let history = binding ? {task:binding.task, resume:binding.nativeId, claim:binding.claim, checkpoint:!!binding.fromCheckpoint,
+        let history = binding ? {task:binding.task, executorDeviceId:binding.executorDeviceId, resume:binding.nativeId, claim:binding.claim, checkpoint:!!binding.fromCheckpoint,
           cancelled:binding.cancelled, compactedTool:binding.compactedTool,
           expectedWindow:binding.context?.window ?? selected.context} : {}
         if (binding?.followup || binding?.compactedTool) {
@@ -338,8 +341,10 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           request.rebuildLimit = selected.context
           request.remoteContext = remoteContext(continuation?.state?.context ?? binding?.context)
         }
-        const openGate = route.agentKind !== "pi" ? undefined : open =>
-          opens.run(row.hostDeviceId || row.shareId, {maxRuns:caps.maxRuns,signal,diagnostics}, open)
+        const openGate = route.agentKind !== "pi" ? undefined : (open, run) =>
+          opens.run(run?.peer || row.hostDeviceId || row.shareId, {
+            maxRuns:run?.caps?.maxRuns ?? caps.maxRuns, signal:run?.signal ?? signal, diagnostics
+          }, open)
         const run = (prompt, attempt = recovery, observer = diagnostics) => {
           // Never carry a previous startup attempt's close receipt into
           // the next foreground run. Only the reservation is shared.
@@ -358,7 +363,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               imageTokens:imageAllowance(prior ? transcript.slice(-1) : rows),
               increment:prior ? continuation.result : prompt}
           }
-          return askCindyShare(connection, { providerId: row.providerId, model: route.model,
+          const taskId = connection.prepareRun && attempt?.sessionId === recovery?.sessionId
+            ? guestTaskId(account.device.id, region, row.shareId, request.guestSession ?? request.sessionKey) : undefined
+          return askCindyShare(connection, { providerId: row.providerId, model: route.model, taskId,
             agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
             prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,
             signal, diagnostics:observer, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
@@ -536,9 +543,14 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       } catch (error) {
         if (!signal?.aborted) { cache.invalidate(keyOf(row)); revision++ }
         throw error
-      } finally { if (!retained) connection.close() }
+      } finally {
+        if (!retained) {
+          if (claimedRun) await connection.abandon?.(claimedRun)
+          connection.close()
+        }
+      }
     },
-    close: () => { checkpointGeneration++; opens.close(); parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); closeSharedConnections(account); bridge.close() },
+    close: () => { checkpointGeneration++; opens.close(); parked.clear(); sessions.clear(); checkpoints.close(); cache.clear(); const drain = closeSharedConnections(account); bridge.close(); return drain },
   }
 }
 

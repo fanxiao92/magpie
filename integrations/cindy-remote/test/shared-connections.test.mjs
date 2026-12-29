@@ -1,23 +1,28 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import * as shares from "../src/core/cindy-shares.js"
-import { DeviceLinkClient, REMOTE_AGENT_CHANNEL } from "../src/core/cindy-upstream/link.js"
+import { randomUUID } from "node:crypto"
+import manifest from "../package.json" with {type:"json"}
+import { shareBackend } from "../src/backend.js"
+import { chatResponse } from "../src/chat.js"
+import { createDiagnostics } from "../src/diagnostics.js"
+import { DeviceLinkClient, providerShareHostPeer, REMOTE_AGENT_CHANNEL } from "../src/core/cindy-upstream/link.js"
 
 const account = () => ({ device: { id: "fixture-device", name: "fixture" } })
 const session = () => ({ endpoints: { link: "https://fixture.invalid" }, authorizationScheme: "ProviderShareGuest", getToken: async () => "private-fixture-credential" })
 const share = (suffix = "1") => ({ status: "active", shareId: "11111111-1111-4111-8111-11111111111" + suffix, hostDeviceId: "fixture-host" })
-function fixture(t, { beforeOpen = async () => {}, online = async () => {} } = {}) {
+function fixture(t, { remote, versions, beforeOpen = async () => {}, online = async () => {} } = {}) {
   const original = new Map(), state = new WeakMap()
   let starts = 0, stops = 0, opens = 0, closes = 0, invokes = 0
   const methods = {
-    start() { starts++; state.set(this, { peers: new Set(), stopped: false }) },
+    start() { starts++; versions?.push(this.opts.getHello().appVersion); state.set(this, { peers: new Set(), stopped: false }) },
     waitUntilOnline: online,
     isLinkReady(peer) { return state.get(this).peers.has(peer) },
-    openLink: async function (peer) { opens++; await beforeOpen(); state.get(this).peers.add(peer); return {} },
-    invoke: async function (peer) {
+    openLink: async function (peer, hello) { opens++; versions?.push(hello.appVersion); await beforeOpen(); state.get(this).peers.add(peer); return {} },
+    invoke: async function (peer, payload) {
       const s = state.get(this)
       if (s.stopped || !s.peers.has(peer)) throw Object.assign(new Error("closed fixture transport"), { code: "NOT_CONNECTED" })
-      invokes++; return { ok: true, result: { available: true } }
+      invokes++; return { ok: true, result: remote ? await remote(peer,payload) : { available: true } }
     },
     closeLink(peer) { closes++; state.get(this).peers.delete(peer) },
     stop() { stops++; state.get(this).stopped = true },
@@ -100,6 +105,10 @@ test("cancelling an acquired lease rejects new work but permits scoped run clean
   t.after(() => shares.closeSharedConnections?.(a))
   const first = await shares.connectShare(a, s, share(), { shared: true, signal: ctl.signal })
   const second = await shares.connectShare(a, s, share(), { shared: true })
+  const invoke = first.client.invoke.bind(first.client)
+  first.client.invoke = async (peer, payload) => payload.args[0]?.op === "allocate"
+    ? {ok:true,result:null} : invoke(peer, payload)
+  await first.prepareRun({runId:"fixture-run",sessionId:"fixture-task",agentKind:"pi",model:"model"})
   ctl.abort()
   await assert.rejects(first.invoke("fixture", []), error => error.name === "AbortError")
   assert.deepEqual(await first.invoke(REMOTE_AGENT_CHANNEL, [{ op: "close", runId: "fixture-run" }]), { available: true })
@@ -171,12 +180,19 @@ test("an open rejection keeps the upstream status even without a code", async t 
   const a = account()
   t.after(() => shares.closeSharedConnections(a))
   const lease = await shares.connectShare(a, session(), share(), { shared: true })
+  lease.client.invoke = async (_, {args:[op]}) => ({ ok:true, result:op.op === "allocate"
+    ? {deviceId:"fixture-executor",generation:"12345678-1234-4234-8234-123456789abc"}
+    : {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,maxRuns:2,uploadChunkBytes:1024,maxPayloadBytes:65536} })
+  const run = await lease.prepareRun({runId:"fixture-run",sessionId:"fixture-task",agentKind:"pi",model:"model"})
+  assert.equal(run.client,lease.client)
+  assert.notEqual(run.peer,lease.peer)
   lease.client.invoke = async () => ({ ok:false, error:{ status:403, message:"private" } })
-  await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL, [{ op:"open" }]),
+  await assert.rejects(run.invoke(REMOTE_AGENT_CHANNEL, [{ op:"open" }]),
     error => error.code === "REMOTE_ERROR" && error.upstreamStatus === 403)
   lease.client.invoke = async () => ({ok:false,error:{code:"SERVER_BUSY",inFlight:true,retryable:false,message:"private"}})
-  await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL,[{op:"open"}]),
+  await assert.rejects(run.invoke(REMOTE_AGENT_CHANNEL,[{op:"open"}]),
     error => error.code === "SERVER_BUSY" && error.inFlight === true && error.retryable === false)
+  await run.finish()
   lease.close()
 })
 
@@ -229,4 +245,111 @@ test("a rejected relay warmup is shared and the next checkout can recover",async
   assert.equal(waits,2)
   assert.equal(f.opens,1)
   lease.close()
+})
+
+test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, native follow-up and host replacement",async t=>{
+  const calls=[], versions=[], pending=new Map(), logs=[]
+  const row={...share(), providerId:"p",owner:{displayName:"fixture"}}
+  const owner=providerShareHostPeer(row.shareId,row.hostDeviceId)
+  const executor=providerShareHostPeer(row.shareId,"worker")
+  const caps={version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
+    localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
+  const by=op=>calls.filter(c=>c.op===op)
+  let sentTool=false
+  const remote=async (peer,{channel,args:[op]})=>{
+    if(channel==="maker:provider:list") {
+      assert.equal(peer,owner)
+      return {providers:[{id:"p",models:{pi:[{id:"model",contextWindow:272000}]}}]}
+    }
+    assert.equal(channel,REMOTE_AGENT_CHANNEL)
+    calls.push({peer,...op})
+    if(op.op==="allocate") return {deviceId:"worker",generation:randomUUID(),leaseDurationMs:90000}
+    if(op.op==="caps") return {...caps,directGuestExecution:peer===executor}
+    if(op.op==="open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
+    if(op.method==="send"){
+      const frames=pending.get(op.runId)
+      frames.push({t:"result",callId:op.callId,ok:true})
+      if(!sentTool) {
+        sentTool=true
+        frames.push({t:"request",requestId:randomUUID(),request:{type:"http",method:"POST",path:"/mcp/pi_client",headers:[],
+          body:Buffer.from(JSON.stringify({id:42,method:"tools/call",params:{name:"read",arguments:{}}})).toString("base64")}})
+      } else frames.push({t:"event",event:{type:"done",data:{result:"finished"}}})
+    }
+    if(op.op==="reply") pending.get(op.runId).push({t:"event",event:{type:"done",data:{result:"finished"}}})
+    if(op.op==="poll") {
+      const {runId,cursor}=op.runs[0]
+      const frames=pending.get(runId).splice(0)
+      assert.ok(frames.length)
+      const data=Buffer.from(frames.map(v=>JSON.stringify(v)+"\n").join(""))
+      return {runs:[{runId,from:cursor,cursor:cursor+data.length,data:data.toString("base64")}]}
+    }
+    return {}
+  }
+  fixture(t,{remote,versions})
+  const create=()=>shareBackend({bridge:{close(){}},account:account(),region:"cn",
+    list:async()=>({...session(),shares:[row]})})
+  let backend=create()
+  t.after(()=>backend.close())
+  const [route]=await backend.catalog()
+  const messages=[{role:"user",content:"fixture"}]
+  async function ask(){
+    const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
+    const body={model:route.id,messages,tools:[{type:"function",function:{name:"read",parameters:{type:"object"}}}]}
+    const response=await chatResponse(body,route,backend,undefined,d,["pi-task",null])
+    const data=await response.json()
+    assert.equal(response.status,200,JSON.stringify(data.error))
+    return data.choices[0].message
+  }
+  const first=await ask()
+  assert.equal(by("direct-release").length,0)
+  messages.push(first,{role:"tool",tool_call_id:first.tool_calls[0].id,content:"x".repeat(75000)})
+  const second=await ask()
+  assert.equal(second.content,"finished")
+  assert.equal(by("allocate").length,1)
+  assert.equal(by("open").length,1)
+  assert.equal(by("reply").length,1)
+  assert.ok(by("upload").length>0)
+  assert.equal(by("direct-release").length,1)
+  messages.push(second,{role:"user",content:"next"})
+  assert.equal((await ask()).content,"finished")
+  assert.equal(by("allocate")[1].preferredExecutorDeviceId,"worker")
+  assert.equal(by("open")[1].payload.json.options.resumeSessionId,"native")
+  await backend.close()
+  backend=create()
+  messages.splice(0,messages.length,{role:"user",content:"new request after host replacement"})
+  assert.equal((await ask()).content,"finished")
+  assert.equal(new Set(by("allocate").map(op=>op.sessionId)).size,1)
+  assert.equal(by("allocate").length,3)
+  assert.equal(by("direct-release").length,3)
+  assert.ok(by("open").every(op=>op.payload.json.sessionId===by("allocate")[0].sessionId))
+  assert.deepEqual(calls.filter(c=>c.op==="allocate" || (c.peer===executor && ["caps","open"].includes(c.op))).map(c=>c.op),
+    Array(3).fill(["allocate","caps","open"]).flat())
+  assert.ok(calls.every(c=>c.op==="caps" || (["allocate","direct-status","direct-release"].includes(c.op) ? c.peer===owner : c.peer===executor)))
+  assert.equal(by("open").filter(c=>c.peer===owner).length,0)
+  assert.ok(versions.length>=6 && versions.every(v=>v===manifest.version))
+  assert.ok(logs.some(l=>l.guest_direct===true))
+  assert.ok(!JSON.stringify(logs).includes(by("allocate")[0].sessionId))
+})
+
+test("replacement host closes a checkpoint only on the original authorized executor",async t=>{
+  let target="worker"
+  const seen=[]
+  fixture(t,{remote:async(peer,{args:[op]})=>{
+    seen.push({peer,...op})
+    if(op.op==="allocate")return {deviceId:target,generation:randomUUID()}
+    if(op.op==="caps")return {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,maxRuns:2,uploadChunkBytes:1024,maxPayloadBytes:65536}
+    return {}
+  }})
+  const a=account(), row=share()
+  t.after(()=>shares.closeSharedConnections(a))
+  const lease=await shares.connectShare(a,session(),row,{shared:true})
+  const record={runId:randomUUID(),task:randomUUID(),executorDeviceId:target}
+  await lease.closeCheckpoint(record,"pi","model")
+  assert.equal(seen.find(c=>c.op==="close").peer,providerShareHostPeer(row.shareId,target))
+  target="other"
+  await assert.rejects(lease.closeCheckpoint(record,"pi","model"))
+  assert.equal(seen.filter(c=>c.op==="close").length,1)
+  assert.equal(seen.filter(c=>c.op==="direct-release").length,2)
+  await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL,[{op:"open",runId:randomUUID()}]))
+  assert.equal(seen.filter(c=>c.op==="open").length,0)
 })

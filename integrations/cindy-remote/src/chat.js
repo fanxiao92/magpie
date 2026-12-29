@@ -316,6 +316,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
     if (transcript.findLast(row=>row.role !== "user")?.role === "tool") request.toolBoundary = true
     request.rebuildLimit = route.context
   }
+  if (!summary && sessionKey) request.guestSession = sessionKey
   if (summary && sessionKey) request.summarySession = sessionKey
   if (!summary && sessionKey && route.agentKind === "pi") request.sessionKey = sessionKey
   if (request.sessionKey || (backend.continuations && request.tools?.length)) request.transcript = transcript

@@ -352,6 +352,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
         if (!validId(native.nativeId) || !validId(native.task) || (!(native.context?.epoch > 0) && !pressure)) return false
         record.nativeId=native.nativeId
         record.task=native.task
+      if (validId(native.executorDeviceId) && native.executorDeviceId.length <= 128) record.executorDeviceId=native.executorDeviceId
         record.context=remoteContext(native.context)
         if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
         if (native.cancelled && !native.runId) {
