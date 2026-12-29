@@ -23,7 +23,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
   function callback(n) {
     if (f.http) return {t:"request",requestId:"00000000-0000-0000-0000-" + String(n).padStart(12,"0"),
       request:{type:"http",method:"POST",path:"/mcp/pi_client",headers:[],body:Buffer.from(JSON.stringify(
-        {id:n,method:"tools/call",params:{name:"read",arguments:{path:"private-tool-"+n}}})).toString("base64")}}
+        {id:n,method:"tools/call",params:{name:f.callName ?? "read",arguments:{path:"private-tool-"+n}}})).toString("base64")}}
     const id = "permission-" + n
     return {t:"request",requestId:"00000000-0000-0000-0000-" + String(n).padStart(12,"0"),
       request:{type:"interaction",request:{kind:"permission",requestId:id,toolUseId:id,
@@ -1397,4 +1397,96 @@ test("a child compaction cannot create a first native recovery record after an a
   await f.ask()
   assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
   assert.match(f.sends().at(-1).payload.json[0].content[0].text,/private initial history/)
+})
+
+function searchFixture(t) {
+  const f=fixture(t)
+  f.http=true
+  f.callName=f.tools[0].function.name="tool_search"
+  for (let i=1;i<25;i++) f.tools.push({type:"function",function:{name:"original_"+i}})
+  f.extend=()=>{
+    for (let i=0;i<8;i++) f.tools.unshift({type:"function",function:{name:"added_"+i}})
+  }
+  return f
+}
+
+for (const restart of [false,true]) test("25 to 33 tools after tool_search claims exactly the original reply, restart="+restart,async t=>{
+  const f=searchFixture(t)
+  await f.result()
+  f.extend()
+  if (restart) f.restart()
+  const res=await f.ask()
+  assert.equal(res.choices?.[0].message.content,"finished")
+  const d=f.logs.at(-1)
+  assert.equal(d.tool_catalog_added,8)
+  assert.equal(d.rebuild_estimate,undefined)
+  assert.equal(f.sends().length,restart ? 2 : 1)
+  if (restart) {
+    assert.equal(d.checkpoint_restored,true)
+    assert.doesNotMatch(f.sends()[1].payload.json[0].content[0].text,/private initial history/)
+  } else {
+    assert.equal(d.run_resumed,true)
+    assert.equal(d.tool_result_acknowledged,true)
+    assert.ok(d.tool_projected_tokens>d.tool_base_tokens+d.tool_result_tokens)
+  }
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,restart ? 0 : 1)
+  const before=f.sends().length
+  f.restart()
+  assert.equal((await f.ask()).error?.code,"checkpoint_duplicate")
+  assert.equal(f.sends().length,before)
+  for (const name of readdirSync(f.dir)) {
+    assert.doesNotMatch(readFileSync(join(f.dir,name)).toString(),/original_1|private-tool|tool_search/)
+  }
+})
+
+for (const mode of ["changed","removed","unrelated","other session","arguments","history","instructions"]) {
+  test("tool growth preserves every other continuation boundary: "+mode,async t=>{
+    const f=searchFixture(t)
+    if (mode==="unrelated") f.callName=f.tools[0].function.name="read"
+    await f.result()
+    f.extend()
+    if (mode==="changed") f.tools.at(-1).function.parameters={type:"object",required:["new"]}
+    if (mode==="removed") f.tools.pop()
+    if (mode==="other session") f.session=["client","sibling"]
+    if (mode==="arguments") f.messages.at(-2).tool_calls[0].function.arguments='{"path":"different"}'
+    if (mode==="history") f.messages[0].content+="changed"
+    if (mode==="instructions") f.messages.unshift({role:"system",content:"changed"})
+    await f.ask()
+    assert.equal(f.ops.filter(op=>op.op==="reply").length,0)
+    assert.notEqual(f.logs.at(-1).run_resumed,true)
+    assert.equal(f.opens().length,2)
+    assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+  })
+}
+
+test("a newly discovered tool can complete on the same run after tool_search",async t=>{
+  const f=searchFixture(t)
+  await f.result()
+  f.extend()
+  f.callName="added_7"
+  f.more=2
+  await f.result("second tool output")
+  assert.equal(f.messages.at(-2).tool_calls[0].function.name,"added_7")
+  f.more=undefined
+  const r=await f.ask()
+  assert.equal(r.choices[0].message.content,"finished")
+  assert.equal(f.opens().length,1)
+  assert.equal(f.sends().length,1)
+  const replies=f.ops.filter(op=>op.op==="reply")
+  assert.equal(replies.length,2)
+  assert.ok(replies.every(op=>op.runId===f.opens()[0].runId))
+  assert.notEqual(replies[0].requestId,replies[1].requestId)
+})
+
+test("a corrupted discovery index cannot authorize new tools on a parked run",async t=>{
+  const f=searchFixture(t)
+  await f.result()
+  f.extend()
+  const index=readdirSync(f.dir).find(name=>name.endsWith(".catalog.bin"))
+  assert.ok(index)
+  writeFileSync(join(f.dir,index),"invalid")
+  await f.ask()
+  assert.equal(f.ops.filter(op=>op.op==="reply").length,0)
+  assert.equal(f.logs.at(-1).checkpoint_error,true)
+  assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
 })

@@ -26,7 +26,7 @@ export function toolPressure(request, limit, pending) {
 
 // Called only after matching a single tool result to its parked call.
 // Carry only result increments from this native history until its next receipt.
-export async function planToolPressure(request, limit, pressure, diagnostics) {
+export async function planToolPressure(request, limit, pressure, diagnostics, addedTools) {
   const result = request.transcript?.at(-1)
   if (!pressure || pressure.window !== limit || request.imageTokens || request.piSummary ||
       result?.role !== "tool" || typeof result.text !== "string") return
@@ -35,9 +35,11 @@ export async function planToolPressure(request, limit, pressure, diagnostics) {
       !Number.isSafeInteger(extra) || extra < 0 || extra > 2147483647) return
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
   const count = text => countTokens(text,{disallowedSpecial:new Set()})
-  const added = count(result.text), projected = tokens + extra + added
+  const resultTokens = count(result.text)
+  const added = resultTokens + (addedTools?.length ? count(JSON.stringify(addedTools)) : 0)
+  const projected = tokens + extra + added
   diagnostics?.mark({tool_base_tokens:tokens,tool_prior_result_tokens:extra,
-    tool_result_tokens:added,tool_projected_tokens:projected})
+    tool_result_tokens:resultTokens,tool_projected_tokens:projected})
   const plan = projected >= rebuildThreshold(limit) ? planBranch(request,limit,count) : undefined
   return {plan,added,pressure:{tokens,window:limit,extra:extra+added}}
 }

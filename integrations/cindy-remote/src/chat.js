@@ -85,7 +85,7 @@ function errorBody(error, started, diagnostics) {
     const part = record.branch_part ?? record.summary_part
     const parts = record.branch_parts ?? record.summary_parts
     const label = part && parts ? "第 " + part + "/" + parts + " 段" : "分段"
-    return { message: label + "历史摘要未确认完成。已阻止重复发送，请先核对原会话，必要时用 /compact 整理当前分支。" +
+    return { message: label + "历史摘要未确认完成。已拦截该段重复发送，其他会话可正常使用。原分支若仍在运行，请等待结束。若已报错停止，请核对进度，用 /compact 整理后再发新指令，勿重做已完成的工具操作。" +
       " [diagnostic_id=" + record.diagnostic_id + " stage=" + record.stage + " reason=" + reason + "]",
       type:"invalid_request_error", code:reason, reason, retryable:false,
       diagnostic_id:record.diagnostic_id, stage:record.stage }

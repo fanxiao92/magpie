@@ -386,10 +386,11 @@ full snapshots, duplicate boundaries, passive state, retry backoff, a
 changed or stopped turn and frames arriving at expiry cannot renew it.
 The reader checks expiry before admitting a frame. It uses one cursor.
 
-The absolute tool_total limit runs from HTTP admission to first visible
-output, including authorization, startup, retry waits and hidden segments.
-It defaults to 360 seconds. A segment checkpoint can reset the idle timer
-only within that limit. tool_first_content indicates an idle timeout.
+The tool_total foreground limit starts at HTTP admission, covers
+authorization, startup and retries, and defaults to 360 seconds. An
+explicit private summary batch accounts for its own elapsed time. Once
+that batch finishes, the foreground retains only its unused balance.
+tool_first_content indicates an idle timeout.
 tool_renewals, tool_idle_ms, tool_after_compact_ms, tool_extension_ms
 and tool_total_budget_ms describe the timing without exposing event text.
 Visible content releases both guards. Client cancellation remains immediate.
@@ -544,3 +545,43 @@ exercise the retry limits and unsafe outcomes. [Long branch tests](../../integra
 cover a host restart and consecutive switches after compaction.
 [Tool tests](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
 check that a result stays spent after a quota rejection.
+
+## Pi tool discovery and long history recovery in 0.1.54
+
+After a scoped tool_search call, the [backend](../../integrations/cindy-remote/src/backend.js)
+can match a strictly larger tool catalog. The [checkpoint store](../../integrations/cindy-remote/src/compact-checkpoints.js)
+keeps ordered digests of the original definitions in a separate encrypted
+index. It is scoped to the original session, peer, model, window, thinking,
+instructions, prefix and call. Entries expire after two hours and the disk
+pool retains at most 64 catalogs after pruning. A missing index, changed
+definition or removed tool provides no alternative match. The original
+call fingerprint and single-use receipt still authorize delivery. A later
+call uses the current catalog. Added schemas count toward projected input.
+Only the number of additions appears in tool_catalog_added.
+
+The [request clock](../../integrations/cindy-remote/src/turn-deadline.js)
+separates one private batch from foreground tool time. Acknowledged parts
+retain the 150-second idle and 360-second individual limits. At the start
+and after each validated checkpoint, the batch allows the larger of one
+full part or the remaining count times the greater of 150 seconds and
+1.5 times the slowest completed part. Setup adds 30 seconds by default.
+The whole batch ends within 20 minutes of its start. A split updates the
+remaining count. Polls and retries cannot replenish this budget. Diagnostics
+expose summary_batch_ms, summary_batch_budget_ms and the summary_batch
+deadline. A private send still needs a verified terminal event.
+
+For an append-only suffix the backend checks exact earlier inputs, looking
+back up to eight trailing user records and also checking the tool-result
+boundary before the suffix. A matching [tool-tip plan](../../integrations/cindy-remote/src/branch-summary.js)
+keeps the original goal, call and result and renders all new instructions
+in order. The original segment scope owns the saved layout and every
+pending claim. Missing or corrupted checkpoints do not authorize a send
+over an unresolved claim. Explicit Pi compaction has its own exact input.
+summary_appended records the suffix length.
+
+Offline coverage is in [tool handoffs](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs),
+[private summaries](../../integrations/cindy-remote/test/long-summary-recovery.test.mjs)
+and [deadline tests](../../integrations/cindy-remote/test/turn-deadline.test.mjs).
+The fixtures exercise a 25-to-33 tool expansion, a 1,079-message branch,
+an active fourth segment past 360 seconds, new instructions after restart,
+and the single-use guard on an interrupted first or fourth send.

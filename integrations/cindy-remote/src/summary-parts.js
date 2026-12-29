@@ -81,9 +81,10 @@ function privateProgress(diagnostics,onSend) {
 // Both Pi's explicit compaction and branch reconstruction have invisible
 // model calls. Reserve at dispatch, not at open, so a verified unsent
 // startup failure remains recoverable.
-export async function privateCheckpoint(run, part, progress, diagnostics, onSend, plan) {
+export async function privateCheckpoint(run, part, progress, diagnostics, onSend, plan, visibleTail=0) {
   const deadline = diagnostics?.deadline
   progress?.guard?.(part)
+  deadline?.startBatch?.(plan.length-part+1-visibleTail)
   const observer = privateProgress(diagnostics,onSend)
   let release, sent = false, timedOut = false
   if (observer) observer.beforeSummarySend = () => {
@@ -99,6 +100,7 @@ export async function privateCheckpoint(run, part, progress, diagnostics, onSend
     plan.refine?.(part,elapsed)
     diagnostics?.mark({summary_completed:part,summary_splits:plan.splits?.length,summary_last_ms:elapsed})
     progress?.save(part,text,plan.splits)
+    deadline?.updateBatch?.(plan.length-part-visibleTail,elapsed)
     return text
   } catch (error) {
     timedOut = sent && (classifyFailure(error).reason === "timeout" || deadline?.signal.aborted)
@@ -128,6 +130,6 @@ export async function* runSummaryParts(plan, request, run, reauthorize, recovery
       yield* run(prompt, randomUUID())
       return
     }
-    previous = await privateCheckpoint(observer=>run(prompt,randomUUID(),observer),i+1,progress,diagnostics,onSend,plan)
+    previous = await privateCheckpoint(observer=>run(prompt,randomUUID(),observer),i+1,progress,diagnostics,onSend,plan,1)
   }
 }

@@ -161,15 +161,27 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         if (recovery && request.toolBoundary) recovery.toolBoundary = true
         const transcript = request.transcript
         if (transcript?.at(-1)?.role === "tool") diagnostics?.mark({tool_result_pending:false})
-        let continuation, fingerprint, followup, resultIndex
+        let continuation, fingerprint, followup, resultIndex, claimTools = request.tools
+        const sessionFor = tools => request.sessionKey && transcriptKey([request.sessionKey, keyOf(row),
+          route.legacyId, selected.contextWindowBudget, thinking, request.instructions, tools])
         if (transcript && recovery && route.agentKind === "pi" && (!recovery.groupSwitchToken || recovery.quotaSwitch)) {
-          const scope = [keyOf(row), route.legacyId, thinking, request.instructions, request.tools, request.sessionKey]
+          const scope = tools => [keyOf(row), route.legacyId, thinking, request.instructions, tools, request.sessionKey]
+          const searchKey = (prefix, call, text) => continuationKey(
+            ["pi-search-v1",sessionFor(null),quotaScope],prefix,call,text)
           resultIndex = transcript.length - 1
           while (resultIndex > 0 && transcript[resultIndex].role === "user") resultIndex--
           const assistant = transcript[resultIndex-1], result = transcript[resultIndex]
           const call = assistant?.tool_calls?.[0]
           if (!recovery.groupSwitchToken && !recovery.retryOpen && result.role === "tool" && assistant?.tool_calls?.length === 1 && call.id === result.tool_call_id) {
-            const digest = continuationKey(scope, transcriptKey(transcript.slice(0, resultIndex-1)), call, assistant.text)
+            const prefix = transcriptKey(transcript.slice(0, resultIndex-1))
+            if (request.sessionKey && call.name==="tool_search") {
+              const original = checkpoints.searchTools(searchKey(prefix,call,assistant.text),request.tools,false,diagnostics)
+              if (original) {
+                claimTools = original
+                diagnostics?.mark({tool_catalog_added:request.tools.length-original.length})
+              }
+            }
+            const digest = continuationKey(scope(claimTools), prefix, call, assistant.text)
             if (resultIndex === transcript.length - 1) fingerprint = digest
             else followup = digest
           }
@@ -203,11 +215,15 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             park(call, text, pending) {
               if (signal?.aborted) return false
               const hold = /^(bash|batch|codemode)$/i.test(call.name) ? holdFor(keyOf(row)) : undefined
-              const digest = continuationKey(scope, transcriptKey(transcript), call, text)
+              const prefix = transcriptKey(transcript)
+              const digest = continuationKey(scope(request.tools), prefix, call, text)
               const saved = { ...pending, branchRef:request.branchRef, context: remoteContext(request.remoteContext),
                 baseTokens:request.remoteContext.tokens ?? request.remoteContext.estimated_tokens, release:connection.close }
               retained = parked.park(call.id, digest, saved, releaseParked(connection, pending.runId),
                 hold, hold && diagnostics?.handoffEnd)
+              if (retained && key && call.name==="tool_search") {
+                checkpoints.searchTools(searchKey(prefix,call,text),request.tools,true,diagnostics)
+              }
               if (retained && key && pending.nativeId) saved.pressure = toolPressure(request, selected.context, pending)
               // A lone initial goal leaves no older exchange to compact. Keep
               // its low anchor in memory for a later consecutive call.
@@ -221,24 +237,27 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             }
           }
         }
-        const key = request.sessionKey && continuation && transcriptKey([request.sessionKey, keyOf(row),
-          route.legacyId, selected.contextWindowBudget, thinking, request.instructions, request.tools])
+        // Claim exactly the original tool receipt once. New calls and completed
+        // history belong to the expanded catalog, never the old one.
+        const key = continuation && sessionFor(request.tools)
+        const claimKey = claimTools === request.tools ? key : sessionFor(claimTools)
+        const addedTools = claimTools !== request.tools ? request.tools.filter(t=>!claimTools.includes(t)) : undefined
         diagnostics?.mark({ session_scoped: !!key })
         // A native binding is single-use. An open retry must keep its own
         // binding and must never claim a newer history or parked tool.
         if (recovery?.retryOpen && request.retryBinding && request.retryBinding.key !== key) throw diagnosticError("authorization_revoked")
         const live = continuation?.state
-        if (key && live && !live.checkpoint) checkpoints.spendTool(key,fingerprint,diagnostics)
+        if (key && live && !live.checkpoint) checkpoints.spendTool(claimKey,fingerprint,diagnostics)
         // Plan before relinquishing a viable live tool. The exact tail may
         // be too large or there may be no earlier history to summarize.
-        let projection = live?.pressure && await planToolPressure(request, selected.context, live.pressure, diagnostics)
+        let projection = live?.pressure && await planToolPressure(request, selected.context, live.pressure, diagnostics, addedTools)
         let pressurePlan = live?.checkpoint && projection?.plan
         let binding, pressureClaim, timedOutBranch
         if (recovery?.retryOpen) binding = request.retryBinding?.binding
         else if (live && !pressurePlan) {
           // After publishing a shadow, the live host and its replacement
           // must compete for the same claim before either can continue.
-          if (live.checkpoint && !checkpoints.takeTool(key, fingerprint, diagnostics, live.runId)) {
+          if (live.checkpoint && !checkpoints.takeTool(claimKey, fingerprint, diagnostics, live.runId)) {
             recovery.resumed = true
             throw diagnosticError("session_closed")
           }
@@ -247,7 +266,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           // look only immediately before the trailing user messages.
           const suffixStart = userSuffixStart(transcript)
           const batch = transcript.length-suffixStart > 1 && ["assistant","tool"].includes(transcript[suffixStart-1]?.role)
-          let checkpoint = fingerprint ? checkpoints.takeTool(key, fingerprint, diagnostics) :
+          let checkpoint = fingerprint ? checkpoints.takeTool(claimKey, fingerprint, diagnostics) :
             checkpoints.take(key, () => transcript.at(-1).role === "user" && transcriptKey(transcript.slice(0,batch ? suffixStart : -1)), diagnostics)
           if (live && checkpoint?.runId !== live.runId) {
             recovery.resumed = true
@@ -260,7 +279,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             checkpoint = undefined
           }
           if (!checkpoint && followup && !timedOutBranch) {
-            checkpoint = checkpoints.takeFollowup(key, followup, diagnostics)
+            checkpoint = checkpoints.takeFollowup(claimKey, followup, diagnostics)
             diagnostics?.mark({followup_checkpoint_hit:!!checkpoint})
           }
           if (checkpoint?.runId && (fingerprint || followup)) {
@@ -275,7 +294,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               diagnostics?.mark({followup_messages:transcript.length-resultIndex-1})
             }
             if (!live && fingerprint && !checkpoint.pending.length && checkpoint.pressure) {
-              projection = await planToolPressure(request, selected.context, checkpoint.pressure, diagnostics)
+              projection = await planToolPressure(request, selected.context, checkpoint.pressure, diagnostics, addedTools)
               pressurePlan = projection?.plan
             }
             const result = await untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,
@@ -373,14 +392,38 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         const progressFor = plan => {
           const scope = request.summarySession ?? request.sessionKey
           if (!scope) return
-          const digest = transcriptKey([scope,keyOf(row),route.legacyId,route.model,selected.context,
-            selected.contextWindowBudget,thinking,request.instructions,request.tools,request.piSummary,
-            plan.length,request.piSummary ? request.prompt : transcript])
-          const progress = checkpoints.segments(digest, maxSegments - Number(!!request.piSummary), diagnostics)
+          const identity = [scope,keyOf(row),route.legacyId,route.model,selected.context,
+            selected.contextWindowBudget,thinking,request.instructions,request.tools,request.piSummary]
+          const lookup = (layout,rows) => {
+            const digest = transcriptKey([...identity,layout.length,rows])
+            const progress = checkpoints.segments(digest,maxSegments-Number(!!request.piSummary),diagnostics)
+            return {...progress,scope:digest,layout}
+          }
+          let progress = lookup(plan,request.piSummary ? request.prompt : transcript)
+          if (!request.piSummary && !progress.completed && transcript.at(-1).role==="user") {
+            // Only append-only notifications can bridge two requests. Check
+            // the exact former input including its goal, calls and results.
+            // Never bypass an unresolved first send by using a new suffix.
+            progress.guard(1)
+            const first = userSuffixStart(transcript)
+            const ends = new Set()
+            for (let n=transcript.length-1; n>first && ends.size<maxSegments; n--) ends.add(n)
+            if (plan.withToolTip) ends.add(first)
+            for (const n of ends) {
+              const layout = n===first ? plan.withToolTip() : plan
+              if (!layout) continue
+              const prior = lookup(layout,transcript.slice(0,n))
+              if (!prior.completed) { prior.guard(1); continue }
+              progress = prior
+              diagnostics?.mark({summary_appended:transcript.length-n})
+              break
+            }
+          }
+          plan = progress.layout
           plan.restore(progress.splits)
           if (progress.completed > plan.length-Number(!!request.piSummary)) throw diagnosticError("protocol_invalid")
           diagnostics?.mark({summary_splits:plan.splits.length})
-          return {...progress,scope:digest}
+          return progress
         }
         const rebuild = async () => {
           if (recovery?.quotaSwitch || timedOutBranch || (binding?.cancelled && request.branchRef)) {
@@ -403,7 +446,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               prompt, instructions, tools:[], signal, diagnostics:observer, caps, openGate, applicationId:"magpie-cindy-remote",
               recovery:attempt,
             }),refreshSegment)
-          const plan = request.branchPlan, progress = progressFor(plan)
+          const progress = progressFor(request.branchPlan)
+          const plan = progress?.layout ?? request.branchPlan
           const result = await compactBranch(plan,summarize,reauthorize,recovery,signal,diagnostics,progress)
           // The ready prompt lives only for this HTTP request. Persist a
           // reference to the sealed checkpoint, never a second copy of text.

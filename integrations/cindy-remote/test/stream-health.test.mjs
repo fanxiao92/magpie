@@ -105,9 +105,11 @@ test("private summary recovery reports bounded outcomes once per ID without clie
     row(4,{summary_splits:1,branch_summary_sends:2,event:"complete",summary_last_ms:88000}),
     row(5,{history_resumed:true,followup_messages:4,event:"complete"}),
     row(6,{started_at_ms:101000,summary_duplicate:true}),
+    row(7,{deadline_kind:"summary_batch",summary_batch_budget_ms:1200000}),
+    row(8,{summary_appended:2,segments_reused:3,event:"complete"}),
   ]
   const report=await streamHealth([],batch.concat(batch),100000,101000)
-  assert.deepEqual(report.summary_recovery,{sends:7,reused:3,idle_timeouts:1,total_timeouts:1,
+  assert.deepEqual(report.summary_recovery,{sends:7,reused:6,idle_timeouts:1,total_timeouts:1,batch_timeouts:1,appended_reuses:1,
     duplicates_blocked:1,unconfirmed_close:1,adapted_requests:1,batched_resumes:1,max_wait_ms:360000})
   assert.doesNotMatch(JSON.stringify(report),/private|cr_/)
 })

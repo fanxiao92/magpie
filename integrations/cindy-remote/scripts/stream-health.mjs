@@ -137,10 +137,12 @@ export async function streamHealth(usage, diagnostics, from, to) {
           superseded:d.superseded_run_released === true})
       }
       if (["complete","failure"].includes(d.event) && (d.branch_summary_sends || d.summary_hidden_sends ||
-          d.summary_duplicate || d.segments_reused || (d.history_resumed && d.followup_messages > 1))) {
+          d.summary_batch_budget_ms || d.summary_duplicate || d.segments_reused || (d.history_resumed && d.followup_messages > 1))) {
         summaries.set(d.diagnostic_id,{
           sends:metric(d.branch_summary_sends)+metric(d.summary_hidden_sends),reused:metric(d.segments_reused),
           idle_timeouts:Number(d.deadline_kind==="summary_idle"),total_timeouts:Number(d.deadline_kind==="summary_total"),
+          batch_timeouts:Number(d.deadline_kind==="summary_batch"),
+          appended_reuses:Number(metric(d.summary_appended)>0 && metric(d.segments_reused)>0),
           duplicates_blocked:Number(d.summary_duplicate===true),
           unconfirmed_close:Number(["unknown","live"].includes(d.summary_run_state)),
           adapted_requests:Number(metric(d.summary_splits)>0),

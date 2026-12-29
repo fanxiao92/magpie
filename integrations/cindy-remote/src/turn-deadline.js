@@ -10,9 +10,11 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   budgets.tool_total ??= 360_000
   budgets.summary_idle ??= budgets.first_content
   budgets.summary_total ??= 360_000
+  budgets.summary_batch_total ??= 1_200_000
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
   let startup, opening, tool, phase, summary, toolCap = Infinity
+  let batch
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -39,12 +41,44 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
     firstDue = Math.min(firstDue,toolCap)
-    due = Math.min(end, firstDue)
-    kind = due !== firstDue ? name : due !== Infinity && due === toolCap ? "tool_total"
+    const batchDue = batch?.active ? batch.due : Infinity
+    due = Math.min(end, firstDue, batchDue)
+    kind = due !== Infinity && due === batchDue ? "summary_batch"
+      : due !== firstDue ? name : due !== Infinity && due === toolCap ? "tool_total"
       : summary ? (firstDue === summary.cap ? "summary_total" : "summary_idle")
       : tool ? "tool_first_content" : "first_content"
-    budget = kind === "tool_first_content" ? budgets.tool_first_content : budgets[kind]
+    budget = kind === "summary_batch" ? batch.due-batch.at : budgets[kind]
     schedule()
+  }
+  // Only the selected, bounded segment plan can pause the foreground
+  // clock. Never mint a new tool budget on a retry or on a progress event.
+  function startBatch(remaining) {
+    check()
+    signal.throwIfAborted()
+    if (batch || tool || stopped || firstDue === Infinity || !remaining) return
+    const at = now()
+    batch = {at,active:true,toolRemaining:toolCap-at,peak:0}
+    toolCap = Infinity
+    updateBatch(remaining)
+  }
+  function updateBatch(remaining, elapsed = 0) {
+    if (!batch?.active) return
+    check()
+    signal.throwIfAborted()
+    const at = now()
+    batch.peak = Math.max(batch.peak, elapsed)
+    if (remaining > 0) {
+      // Reserve one complete part and allow for setup and slow past parts.
+      // Only a validated checkpoint can re-estimate the unsent tail.
+      const perPart = Math.max(budgets.summary_idle, Math.ceil(batch.peak*1.5))
+      const estimate = Math.max(budgets.summary_total, remaining*perPart) + budgets.model_lookup
+      batch.due = Math.min(batch.at+budgets.summary_batch_total, at+estimate)
+    } else {
+      batch.active = false
+      batch.end = at
+      toolCap = at + batch.toolRemaining
+    }
+    stage(phase)
   }
   // A hidden run has no visible first byte. Start its own bounded wait
   // only after send acknowledgement. Polls and retries never renew it.
@@ -67,16 +101,18 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     stage("waiting_completion")
   }
   function summaryMetrics() {
-    if (!summary) return
+    const timing = batch && {summary_batch_budget_ms:Math.round(batch.due-batch.at),
+      summary_batch_ms:Math.round((batch.end ?? summary?.end ?? now())-batch.at)}
+    if (!summary) return timing
     const at = summary.end ?? now()
-    return {summary_idle_budget_ms:budgets.summary_idle,summary_total_budget_ms:budgets.summary_total,
+    return {...timing,summary_idle_budget_ms:budgets.summary_idle,summary_total_budget_ms:budgets.summary_total,
       summary_wait_ms:Math.round(at-summary.at),summary_idle_ms:Math.round(at-summary.last),
       summary_progress_events:summary.text+summary.thinking,summary_text_events:summary.text}
   }
-  // Bind the limit to HTTP admission, before authorization, segmentation
-  // and any reconnect. A private checkpoint cannot buy another six minutes.
+  // Setup, authorization and retries spend the original foreground budget.
+  // Only time in an explicit private summary batch is charged separately.
   function toolRequest() {
-    if (toolCap !== Infinity || stopped || firstDue === Infinity || signal.aborted) return
+    if (batch?.active || toolCap !== Infinity || stopped || firstDue === Infinity || signal.aborted) return
     check()
     if (signal.aborted) return
     toolCap = start + budgets.tool_total
@@ -179,9 +215,9 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     check()
     if (stopped || signal.aborted || kind !== "opening" || due >= firstDue) return
     const end = due
-    due = firstDue
-    kind = "first_content"
-    budget = budgets.first_content
+    due = batch?.active ? Math.min(firstDue,batch.due) : firstDue
+    kind = batch?.active && due === batch.due ? "summary_batch" : "first_content"
+    budget = kind === "summary_batch" ? batch.due-batch.at : budgets.first_content
     schedule()
     return opening = watch(parent,end,"Pi open timed out",()=>{ opening = undefined })
   }
@@ -232,7 +268,7 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
-    toolRequest, toolReply, observeTool, probeTool, toolProbeCurrent, toolMetrics, startSummary, summaryProgress, summaryMetrics,
+    toolRequest, toolReply, observeTool, probeTool, toolProbeCurrent, toolMetrics, startBatch, updateBatch, startSummary, summaryProgress, summaryMetrics,
     signal, stage, finish, watchStartup, watchOpening, failOpening, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {

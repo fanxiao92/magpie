@@ -36,7 +36,7 @@ function directoryKey(directory) {
 
 export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   const memory = new Map(), pending = new Map(), receipts = new Map()
-  const parts = new Map(), attempts = new Map()
+  const parts = new Map(), attempts = new Map(), catalogs = new Map()
   let secret, nextPrune = 0, writes = 0, generation = 0
   const key = () => secret ??= directoryKey(directory)
   const nameOf = (scope,tool) => tool
@@ -50,9 +50,9 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   function prune(clear=false) {
     if (!directory) return
     // A flood of finished sessions cannot evict an outstanding tool.
-    const groups = {complete:[], pending:[], receipts:[], parts:[]}
+    const groups = {complete:[], pending:[], receipts:[], parts:[], catalogs:[]}
     for (const name of readdirSync(directory)) {
-      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.part\.bin|\.used|\.lock|\.inflight)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
+      if (!/^(?:[a-f0-9]{64}(?:\.bin|\.tool\.bin|\.part\.bin|\.catalog\.bin|\.used|\.lock|\.inflight)|[a-f0-9-]{36}\.tmp)$/.test(name)) continue
       const file = join(directory,name)
       let modified
       try { modified = statSync(file).mtimeMs } catch { continue }
@@ -61,7 +61,7 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       const ageLimit = name.endsWith(".lock") ? Math.min(ttl,60_000) : ttl
       if (clear || now()-modified > ageLimit) discard(file)
       else if (!name.endsWith(".tmp") && !name.endsWith(".lock") && !name.endsWith(".inflight")) {
-        const group = name.endsWith(".part.bin") ? groups.parts : name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
+        const group = name.endsWith(".catalog.bin") ? groups.catalogs : name.endsWith(".part.bin") ? groups.parts : name.endsWith(".used") ? groups.receipts : name.endsWith(".tool.bin") ? groups.pending : groups.complete
         group.push({file,modified})
       }
     }
@@ -299,9 +299,43 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     }
   }
 
-  function clearMemory() { generation++; parts.clear(); attempts.clear(); memory.clear(); pending.clear(); receipts.clear() }
+  // A search result can cause Pi to add tools before it returns that result.
+  // Reconstruct the parked catalog from the new definitions. The encrypted
+  // index grants no permission and cannot substitute for a live/claimed run.
+  function searchTools(scope, tools, save, diagnostics) {
+    if (!tools?.length || !tools.some(t=>t.name==="tool_search")) return
+    const name = scope+".catalog.bin"
+    let temp
+    try {
+      if (save) {
+        const record = {hashes:tools.map(transcriptKey),expires:now()+ttl}
+        if (!directory) return remember(catalogs,name,record)
+        if (record.hashes.length>512) return
+        mkdirSync(directory,{recursive:true,mode:0o700})
+        temp = join(directory,randomUUID()+".tmp")
+        writeFileSync(temp,seal(name,record),{flag:"wx",mode:0o600})
+        renameSync(temp,join(directory,name))
+        maintain(diagnostics)
+        return
+      }
+      let record = catalogs.get(name)
+      if (directory) {
+        const path = join(directory,name)
+        if (statSync(path).size>65536) throw Error("Invalid catalog")
+        record = unseal(name,readFileSync(path))
+      }
+      if (!record || record.expires<=now() || !record.hashes.length || tools.length<=record.hashes.length) return
+      const current = new Map(tools.map(t=>[transcriptKey(t),t]))
+      const original = record.hashes.map(hash=>current.get(hash))
+      if (original.every(Boolean)) return original
+    } catch (error) {
+      if (error.code!=="ENOENT") diagnostics?.mark({checkpoint_error:true})
+    } finally { if (temp) discard(temp) }
+  }
+
+  function clearMemory() { generation++; catalogs.clear(); parts.clear(); attempts.clear(); memory.clear(); pending.clear(); receipts.clear() }
   return {
-    segments,
+    segments, searchTools,
     save(scope,digest,native,diagnostics) {
       // A measured handoff can cross the limit when its result arrives,
       // even before the first native compaction. Completed handles still

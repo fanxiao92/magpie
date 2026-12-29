@@ -65,7 +65,12 @@ async function host(t,directory,mode) {
       const event=(type,data)=>({t:"event",event:{type,data}})
       const result={t:"result",callId:op.callId,ok:true}
       const done=event("done",{result:n ? "private-summary-"+n : "finished"})
-      if (n===4 && mode==="stall") {
+      if (n===1 && mode==="first-stall") {
+        run.push([151000,[result,done]])
+      } else if (n && mode==="tool-clock") {
+        const wait=[0,80000,105000,96000,120000][n] ?? 85000
+        run.push([wait-1000,[result,event("text",{text:"private-"})]],[1000,[done]])
+      } else if (n===4 && mode==="stall") {
         run.push([90000,[result,event("thinking",{stage:"delta",text:"private-thought"})]],
           [150000,[{t:"state",state:{turnRunning:true}}]])
       } else if (n===4 && mode==="generating") {
@@ -218,4 +223,98 @@ test("a reused branch needs a complete scoped checkpoint and a tail that fits",a
   assert.equal(await restoreBranch(request,store,20),undefined)
   transcript[0].text="edited"
   assert.equal(await restoreBranch(request,store,8192),undefined)
+})
+
+function toolBranch() {
+  const messages=Array.from({length:1076},(_,i)=>({
+    role:i%2 ? "assistant" : "user",content:"private-row-"+i+" abc".repeat(675)
+  }))
+  messages.push({role:"user",content:"keep this objective"},
+    {role:"assistant",content:null,tool_calls:[{id:"last-call",type:"function",
+      function:{name:"tool_search",arguments:"{}"}}]},
+    {role:"tool",tool_call_id:"last-call",content:"last search result"})
+  const tools=Array.from({length:33},(_,i)=>({type:"function",function:{name:i ? "extra_"+i : "tool_search"}}))
+  const body={messages,tools,stream:true,reasoning_effort:"xhigh"}
+  assert.equal(messages.length,1079)
+  return body
+}
+
+test("1079-message tool rebuild completes five active parts past the old six-minute cutoff",{timeout:90000},async t=>{
+  const f=await host(t,storage(t),"tool-clock")
+  const reply=await f.ask(toolBranch())
+  assert.equal(reply.status,200,reply.output.slice(-200))
+  assert.deepEqual(f.sends.map(s=>s.n),[1,2,3,4,5,0])
+  assert.equal(reply.end.summary_completed,5)
+  assert.equal(reply.end.summary_splits,1)
+  assert.equal(reply.end.summary_batch_ms,486000)
+  assert.equal(reply.end.model_send_attempts,1)
+  assert.match(f.sends.at(-1).prompt,/keep this objective[\s\S]*last search result/)
+})
+
+test("a new instruction restores the exact tool tip and split layout across hosts",{timeout:90000},async t=>{
+  const directory=storage(t), body=toolBranch()
+  const a=await host(t,directory,"interrupt")
+  const first=await a.ask(body)
+  assert.equal(first.end.summary_completed,1)
+  assert.equal(first.end.summary_splits,1)
+  a.close()
+  body.messages.push({role:"user",content:"first addition"},{role:"user",content:"second addition"})
+  const b=await host(t,directory,"resume")
+  const r=await b.ask(body)
+  assert.equal(r.status,200)
+  assert.equal(r.end.segments_reused,1)
+  assert.equal(r.end.summary_appended,2)
+  assert.equal(b.sends[0].n,2)
+  const final=b.sends.at(-1).prompt
+  for (const text of ["keep this objective","last search result","first addition","second addition"]) {
+    assert.equal(final.split(text).length,2)
+  }
+  assert.match(final,/first addition[\s\S]*second addition/)
+  const rows=[...a.sends,...b.sends].flatMap(x=>x.prompt.match(/private-row-\d+/g)??[])
+  assert.deepEqual(rows,Array.from({length:1076},(_,i)=>"private-row-"+i))
+})
+
+test("added user notifications cannot replay a paid fourth summary on a replacement host",{timeout:90000},async t=>{
+  const directory=storage(t),body=branch(),a=await host(t,directory,"stall")
+  assert.equal((await a.ask(body)).status,422)
+  a.close()
+  body.messages.push({role:"user",content:"another message"})
+  const b=await host(t,directory,"resume"), reply=await b.ask(body)
+  assert.equal(reply.status,422)
+  assert.equal(reply.end.segments_reused,3)
+  assert.equal(reply.end.summary_duplicate,true)
+  assert.equal(reply.end.summary_appended,1)
+  assert.match(reply.output,/其他会话可正常使用/)
+  assert.match(reply.output,/compact/)
+  assert.equal(b.opens.length,0)
+  assert.equal(b.sends.length,0)
+})
+
+test("even the first inflight part is guarded when the tool tip grows a user suffix",{timeout:90000},async t=>{
+  const directory=storage(t),body=toolBranch()
+  const a=await host(t,directory,"first-stall")
+  const first=await a.ask(body)
+  assert.equal(first.status,422)
+  assert.deepEqual(a.sends.map(s=>s.n),[1])
+  a.close()
+  body.messages.push({role:"user",content:"next instruction"})
+  const b=await host(t,directory,"resume")
+  const r=await b.ask(body)
+  assert.equal(r.status,422)
+  assert.equal(r.end.summary_duplicate,true)
+  assert.equal(b.opens.length,0)
+})
+
+test("changing the prior tool result isolates even a matching earlier summary",{timeout:90000},async t=>{
+  const directory=storage(t),body=toolBranch(),a=await host(t,directory,"interrupt")
+  assert.equal((await a.ask(body)).end.summary_completed,1)
+  a.close()
+  body.messages.at(-1).content+=" edited"
+  body.messages.push({role:"user",content:"continue the corrected branch"})
+  const b=await host(t,directory,"resume")
+  const r=await b.ask(body)
+  assert.equal(r.status,200)
+  assert.equal(r.end.segments_reused,undefined)
+  assert.equal(b.sends[0].n,1)
+  assert.match(b.sends.at(-1).prompt,/last search result edited/)
 })

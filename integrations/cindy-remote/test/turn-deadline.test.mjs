@@ -376,3 +376,80 @@ test("binding a tool cap never restarts an existing authorization deadline",()=>
     assert.equal(d.expired.deadline_kind,"authorization")
   } finally { d.finish() }
 })
+
+test("an active fourth summary crosses 360s without buying another foreground budget",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{},()=>now)
+  try {
+    d.toolRequest()
+    now=5000
+    d.startBatch(4)
+    for(const [i,at] of [75000,169667,296207,421000,530000].entries()) {
+      d.stage("waiting_completion")
+      if (i===3) now=299204
+      d.startSummary()
+      if (i===3) {
+        now=359960
+        d.summaryProgress("text")
+        now=360001
+        d.check()
+        assert.equal(d.summaryMetrics().summary_idle_ms,41)
+      }
+      now=at
+      d.updateBatch(4-i,d.checkpoint())
+    }
+    assert.equal(d.summaryMetrics().summary_batch_ms,525000)
+    d.toolReply()
+    for(const at of [650000,770000,884999]) {
+      now=at
+      d.observeTool(running)
+      d.observeTool(thinking)
+      d.check()
+    }
+    now=885000
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_kind,"tool_total")
+  } finally { d.finish() }
+})
+
+test("adaptive batch grows only on verified checkpoints and stays capped during text",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{summary_batch_total:800000},()=>now)
+  try {
+    d.toolRequest()
+    d.startBatch(2)
+    d.startSummary()
+    const before=d.summaryMetrics().summary_batch_budget_ms
+    now=120000
+    d.summaryProgress("text")
+    assert.equal(d.summaryMetrics().summary_batch_budget_ms,before)
+    d.updateBatch(4,d.checkpoint())
+    assert.equal(d.summaryMetrics().summary_batch_budget_ms,800000)
+    for (let i=3;i>0;i--) {
+      d.startSummary()
+      now+=110000; d.summaryProgress("text")
+      now+=85000; d.updateBatch(i,d.checkpoint())
+    }
+    d.startSummary()
+    now=799999;d.summaryProgress("thinking")
+    d.startBatch(8)
+    now++
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_kind,"summary_batch")
+  } finally {d.finish()}
+})
+
+test("a private batch still expires on silence and cannot revive an expired foreground",()=>{
+  for(const inside of [true,false]){
+    let now=0
+    const d=turnDeadline(undefined,{},()=>now)
+    try {
+      d.stage("waiting_completion")
+      d.toolRequest()
+      if (inside) {d.startBatch(6);d.startSummary()}
+      now=150001
+      assert.throws(()=>d.startBatch(6),{name:"TimeoutError"})
+      assert.equal(d.expired.deadline_kind,inside?"summary_idle":"first_content")
+    } finally {d.finish()}
+  }
+})

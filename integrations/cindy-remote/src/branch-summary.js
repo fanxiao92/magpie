@@ -39,7 +39,7 @@ export async function restoreBranch(request,checkpoints,limit) {
 
 // Only a scoped text branch is eligible. Keep each tool exchange together,
 // and retain the last completed exchange and every trailing user turn verbatim.
-export function planBranch(request, limit, count) {
+export function planBranch(request, limit, count, toolTip=false) {
   const rows = request.transcript
   if (!request.sessionKey || request.piSummary || request.imageTokens || !rows || limit < 8192) return
   let end = rows.length - 1
@@ -57,7 +57,7 @@ export function planBranch(request, limit, count) {
   const tail = rows.slice(last)
   // When a result itself is the tip, keep its last user instruction too.
   let goal = -1
-  if (end === rows.length - 1) {
+  if (toolTip || end === rows.length - 1) {
     goal = rows.slice(0,last).findLastIndex(row => row.role === "user")
     if (goal < 0) return
     tail.unshift(rows[goal])
@@ -88,6 +88,10 @@ export function planBranch(request, limit, count) {
   if (!segment.length) return
   parts.push(segment)
   return segmentPlan(parts,budget,{
+    // Appending notifications after a tool must preserve the original
+    // grouping (including the goal) while rendering the new tail in full.
+    withToolTip: !toolTip && rows[end].role==="tool" && end<rows.length-1
+      ? () => planBranch(request,limit,count,true) : undefined,
     // A tool-tip plan moves its last goal outside the prefix.
     cut:last, goal:goal < 0 ? undefined : goal,
     prepare(i, previous) {

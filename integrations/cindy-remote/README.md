@@ -371,13 +371,13 @@ before normal concurrency resumes.
 
 ### Pi tool results
 
-An acknowledged result starts a 150-second idle timer. In 0.1.53 the
-first measured native compaction on the foreground turn restarts that
-timer. A nonempty thinking delta on the same recently active turn can
-renew it again. The tool-result request has at most six minutes from
-admission to the first visible output, including startup, retries and
-private summaries. A permission approval, heartbeat or usage check
-cannot renew either budget.
+An acknowledged result starts a 150-second idle timer. The first measured
+native compaction on the foreground turn restarts the timer. A nonempty
+thinking delta on the same recently active turn can renew it again.
+The six-minute foreground limit covers setup, retries and result delivery.
+An explicit batch of private summaries runs on a separate, bounded clock.
+After the batch, only the unused foreground time remains. Permissions,
+heartbeats and usage checks do not extend either budget.
 
 HTTP 422 tool_reply_incomplete means the tool result was delivered
 but the final outcome is unknown. Check the original task and follow
@@ -406,13 +406,20 @@ It must make progress at least once every 150 seconds. Growing foreground
 text or a nonempty thinking delta counts. A poll, heartbeat or repeated
 snapshot does not. After a slow segment the adapter can divide a large
 unsent segment at a record boundary. Each extra segment is a separate
-model call. The limit remains eight segments.
+model call. The limit remains eight segments. The whole batch is bounded
+by the remaining part count and the slowest completed part, with an
+absolute ceiling of 20 minutes. Only a completed part can change the
+estimate. See summary_batch_ms, summary_batch_budget_ms and the
+summary_batch deadline in diagnostics.
 
 HTTP 422 `summary_incomplete` means a private summary could not be confirmed
 or the same segment is already claimed. Automatic retries are disabled.
-Check the original session before continuing. Use `/compact` when you
-need a shorter branch. The same scoped segment is protected against
-duplicate sends for up to two hours. Completed summaries remain reusable.
+Check the original Pi session. If it is running, wait for that turn to
+finish. If it stopped with this error, check what already ran, use
+`/compact` in the idle branch and send only the outstanding instruction.
+Other sessions remain available. A duplicate send is blocked for up to
+two hours. Completed segments can be reused when only new user messages
+were appended to the same verified branch.
 
 The `summary_recovery` section in `scripts/stream-health.mjs` counts
 hidden sends, reused segments, adaptive requests, stalled and capped waits,
@@ -430,7 +437,19 @@ stalled segment. Summary text and remote run identifiers stay private.
 
 `scripts/stream-health.mjs` 的 `usage_limits` 按逻辑请求统计限额、已恢复会话、换机机会、计划换机、成功恢复、失败和未确认的结果。报告不包含换机凭证或会话内容。
 
-### 0.1.53 工具结果回传与超时恢复
+### 0.1.54 动态工具与分段摘要恢复
+
+同一 Pi 会话中，tool_search 返回后如果只增加了工具，并且原工具的名称、描述、
+参数结构和原调用均匹配，网关会继续使用原有工具回传凭据。新增工具的定义也计入
+上下文预估。若工具被删除、原定义改变或切换分支，网关不会将结果交给旧连接。
+
+分段摘要每段最多 360 秒，连续 150 秒没有有效进展会停止。整批上限按剩余段数和
+已完成段的耗时调整，最长 20 分钟。新增消息可以沿用原分支已确认的摘要。
+同一段已经发出但未确认时，仍会阻止重复发送。收到 422 后，其他会话可以正常使用。
+原分支仍在工作时请等待。本轮已报错停止时，先核对工具执行结果，在空闲分支执行
+/compact，完成后再发剩余指令。不要重复执行已完成的工具操作。
+
+### 工具结果回传与超时恢复
 
 Pi 返回单个文本工具结果后，适配器会把结果的本地 token 数加到同一分支最近的远端实测值上。
 连续回传只累计已确认且尚未被新测量覆盖的结果。收到新的用量或压缩边界后重新计算。
@@ -444,9 +463,9 @@ Pi 返回单个文本工具结果后，适配器会把结果的本地 token 数�
 只有明确的压缩事件才会置位 `tool_compacted`。心跳和查询都不会延长等待。
 
 首次确认远端压缩成功后，重新给予 150 秒等待首个可见回复。最近 10 秒有同一回合的运行快照时，
-新的前台思考增量可以续期。整个工具回传请求从网关接收开始计时，最多等待 360 秒，
-包含授权、重连和分段摘要。收到可见输出后解除首字保护。诊断中的 `tool_first_content`
-表示无进展超时，`tool_total` 表示已达到请求总时限。`tool_idle_ms` 和
+新的前台思考增量可以续期。工具回传的前台等待上限为 360 秒，包含授权和重连。
+分段摘要单独计时，结束后继续使用前台剩余时间。收到可见输出后解除首字保护。诊断中的 `tool_first_content`
+表示无进展超时，`tool_total` 表示已达到前台等待上限。`tool_idle_ms` 和
 `tool_after_compact_ms` 分别记录距最后有效进展和压缩完成的时间。
 
 遇到 HTTP 422 `tool_reply_incomplete`，请核对任务进度，再在原分支发送新指令。
