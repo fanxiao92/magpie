@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto"
-import { setTimeout as sleep } from "node:timers/promises"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, providerShareHostPeer } from "./core/cindy-upstream/link.js"
 import { diagnosticError } from "./diagnostics.js"
 import { untilCancelled } from "./recovery.js"
@@ -23,54 +22,28 @@ export function guestTaskId(deviceId, region, shareId, sessionKey) {
   return bytes.subarray(0, 16).toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5")
 }
 
-// Include isolated clients and replacement backends in the same process.
-// Serialize only the relay open RPC. Never queue a later model send here.
-const relays = new Map()
-async function relayOpen(owner, signal, open) {
-  const gate = relays.get(owner) ?? { count: 0, after: 0, tail: Promise.resolve() }
-  if (gate.count >= 8) throw diagnosticError("open_queue_full")
-  relays.set(owner, gate)
-  clearTimeout(gate.idle)
-  gate.count++
-  const result = gate.tail.then(async () => {
-    signal.throwIfAborted()
-    const delay = gate.after - performance.now()
-    if (delay > 0) await sleep(Math.ceil(delay), undefined, { signal })
-    signal.throwIfAborted()
-    gate.after = performance.now() + 2000
-    return open()
-  }).finally(() => {
-    if (!--gate.count) {
-      gate.idle = setTimeout(() => relays.delete(owner), 2100)
-      gate.idle.unref?.()
-    }
-  })
-  gate.tail = result.catch(ignore)
-  return result
-}
-
-// One router per Device Link transport. Runs survive HTTP/tool boundaries,
-// while each upload (which carries no runId) is scoped to its own run.
+// The owner and every executor share one authenticated Agent-Net transport.
+// A run can survive HTTP/tool boundaries but never changes transports.
 export function createGuestRouter({ rpc, ready, now = () => performance.now(), wall = Date.now,
   schedule = setTimeout, clear = clearTimeout }) {
   const runs = new Map(), tasks = new Set(), pending = new Set()
   let closing = false
   const batches = new Map()
   function flush(owner, transport) {
-    const statuses = batches.get(transport ?? owner)
+    const statuses = batches.get(transport)
     if (!statuses) return
-    batches.delete(transport ?? owner)
+    batches.delete(transport)
     void rpc(owner, { op:"direct-status-batch", statuses }, 5000, transport).catch(ignore)
   }
   function enqueueStatus(owner, status, transport) {
-    let list = batches.get(transport ?? owner)
+    let list = batches.get(transport)
     if (list && (list.length >= 32 || list.some(item => item.sessionId === status.sessionId))) {
       flush(owner, transport)
       list = undefined
     }
     if (!list) {
       list = []
-      batches.set(transport ?? owner, list)
+      batches.set(transport, list)
       queueMicrotask(() => flush(owner, transport))
     }
     list.push(status)
@@ -87,11 +60,13 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     return id
   }
   function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport }) {
+    if (ownerTransport?.linked !== true) throw diagnosticError("agent_net_required")
     const task = JSON.stringify([owner, sessionId])
     if (tasks.has(task) || runs.has(runId)) throw diagnosticError("open_queue_full")
     tasks.add(task)
     const life = new AbortController()
-    let grant, peer, transport, caps, ending, renewTimer, deadlineTimer, heartbeat
+    const transport = ownerTransport
+    let grant, peer, caps, ending, renewTimer, deadlineTimer, heartbeat
     let running = false, opened = false, closeSent = false, allocating = false, ended = false
     const elapsed = start => Math.max(now() - start.monotonic, wall() - start.wall)
     const remaining = () => grant ? grant.duration - elapsed(grant) : Infinity
@@ -177,12 +152,9 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       check()
       signal.throwIfAborted()
       const start = { monotonic: now(), wall: wall() }
-      // Only the scoped, authenticated owner socket can request linked execution.
-      const linked = ownerTransport?.linked === true
-      const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId,
-        ...(linked && {linkedShareExecutor:true}),
+      const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId, linkedShareExecutor:true,
         ...(preferred && { preferredExecutorDeviceId: preferred }) })
-      if (result === null) return null
+      if (result === null) throw diagnosticError("agent_net_required")
       if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
       const { deviceId, generation, leaseDurationMs = maxLease } = result
       try {
@@ -190,12 +162,12 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         signal.throwIfAborted()
         if (typeof generation !== "string" || !generationId.test(generation) ||
             !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0 ||
-            (result.linkedShareExecutor !== undefined && typeof result.linkedShareExecutor !== "boolean") ||
-            (result.linkedShareExecutor && !linked)) throw invalid()
+            (result.linkedShareExecutor !== undefined && typeof result.linkedShareExecutor !== "boolean")) throw invalid()
+        if (result.linkedShareExecutor !== true) throw diagnosticError("agent_net_required")
         const target = providerShareHostPeer(shareId, deviceId)
         const duration = Math.min(maxLease, leaseDurationMs)
         if (elapsed(start) >= duration) throw expired()
-        return { ...start, duration, deviceId, generation, target, transport:result.linkedShareExecutor ? ownerTransport : undefined,
+        return { ...start, duration, deviceId, generation, target,
           batch: result.directStatusBatch === true }
       } catch (error) {
         // A cancelled caller may have stopped waiting before the grant arrived.
@@ -219,7 +191,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }
       try {
         check()
-        if (!next || next.target !== peer || next.transport !== transport) throw expired()
+        if (next.target !== peer) throw expired()
         await ready(peer, life.signal, true, transport)
         check()
         arm(next)
@@ -230,50 +202,34 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }
     }
     async function authorize(signal) {
-      let row
-      try { row = await allocate(preferredExecutorDeviceId, signal) }
-      catch (error) { if (!unsupported(error)) throw error; row = null }
-      if (row) {
+      try {
+        const row = await allocate(preferredExecutorDeviceId, signal)
         if (ending || closing) { await release(row); throw stopped() }
         grant = row
         peer = row.target
-        transport = row.transport
         check()
         signal.throwIfAborted()
-        // A slow handshake must not extend even the initial authorization.
+        // The original authorization deadline also covers executor discovery.
         deadlineTimer = timer(() => void finish(expired()), remaining())
-        let legacy = false
-        try {
-          await ready(peer, signal, true, transport)
-          check()
-          signal.throwIfAborted()
-          const raw = await rpc(peer, { op: "caps" }, 20_000, transport)
-          check()
-          signal.throwIfAborted()
-          caps = parseRemoteAgentCaps(raw)
-          if (!caps.agents.some(a => a.kind === agentKind && a.available)) throw diagnosticError("capability_unsupported")
-          if (typeof raw.directGuestExecution !== "boolean") throw invalid()
-          legacy = caps.directGuestExecution !== true
-        } catch (error) {
-          if (!unsupported(error)) throw error
-          legacy = true
-        }
-        if (!legacy) {
-          arm(row)
-          return
-        }
-        clear(deadlineTimer)
-        grant = undefined
-        caps = undefined
-        await release(row)
+        await ready(peer, signal, true, transport)
+        check()
+        signal.throwIfAborted()
+        const raw = await rpc(peer, { op: "caps" }, 20_000, transport)
+        check()
+        signal.throwIfAborted()
+        caps = parseRemoteAgentCaps(raw)
+        if (!caps.agents.some(a => a.kind === agentKind && a.available)) throw diagnosticError("capability_unsupported")
+        if (typeof raw.directGuestExecution !== "boolean") throw invalid()
+        if (!caps.directGuestExecution) throw diagnosticError("agent_net_required")
+        arm(row)
+      } catch (error) {
+        if (unsupported(error)) throw diagnosticError("agent_net_required", error)
+        throw error
       }
-      check()
-      signal.throwIfAborted()
-      peer = owner
-      transport = ownerTransport
     }
     function bind(parent) {
       check()
+      if (!grant || !caps) throw stopped()
       const signal = parent ? AbortSignal.any([parent, life.signal]) : life.signal
       async function invoke(channel, [op], timeout = 30_000) {
         if (channel !== REMOTE_AGENT_CHANNEL || (op.runId && op.runId !== runId) ||
@@ -282,20 +238,17 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (!cleanup) { check(); signal.throwIfAborted() }
         else if (ending) throw stopped()
         if (op.op === "close") closeSent = true
-        const send = () => {
-          if (op.op === "open") opened = true
-          if (op.op === "call" && op.method === "send") report(true)
-          return rpc(peer, op, timeout, transport)
-        }
-        const result = await (!grant && op.op === "open" ? relayOpen(owner, signal, send) : send())
+        if (op.op === "open") opened = true
+        if (op.op === "call" && op.method === "send") report(true)
+        const result = await rpc(peer, op, timeout, transport)
         // A suspended machine can deliver a poll before its overdue timer.
         if (!cleanup) { check(); signal.throwIfAborted() }
         return result
       }
-      return { invoke, signal, caps, report, finish, executorDeviceId:grant?.deviceId, peer, transport,
+      return { invoke, signal, caps, report, finish, executorDeviceId:grant.deviceId, peer, transport,
         reconnect: async () => { check(); await ready(peer, signal, false, transport); check() } }
     }
-    const run = { owner, sessionId, agentKind, model, authorize, bind, finish, life }
+    const run = { owner, ownerTransport, sessionId, agentKind, model, authorize, bind, finish, life }
     runs.set(runId, run)
     return run
   }
@@ -307,7 +260,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       signal?.throwIfAborted()
       if (resume) {
         const run = runs.get(runId)
-        if (!run || run.owner !== owner || run.sessionId !== sessionId || run.agentKind !== agentKind || run.model !== model) throw stopped()
+        if (!run || run.owner !== owner || run.ownerTransport !== options.ownerTransport || run.sessionId !== sessionId || run.agentKind !== agentKind || run.model !== model) throw stopped()
         return run.bind(signal)
       }
       const run = createRun(owner, shareId, options)

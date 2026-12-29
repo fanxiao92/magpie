@@ -7,7 +7,7 @@ import { randomUUID, createHash } from "node:crypto"
 const stages = new Set(["accepted", "validation", "authorization", "catalog_lookup", "share_lookup", "share_connect",
   "context_check", "model_lookup", "capabilities", "open_wait", "opening", "waiting_start", "sending", "waiting_completion", "retry_wait", "poll_resume_wait", "reply_resume_wait", "completed", "unknown"])
 const operations = new Set(["caps", "upload", "open", "poll", "reply", "send", "abort", "close", "provider_catalog", "getContextUsage"])
-const reasons = new Set(["authorization_rejected", "authorization_unavailable", "upstream_unavailable", "open_queue_full", "open_wait_timeout", "context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
+const reasons = new Set(["agent_net_required", "authorization_rejected", "authorization_unavailable", "upstream_unavailable", "open_queue_full", "open_wait_timeout", "context_length_exceeded", "timeout", "connection_lost", "transport_busy", "authentication_failed", "authorization_revoked", "rate_limited",
   "payload_too_large", "capability_unsupported", "model_unavailable", "remote_start_failed", "remote_call_failed",
   "usage_limit", "remote_model_error", "session_missing", "session_closed", "checkpoint_duplicate", "cursor_gap", "protocol_invalid", "event_too_large",
   "summary_incomplete", "missing_completion", "text_prefix_changed", "cancelled", "request_invalid", "unknown"])

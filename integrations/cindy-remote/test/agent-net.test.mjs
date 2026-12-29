@@ -1,3 +1,4 @@
+import { classifyFailure } from "../src/diagnostics.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
@@ -315,14 +316,16 @@ test("linked renewal, heartbeat and release remain on the owner socket with the 
   assert.equal(calls.at(-1).generation,next.generation)
   assert.equal(calls.at(-1).target,peer("owner"))
 })
-test("unlinked executor paths use Device Link only for the assigned peer, never for owner status",async()=>{
-  const route={linked:true}, {router,calls}=scheduled([fakeGrant()])
-  const task=opts()
-  const run=await router.prepare(peer("owner"),share.shareId,{...task,ownerTransport:route})
-  await run.invoke(REMOTE_AGENT_CHANNEL,[{op:"open",runId:task.runId}])
-  await run.finish()
-  assert.ok(calls.every(c=>c.target===peer("owner") ? c.transport===route : !c.transport))
-  assert.equal(calls.filter(c=>c.target===peer("owner") && c.op==="open").length,0)
+test("a missing or false linked executor grant is released before any executor RPC",async()=>{
+  for(const fields of [{},{linkedShareExecutor:false}]){
+    const route={linked:true},row=fakeGrant(fields),{router,calls}=scheduled([row])
+    await assert.rejects(router.prepare(peer("owner"),share.shareId,{...opts(),ownerTransport:route}),
+      error=>classifyFailure(error).reason==="agent_net_required")
+    assert.deepEqual(calls.map(c=>c.op),["allocate","direct-release"])
+    assert.ok(calls.every(c=>c.target===peer("owner") && c.transport===route))
+    assert.equal(calls[1].generation,row.generation)
+    await router.stop()
+  }
 })
 test("a renewal cannot silently switch transport or replay open",async()=>{
   const first=fakeGrant({linkedShareExecutor:true}),next=fakeGrant()

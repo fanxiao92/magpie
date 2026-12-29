@@ -63,7 +63,11 @@ Diagnostics add at most three `poll_retry` and three `poll_resumed` records per 
 
 ## Shared relay ownership for parallel requests
 
-The backend opts into account-scoped connection reuse in the vendored shares adapter. A single Device Link client belongs to one backend account and authorization realm; peer handshakes are single-flight, while each request retains a separate lease and remote run id. Catalog and capability reads share the relay with model runs. Releasing or cancelling one lease never closes a sibling connection. A cancelled lease rejects new work but still permits its own remote abort/close; backend shutdown closes the shared peers/client once. Source share/model authorization remains checked per request and the latest scoped share session supplies reconnect credentials. Legacy isolated callers keep their prior lifecycle.
+The backend reuses scoped Agent-Net connections within an authorized membership.
+Requests share peer handshakes but keep separate leases and run IDs. Revocation
+and model access are checked on each request. Cancellation leaves siblings
+connected and permits cleanup of the cancelled run. Shutdown drains the router
+before closing the sockets.
 
 Two independent clients with the same device identity can supersede each other's peer stream. A metadata-only live probe reproduced a successful first connection timing out once a second opened. Reusing one client passed eight parallel capability queries and preserved the remaining lease after seven closed. Offline shared-connection tests cover concurrent cold starts, cancellation, peer separation, authorization realm changes, shutdown, revoked/paused access and legacy isolated cleanup. This adapter change does not alter Magpie's global error/retry classifier.
 
@@ -594,9 +598,8 @@ and [guest controller](https://github.com/makecindy/cindy/blob/fd153396130991a73
 Use the SDK's `providerShareHostPeer` for both owner and executor. It handles the
 reserved member slot and padding. The provider catalog remains on its discovery
 channel. All task messages use `maker:remote-agent:v1`. [Agent-Net](../../integrations/cindy-remote/src/agent-net.js)
-is the preferred transport for eligible same-realm provider shares. The SDK's
-DeviceLinkClient encodes RPC frames on either transport. Creating this codec
-does not imply a legacy WebSocket connection.
+is required for catalog and task RPCs. The DeviceLinkClient codec can use
+native sessions or frames on the authenticated Agent-Net socket.
 
 1. The device handoff adopts the existing Magpie ID under the current OS user
    on first start. New installations publish one complete identity by atomic
@@ -609,12 +612,11 @@ does not imply a legacy WebSocket connection.
    proposed peer, then checks its capabilities before any upload or open.
    Subsequent tool replies, hold polls, reconnects and closes use the same
    peer. A sealed checkpoint may carry an executor preference, never a grant.
-3. Only a null allocation, an explicit unsupported-operation or old-peer code,
-   or a valid capability reply explicitly disabling guest execution permits
-   relay. The process admits one relay open per owner peer at a time with a
-   two-second minimum interval and at most eight outstanding opens. A failed
-   direct open never triggers a relay retry. `guest_direct` records the route
-   as a boolean without exposing any peer, task or grant ID.
+3. Each allocation and renewal requires `linkedShareExecutor: true` in both
+   directions. Reject a null allocation, an unlinked executor, an unsupported
+   operation or a peer lacking direct guest execution. Release any valid
+   generation received before the rejection. The owner never relays an open.
+   A checkpoint without a known executor cannot be closed by guessing a peer.
 4. Grants expire by both monotonic and wall time, starting before allocation.
    Renewal uses the same task and preferred executor after two thirds of the
    lease or 20 minutes, whichever comes first. A changed target cannot replace
@@ -625,15 +627,17 @@ does not imply a legacy WebSocket connection.
    or network partition can require server-side lease expiry.
 
 [Routing tests](../../integrations/cindy-remote/test/guest-execution.test.mjs)
-cover expiry, late replies, renewal rotation, relay limits and identity races.
+cover expiry, late replies, renewal rotation, missing grants and identity races.
 [Transport tests](../../integrations/cindy-remote/test/shared-connections.test.mjs)
-exercise the Pi chat path with a simulated Device Link peer and verify actual
+exercise the Pi chat path with a simulated scoped peer and verify actual
 operation destinations including uploads and cross-host cleanup.
 
 ### Linked Agent-Net routes
 
-On first association the owner receives the guest public keys over
-`provider-share:agent-net-link:v1`. The answer must match the official Agent-Net
+For a new membership only, a short-lived Device Link socket sends public keys
+over `provider-share:agent-net-link:v1` and closes even on error. The pairing
+client cannot be used for discovery, allocation, execution or recovery.
+The answer must match the official Agent-Net
 origin for the signed-in realm, the host and an account network. A stable
 account signer and independent per-membership transport keys are protected by
 Windows CurrentUser DPAPI under `agent-net-v1`. A cached route skips the legacy
@@ -644,23 +648,16 @@ The existing share list remains authoritative for membership and model access.
 Use the upstream session router on the authorized Agent-Net socket. Negotiate
 native sessions for delegated peers, retaining framed RPC on that socket for
 older hosts. The per-host `catalog_route` event records the first successful
-provider list and changes between `agent_net_session`, `agent_net_frame` and
-`device_link`. It does not count as an execution.
+provider list and changes between `agent_net_session` and `agent_net_frame`.
+These events do not count as task executions.
 
-Only an authenticated scoped owner connection requests `linkedShareExecutor`
-on allocation and renewal. The executor must be visible in the verified
-directory before any RPC. Refresh the directory when the owner has just added
-that executor. Pin the accepted transport to the run through uploads, reconnects
-and tool continuations. If a verified owner socket receives no link-accept within five seconds, discovery
-can use Device Link for the next minute, before any allocation. A ready scoped
-link takes precedence immediately. A denial, cancellation, grant failure or
-timeout on a task RPC never triggers this change. The same allocation, executor
-capability and release checks apply on both transports. An explicitly
-unlinked executor can still use Device
-Link while owner control remains on Agent-Net. Changing transport during renewal
-ends the run and releases the grants. The `guest_agent_net` boolean records the
-execution transport independently of `guest_direct`. An Agent-Net connection
-can itself use a direct path or an Agent-Net relay.
+Before contacting an assigned executor, check the signed directory and refresh
+it if the owner just added that executor. All operations, including reconnects,
+tool continuations, renewals and releases, keep the authorized transport.
+A failed owner handshake propagates to the caller. An unsupported share or
+executor returns `agent_net_required` without automatic replay. The booleans
+`guest_agent_net` and `guest_direct` describe the execution route. Agent-Net
+may use a direct network path or its own relay.
 
 [Offline tests](../../integrations/cindy-remote/test/agent-net.test.mjs) connect
 a guest, group owner and executor with the official socket and prebuilt WASM

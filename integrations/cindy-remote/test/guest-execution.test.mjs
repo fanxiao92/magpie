@@ -8,12 +8,13 @@ import { loadCindyDevice } from "../src/core/cindy-account.js"
 import { providerShareHostPeer, REMOTE_AGENT_CHANNEL as channel } from "../src/core/cindy-upstream/link.js"
 import { createGuestRouter, guestTaskId } from "../src/guest-execution.js"
 import { askCindyShare } from "../src/core/cindy-agent.js"
-import { classifyFailure } from "../src/diagnostics.js"
+import { classifyFailure, createDiagnostics, diagnosticError } from "../src/diagnostics.js"
+import { errorResponse } from "../src/chat.js"
 
 const stamp = () => new Promise(resolve => setImmediate(resolve))
 const caps = {version:1, agents:[{kind:"pi",available:true}], virtualWorkspace:true, localApplication:true,
   directGuestExecution:true, uploadChunkBytes:65536, maxPayloadBytes:67108864, maxRuns:4}
-const grant = (fields = {}) => ({ deviceId:"executor", generation:randomUUID(), leaseDurationMs:90_000, ...fields })
+const grant = (fields = {}) => ({ linkedShareExecutor:true, deviceId:"executor", generation:randomUUID(), leaseDurationMs:90_000, ...fields })
 const options = () => ({ runId:randomUUID(), sessionId:randomUUID(), agentKind:"pi", model:"model" })
 const fail = code => Object.assign(new Error("fixture"), {code})
 function fixture({ allocate = () => grant(), capabilities = () => caps, rpc, ready } = {}) {
@@ -46,7 +47,8 @@ function fixture({ allocate = () => grant(), capabilities = () => caps, rpc, rea
       return rpc ? rpc(peer, op, timeout) : true
     }
   })
-  const prepare = (opts = options()) => router.prepare(owner,shareId,opts)
+  const ownerTransport = {linked:true}
+  const prepare = (opts = options()) => router.prepare(owner,shareId,{ownerTransport,...opts})
   return { prepare, owner, executor, router, timers, calls, links, advance, drift: ms => { drift += ms },
     by: name => calls.filter(c => c.op === name) }
 }
@@ -90,7 +92,7 @@ test("each allocated run pins all operations including unkeyed uploads, reconnec
   assert.notEqual(one.peer,two.peer)
   assert.equal(one.peer,f.executor)
   assert.equal(f.by("allocate").length,2)
-  assert.equal(f.by("allocate")[0].linkedShareExecutor,undefined)
+  assert.equal(f.by("allocate")[0].linkedShareExecutor,true)
   assert.deepEqual(f.by("caps").map(c=>c.peer),[one.peer,two.peer])
   for (const [run, opts] of [[one,a],[two,b]]) {
     const {runId} = opts
@@ -128,7 +130,7 @@ for (const code of ["FORBIDDEN","NOT_CONNECTED","INVOKE_TIMEOUT","REMOTE_AGENT_I
     assert.deepEqual(f.calls.map(c=>c.op),["allocate"])
   })
 }
-for (const result of [undefined, false, {}, { deviceId:"executor",generation:"bad" },grant({leaseDurationMs:0}),grant({linkedShareExecutor:true})]) {
+for (const result of [undefined, false, {}, { deviceId:"executor",generation:"bad" },grant({leaseDurationMs:0}),grant({linkedShareExecutor:"true"})]) {
   test("malformed or unrequested grant fails closed: " + JSON.stringify(result), async () => {
     const f = fixture({allocate:() => result})
     await assert.rejects(f.prepare())
@@ -175,36 +177,23 @@ test("cancellation during caps releases immediately and never resurrects a late 
   assert.equal(f.by("direct-release").length,1)
   assert.equal(f.timers.size,0)
 })
-test("relay fallback is explicit and releases an incompatible executor first",async()=>{
-  for(const config of [{allocate:()=>null},{allocate:()=>{throw fail("UNSUPPORTED_OPERATION")}},
-    {capabilities:()=>({...caps,directGuestExecution:false})}]) {
-    const f=fixture(config), run=await f.prepare()
-    assert.equal(run.peer,f.owner)
-    await run.invoke(channel,[{op:"open"}])
-    if(config.capabilities) assert.deepEqual(f.calls.map(c=>c.op),["allocate","caps","direct-release","open"])
-    await run.finish()
+test("the guest router cannot allocate without an Agent-Net owner",async()=>{
+  for(const ownerTransport of [null,undefined,{linked:false}]) {
+    const f=fixture()
+    await assert.rejects(f.prepare({...options(),ownerTransport}),error=>classifyFailure(error).reason==="agent_net_required")
+    assert.deepEqual(f.calls,[])
   }
 })
-test("member relay opens are serialized and rate limited",async()=>{
-  let peak=0, active=0
-  const starts=[], gate=Promise.withResolvers()
-  const f=fixture({allocate:()=>null,rpc:async (_peer,op)=>{
-    if(op.op!=="open")return
-    peak=Math.max(++active,peak)
-    starts.push(performance.now())
-    if(starts.length===1)await gate.promise
-    active--
-  }})
-  const a=await f.prepare(), b=await f.prepare()
-  const both=Promise.all([a.invoke(channel,[{op:"open"}]),b.invoke(channel,[{op:"open"}])])
-  await stamp()
-  assert.equal(starts.length,1)
-  gate.resolve()
-  await both
-  assert.equal(peak,1)
-  assert.ok(starts[1]-starts[0]>=1950)
-  await f.router.stop()
+test("a null allocation or unsupported peer cannot open on the group host",async()=>{
+  for(const config of [{allocate:()=>null},{allocate:()=>{throw fail("UNSUPPORTED_OPERATION")}},
+    {capabilities:()=>({...caps,directGuestExecution:false})},{capabilities:()=>{throw fail("REMOTE_AGENT_PEER_TOO_OLD")}}]) {
+    const f=fixture(config)
+    await assert.rejects(f.prepare(),error=>classifyFailure(error).reason==="agent_net_required")
+    assert.deepEqual(f.calls.map(c=>c.op),config.capabilities?["allocate","caps","direct-release"]:["allocate"])
+    assert.equal(f.timers.size,0)
+  }
 })
+
 test("renew at two thirds with affinity, update generation and report status transitions and heartbeat",async()=>{
   const first=grant(), next=grant(), rows=[first,next]
   const f=fixture({allocate:()=>rows.shift()}), opts=options(), run=await f.prepare(opts)
@@ -395,4 +384,16 @@ test("a late poll cannot publish a result after sleep past the lease deadline",a
   await assert.rejects(poll,e=>classifyFailure(e).reason==="authorization_revoked")
   await run.finish()
   assert.equal(f.by("direct-release").length,1)
+})
+
+test("Pi receives a non-retryable Agent-Net error with no provider details",async()=>{
+  const diagnostics=createDiagnostics({write(){}})
+  diagnostics.stage("share_connect")
+  const response=errorResponse(diagnosticError("agent_net_required",new Error("private-provider")),true,diagnostics)
+  assert.equal(response.status,422)
+  assert.equal(response.headers.get("x-should-retry"),"false")
+  const {error}=await response.json()
+  assert.equal(error.code,"agent_net_required")
+  assert.equal(error.retryable,false)
+  assert.doesNotMatch(error.message,/private-provider/)
 })

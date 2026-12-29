@@ -5,11 +5,11 @@ import { randomUUID } from "node:crypto"
 import manifest from "../package.json" with {type:"json"}
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
-import { createDiagnostics } from "../src/diagnostics.js"
+import { classifyFailure, createDiagnostics } from "../src/diagnostics.js"
 import { DeviceLinkClient, providerShareHostPeer, REMOTE_AGENT_CHANNEL } from "../src/core/cindy-upstream/link.js"
 
 const account = () => ({ device: { id: "fixture-device", name: "fixture" } })
-const session = () => ({ endpoints: { link: "https://fixture.invalid" }, authorizationScheme: "ProviderShareGuest", getToken: async () => "private-fixture-credential" })
+const session = () => ({ endpoints: { link: "https://fixture.invalid" }, authorizationScheme: "Bearer", getToken: async () => "private-fixture-credential" })
 const share = (suffix = "1") => ({ status: "active", shareId: "11111111-1111-4111-8111-11111111111" + suffix, hostDeviceId: "fixture-host" })
 function fixture(t, { remote, versions, beforeOpen = async () => {}, online = async () => {} } = {}) {
   const original = new Map(), state = new WeakMap()
@@ -36,10 +36,34 @@ function fixture(t, { remote, versions, beforeOpen = async () => {}, online = as
     get closes() { return closes }, get invokes() { return invokes } }
 }
 
-test("eight parallel checkouts share one relay client and one peer handshake", async t => {
+// Use a scoped transport for every normal checkout. The fake SDK methods
+// above measure shared handshakes without using a production link store.
+function makeRoutes(_account,{makeClient}) {
+  let link
+  return {
+    async select() {
+      if(!link) {
+        const client=makeClient({getToken:async()=>"fixture",getWsUrl:()=>"wss://fixture.invalid",
+          createWebSocket:()=>{throw new Error("unexpected network")}})
+        client.start()
+        link={linked:true,client,peers:new Set(),opening:new Map(),authorize:async()=>{}}
+      }
+      return link
+    },
+    close(){
+      if(!link)return
+      link.closed=true
+      for(const peer of link.peers) link.client.closeLink(peer,"user")
+      link.client.stop()
+    }
+  }
+}
+const checkout=(a,s,row,options)=>shares.connectShare(a,s,row,{...options,makeRoutes})
+
+test("eight parallel checkouts share one Agent-Net client and one peer handshake", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections?.(a))
-  const leases = await Promise.all(Array.from({ length: 8 }, () => shares.connectShare(a, s, share(), { shared: true })))
+  const leases = await Promise.all(Array.from({ length: 8 }, () => checkout(a, s, share(), { shared: true })))
   assert.equal(f.starts, 1)
   assert.equal(f.opens, 1)
   assert.ok(leases.every(value => value.client === leases[0].client))
@@ -54,13 +78,13 @@ test("eight parallel checkouts share one relay client and one peer handshake", a
 test("ending one request leaves sibling runs and the next catalog read connected", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = await shares.connectShare(a, s, share(), { shared: true })
-  const second = await shares.connectShare(a, s, share(), { shared: true })
+  const first = await checkout(a, s, share(), { shared: true })
+  const second = await checkout(a, s, share(), { shared: true })
   first.close()
   assert.equal(f.stops, 0)
   assert.deepEqual(await second.invoke("fixture", []), { available: true })
   second.close()
-  const next = await shares.connectShare(a, session(), share(), { shared: true })
+  const next = await checkout(a, session(), share(), { shared: true })
   assert.equal(f.starts, 1)
   assert.equal(f.opens, 1)
   assert.deepEqual(await next.invoke("fixture", []), { available: true })
@@ -72,9 +96,9 @@ test("one cancelled startup cannot stop the handshake awaited by another request
   const gate = new Promise(resolve => { release = resolve })
   const f = fixture(t, { beforeOpen: () => gate }), a = account(), s = session(), ctl = new AbortController()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = shares.connectShare(a, s, share(), { shared: true, signal: ctl.signal })
+  const first = checkout(a, s, share(), { shared: true, signal: ctl.signal })
   const rejection = assert.rejects(first, error => error.name === "AbortError")
-  const second = shares.connectShare(a, s, share(), { shared: true })
+  const second = checkout(a, s, share(), { shared: true })
   ctl.abort(); release()
   await rejection
   const live = await second
@@ -84,11 +108,11 @@ test("one cancelled startup cannot stop the handshake awaited by another request
   live.close()
 })
 
-test("different peers reuse the account relay and backend shutdown closes it once", async t => {
+test("different peers reuse the scoped transport and backend shutdown closes it once", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = await shares.connectShare(a, s, share("1"), { shared: true })
-  const second = await shares.connectShare(a, s, share("2"), { shared: true })
+  const first = await checkout(a, s, share("1"), { shared: true })
+  const second = await checkout(a, s, share("2"), { shared: true })
   assert.equal(f.starts, 1)
   assert.equal(f.opens, 2)
   shares.closeSharedConnections?.(a)
@@ -97,17 +121,19 @@ test("different peers reuse the account relay and backend shutdown closes it onc
   assert.equal(f.stops, 1)
   await assert.rejects(first.invoke("fixture", []), error => error.code === "NOT_CONNECTED")
   await assert.rejects(second.invoke("fixture", []), error => error.code === "NOT_CONNECTED")
-  await assert.rejects(shares.connectShare(a, s, share(), { shared: true }), error => error.code === "NOT_CONNECTED")
+  await assert.rejects(checkout(a, s, share(), { shared: true }), error => error.code === "NOT_CONNECTED")
 })
 
 test("cancelling an acquired lease rejects new work but permits scoped run cleanup", async t => {
   const f = fixture(t), a = account(), s = session(), ctl = new AbortController()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = await shares.connectShare(a, s, share(), { shared: true, signal: ctl.signal })
-  const second = await shares.connectShare(a, s, share(), { shared: true })
+  const first = await checkout(a, s, share(), { shared: true, signal: ctl.signal })
+  const second = await checkout(a, s, share(), { shared: true })
   const invoke = first.client.invoke.bind(first.client)
   first.client.invoke = async (peer, payload) => payload.args[0]?.op === "allocate"
-    ? {ok:true,result:null} : invoke(peer, payload)
+    ? {ok:true,result:{deviceId:"worker",linkedShareExecutor:true,generation:randomUUID()}}
+    : payload.args[0]?.op==="caps" ? {ok:true,result:{version:1,agents:[{kind:"pi",available:true}],
+      directGuestExecution:true,maxRuns:2,uploadChunkBytes:1024,maxPayloadBytes:65536}} : invoke(peer,payload)
   await first.prepareRun({runId:"fixture-run",sessionId:"fixture-task",agentKind:"pi",model:"model"})
   ctl.abort()
   await assert.rejects(first.invoke("fixture", []), error => error.name === "AbortError")
@@ -120,36 +146,36 @@ test("cancelling an acquired lease rejects new work but permits scoped run clean
 test("a different authorization realm is rejected without closing active peers", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = await shares.connectShare(a, s, share(), { shared: true })
-  await assert.rejects(shares.connectShare(a, { ...s, endpoints: { link: "https://other.invalid" } }, share(), { shared: true }))
+  const first = await checkout(a, s, share(), { shared: true })
+  await assert.rejects(checkout(a, { ...s, endpoints: { link: "https://other.invalid" } }, share(), { shared: true }))
   assert.equal(f.starts, 1)
   assert.equal(f.stops, 0)
   assert.deepEqual(await first.invoke("fixture", []), { available: true })
   first.close()
 })
 
-test("a paused share and a pre-cancelled request create no relay connection", async t => {
+test("a paused share and a pre-cancelled request create no connection", async t => {
   const f = fixture(t), a = account(), s = session(), ctl = new AbortController()
   ctl.abort()
-  await assert.rejects(shares.connectShare(a, s, { ...share(), status: "paused" }, { shared: true }))
-  await assert.rejects(shares.connectShare(a, s, share(), { shared: true, signal: ctl.signal }), error => error.name === "AbortError")
+  await assert.rejects(checkout(a, s, { ...share(), status: "paused" }, { shared: true }))
+  await assert.rejects(checkout(a, s, share(), { shared: true, signal: ctl.signal }), error => error.name === "AbortError")
   assert.equal(f.starts, 0)
 })
 
-test("legacy isolated connections still stop when explicitly closed", async t => {
+test("isolated connections still stop when explicitly closed", async t => {
   const f = fixture(t)
-  const value = await shares.connectShare(account(), session(), share())
+  const value = await checkout(account(), session(), share())
   value.close()
   assert.equal(f.starts, 1)
   assert.equal(f.closes, 1)
   assert.equal(f.stops, 1)
 })
 
-test("parallel read resumptions restore one peer handshake without replacing the shared relay", async t => {
+test("parallel read resumptions restore one peer handshake without replacing the scoped socket", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections?.(a))
-  const first = await shares.connectShare(a, s, share(), { shared: true })
-  const second = await shares.connectShare(a, s, share(), { shared: true })
+  const first = await checkout(a, s, share(), { shared: true })
+  const second = await checkout(a, s, share(), { shared: true })
   first.client.closeLink(first.peer, "network")
   await Promise.all([first.reconnect(), second.reconnect()])
   assert.equal(f.starts, 1)
@@ -163,8 +189,8 @@ test("parallel read resumptions restore one peer handshake without replacing the
 test("cancelled, released and shutdown leases cannot revive a read connection", async t => {
   const f = fixture(t), a = account(), s = session(), ctl = new AbortController()
   t.after(() => shares.closeSharedConnections?.(a))
-  const cancelled = await shares.connectShare(a, s, share(), { shared: true, signal: ctl.signal })
-  const live = await shares.connectShare(a, s, share(), { shared: true })
+  const cancelled = await checkout(a, s, share(), { shared: true, signal: ctl.signal })
+  const live = await checkout(a, s, share(), { shared: true })
   ctl.abort()
   await assert.rejects(cancelled.reconnect(), error => error.name === "AbortError")
   cancelled.close()
@@ -179,9 +205,9 @@ test("an open rejection keeps the upstream status even without a code", async t 
   fixture(t)
   const a = account()
   t.after(() => shares.closeSharedConnections(a))
-  const lease = await shares.connectShare(a, session(), share(), { shared: true })
+  const lease = await checkout(a, session(), share(), { shared: true })
   lease.client.invoke = async (_, {args:[op]}) => ({ ok:true, result:op.op === "allocate"
-    ? {deviceId:"fixture-executor",generation:"12345678-1234-4234-8234-123456789abc"}
+    ? {deviceId:"fixture-executor",linkedShareExecutor:true,generation:"12345678-1234-4234-8234-123456789abc"}
     : {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,maxRuns:2,uploadChunkBytes:1024,maxPayloadBytes:65536} })
   const run = await lease.prepareRun({runId:"fixture-run",sessionId:"fixture-task",agentKind:"pi",model:"model"})
   assert.equal(run.client,lease.client)
@@ -199,8 +225,8 @@ test("an open rejection keeps the upstream status even without a code", async t 
 test("a peer lost just after a handshake fails readiness without stopping a sibling", async t => {
   const f = fixture(t), a = account(), s = session()
   t.after(() => shares.closeSharedConnections(a))
-  const first = await shares.connectShare(a, s, share("1"), {shared:true})
-  const sibling = await shares.connectShare(a, s, share("2"), {shared:true})
+  const first = await checkout(a, s, share("1"), {shared:true})
+  const sibling = await checkout(a, s, share("2"), {shared:true})
   const ready = first.client.isLinkReady.bind(first.client)
   first.client.isLinkReady = peer => peer !== first.peer && ready(peer)
   await assert.rejects(first.reconnect(), error => error.code === "NOT_CONNECTED")
@@ -218,7 +244,7 @@ test("a cold account shares one online wait and warms each peer independently",a
     beforeOpen:()=>{if (++handshakes===1) return firstPeer.promise}})
   const a=account(),s=session(),ctl=new AbortController()
   t.after(()=>shares.closeSharedConnections(a))
-  const connect=(id,signal)=>shares.connectShare(a,s,share(id),{shared:true,signal})
+  const connect=(id,signal)=>checkout(a,s,share(id),{shared:true,signal})
   const cancelled=assert.rejects(connect("1",ctl.signal),{name:"AbortError"})
   const followers=Array.from({length:5},()=>connect("1"))
   const other=connect("2")
@@ -232,12 +258,12 @@ test("a cold account shares one online wait and warms each peer independently",a
   assert.equal(f.starts,1)
 })
 
-test("a rejected relay warmup is shared and the next checkout can recover",async t=>{
+test("a rejected socket warmup is shared and the next checkout can recover",async t=>{
   let waits=0
   const f=fixture(t,{online:async()=>{if(++waits===1)throw Error("offline")}})
   const a=account(),s=session()
   t.after(()=>shares.closeSharedConnections(a))
-  const connect=()=>shares.connectShare(a,s,share(),{shared:true})
+  const connect=()=>checkout(a,s,share(),{shared:true})
   const results=await Promise.allSettled([connect(),connect(),connect()])
   for(const result of results) assert.equal(result.status,"rejected")
   assert.equal(f.opens,0)
@@ -263,7 +289,7 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
     }
     assert.equal(channel,REMOTE_AGENT_CHANNEL)
     calls.push({peer,...op})
-    if(op.op==="allocate") return {deviceId:"worker",generation:randomUUID(),leaseDurationMs:90000}
+    if(op.op==="allocate") return {deviceId:"worker",linkedShareExecutor:true,generation:randomUUID(),leaseDurationMs:90000}
     if(op.op==="caps") return {...caps,directGuestExecution:peer===executor}
     if(op.op==="open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
     if(op.method==="send"){
@@ -287,7 +313,7 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
   }
   fixture(t,{remote,versions})
   const create=()=>shareBackend({bridge:{close(){}},account:account(),region:"cn",
-    list:async()=>({...session(),shares:[row]})})
+    connect:checkout,list:async()=>({...session(),shares:[row]})})
   let backend=create()
   t.after(()=>backend.close())
   const [route]=await backend.catalog()
@@ -327,7 +353,8 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
   assert.ok(calls.every(c=>c.op==="caps" || (["allocate","direct-status","direct-release"].includes(c.op) ? c.peer===owner : c.peer===executor)))
   assert.equal(by("open").filter(c=>c.peer===owner).length,0)
   assert.ok(versions.length>=6 && versions.every(v=>v===manifest.version))
-  assert.ok(logs.some(l=>l.guest_direct===true))
+  assert.ok(by("allocate").every(op=>op.linkedShareExecutor===true))
+  assert.ok(logs.some(l=>l.guest_direct===true && l.guest_agent_net===true))
   assert.ok(!JSON.stringify(logs).includes(by("allocate")[0].sessionId))
 })
 
@@ -336,14 +363,17 @@ test("replacement host closes a checkpoint only on the original authorized execu
   const seen=[]
   fixture(t,{remote:async(peer,{args:[op]})=>{
     seen.push({peer,...op})
-    if(op.op==="allocate")return {deviceId:target,generation:randomUUID()}
+    if(op.op==="allocate")return {deviceId:target,linkedShareExecutor:true,generation:randomUUID()}
     if(op.op==="caps")return {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,maxRuns:2,uploadChunkBytes:1024,maxPayloadBytes:65536}
     return {}
   }})
   const a=account(), row=share()
   t.after(()=>shares.closeSharedConnections(a))
-  const lease=await shares.connectShare(a,session(),row,{shared:true})
+  const lease=await checkout(a,session(),row,{shared:true})
   const record={runId:randomUUID(),task:randomUUID(),executorDeviceId:target}
+  await assert.rejects(lease.closeCheckpoint({...record,executorDeviceId:undefined},"pi","model"),
+    error=>classifyFailure(error).reason==="agent_net_required")
+  assert.equal(seen.length,0)
   await lease.closeCheckpoint(record,"pi","model")
   assert.equal(seen.find(c=>c.op==="close").peer,providerShareHostPeer(row.shareId,target))
   target="other"
@@ -363,38 +393,29 @@ function scopedOwner(open) {
   return {linked,makeRoutes:()=>({select:async()=>linked,close(){}})}
 }
 
-for(const native of [false,true]) test("a scoped owner missing link-accept can rediscover over Device Link before allocation only, native="+native,async t=>{
-  const a=account(), s=session(), row=share(), calls=[]
-  const f=fixture(t,{remote:(peer,{args:[op]})=>{
-    calls.push({peer,...op})
-    if(op.op==="allocate")return {deviceId:"worker",generation:randomUUID(),leaseDurationMs:90000}
-    if(op.op==="caps")return {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,
-      virtualWorkspace:true,localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
-    return {}
-  }})
+for(const native of [false,true]) test("owner handshake timeout never opens a Device Link socket, native="+native,async t=>{
+  const f=fixture(t),a=account(),s=session(),row=share()
   t.after(()=>shares.closeSharedConnections(a))
   let attempts=0
-  const {linked,makeRoutes}=scopedOwner(async (_peer,_hello,timeout)=>{
-    assert.equal(timeout,5000)
+  const {linked,makeRoutes}=scopedOwner(async()=>{
     if(++attempts===1)throw Object.assign(new Error(native?"no answer to session open":"no link-accept within 5000ms after first socket write"),{code:"INVOKE_TIMEOUT"})
   })
-  const connect=()=>shares.connectShare(a,s,row,{shared:true,makeRoutes,signal:new AbortController().signal})
-  const first=await connect()
-  assert.equal(f.starts,1)
-  assert.equal((await connect()).client,first.client)
-  assert.equal(attempts,1)
-  const run=await first.prepareRun({runId:randomUUID(),sessionId:randomUUID(),agentKind:"pi",model:"fixture"})
-  assert.equal(calls[0].op,"allocate")
-  assert.equal(calls[0].linkedShareExecutor,undefined)
-  assert.equal(calls[1].op,"caps")
-  assert.equal(calls[1].peer,providerShareHostPeer(row.shareId,"worker"))
-  linked.ownerRetryAt=0
-  assert.equal((await connect()).client,linked.client)
+  const checkout=()=>shares.connectShare(a,s,row,{shared:true,makeRoutes})
+  await assert.rejects(checkout(),{code:"INVOKE_TIMEOUT"})
+  assert.equal((await checkout()).client,linked.client)
   assert.equal(attempts,2)
-  await run.finish()
-  assert.equal(calls.at(-1).op,"direct-release")
-  assert.equal(calls.filter(c=>c.op==="allocate").length,1)
-  assert.equal(calls.filter(c=>c.op==="open").length,0)
+  assert.equal(f.starts,0)
+  assert.equal(f.invokes,0)
+})
+test("an unavailable Agent-Net route cannot start a legacy client for catalog discovery",async t=>{
+  const f=fixture(t)
+  for(const link of [undefined,{linked:false}]){
+    const makeRoutes=()=>({select:async()=>link,close(){}})
+    await assert.rejects(shares.connectShare(account(),session(),share(),{makeRoutes}),
+      error=>classifyFailure(error).reason==="agent_net_required")
+  }
+  assert.equal(f.starts,0)
+  assert.equal(f.invokes,0)
 })
 
 test("a denial, a different RPC timeout or cancellation cannot switch the owner transport",async t=>{
@@ -408,5 +429,30 @@ test("a denial, a different RPC timeout or cancellation cannot switch the owner 
     })
     await assert.rejects(shares.connectShare(a,session(),share(),{makeRoutes,signal:control.signal}))
     assert.equal(f.starts,0)
+  }
+})
+
+test("first association isolates the single pairing RPC and stops its client even on rejection",async t=>{
+  const channels=[]
+  const f=fixture(t,{remote:(_peer,payload)=>{channels.push(payload.channel);throw new Error("offline")}})
+  const makeRoutes=(_account,{bootstrap})=>({
+    async select(row){
+      const active=new AbortController().signal
+      await assert.rejects(bootstrap(row,REMOTE_AGENT_CHANNEL,[{op:"open"}],active))
+      assert.equal(f.starts,0)
+      return bootstrap(row,"provider-share:agent-net-link:v1",[{version:1}],active)
+    },close(){}
+  })
+  await assert.rejects(shares.connectShare(account(),session(),share(),{makeRoutes}),/offline/)
+  assert.deepEqual(channels,["provider-share:agent-net-link:v1"])
+  assert.equal(f.stops,1)
+})
+
+test("a cross-region or guest-only account cannot request a legacy guest session",async()=>{
+  for(const settings of [{region:"global",guestOnly:false},{region:"cn",guestOnly:true}]){
+    let sent=0
+    const acct={endpoints:{region:"cn"},guestOnly:settings.guestOnly,fetch:async()=>{sent++}}
+    await assert.rejects(shares.receivedShares(acct,null,settings),e=>classifyFailure(e).reason==="agent_net_required")
+    assert.equal(sent,0)
   }
 })

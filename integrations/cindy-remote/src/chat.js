@@ -73,6 +73,13 @@ function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   // Pi also classifies the serialized error text. Keep timing details
   // in diagnostics and use an unambiguous terminal reason on the wire.
+  if (record?.reason === "agent_net_required") {
+    const reason = record.reason
+    return { message: "当前分享需要支持 Agent-Net 直连的组主机和执行机。请检查分享关联及执行机授权。" +
+      " [diagnostic_id=" + record.diagnostic_id + " stage=" + record.stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false,
+      diagnostic_id:record.diagnostic_id, stage:record.stage }
+  }
   if (record?.reason === "usage_limit") {
     const reason = "usage_limit"
     return { message: "Cindy Remote 上游额度已受限，已停止自动重试。请核对本轮进度，待额度恢复或选择其他可用账号后继续。" +

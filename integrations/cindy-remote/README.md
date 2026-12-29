@@ -177,7 +177,11 @@ Use native loopback `/v1/magpie/concurrency` for busy/waiting/limit and `/v1/mag
 
 Magpie's native account-concurrency override controls local admission. Set the current account through `magpie provider account-concurrency cindy-remote <account-ref> 8` under the gateway's existing config root; use the reference printed by `magpie provider account-concurrency cindy-remote`. `default` removes that account override. The plugin's conservative default remains 1; changing one installation need not raise other users' limits.
 
-The backend reuses one authenticated Device Link client per account and authorization realm, with one in-flight handshake per share peer. Catalog reads and independent remote runs use request leases. Ending or cancelling a lease cannot close siblings; each run still closes its own run id. Backend shutdown closes peer links and the shared client once. Paused/revoked shares and supplier-side model authorization are still checked for each request. Cancellation rejects new work on that lease, while scoped abort/close operations remain permitted. Legacy isolated callers retain their former lifecycle.
+The backend shares an authenticated Agent-Net connection within a membership and
+coalesces handshakes to the same peer. Catalog reads and model runs use separate
+leases. Cancelling a lease permits cleanup of its own run and leaves siblings
+connected. Backend shutdown drains grants and closes the scoped connections.
+Each request checks the current share and model authorization.
 
 Independent relay clients carrying the same device identity are unsafe in parallel: a read-only two-connection probe reproduced the first connection timing out after the second opened. An isolated eight-way shared-client metadata probe completed 8/8 capability calls with one relay client and no model requests, and closing seven leases left the last request usable. This is transport verification, not an eight-model load-test claim.
 
@@ -483,18 +487,18 @@ Magpie 首次运行时优先沿用原配置目录里的设备 ID。迁移后以�
 每个新任务先向组主机请求分配，再校验执行机能力。执行机负责上传、打开、轮询、工具回传和关闭。
 同一 Pi 会话使用相同的任务 UUID，子代理和分段摘要各自隔离。
 
-同区分享优先使用 Agent-Net。首次关联通过当前分享向组主机提交公钥，随后用 Cindy
-签发的授权建立 Agent-Net 连接。Magpie 用 Windows 当前用户的 DPAPI 保护自己的密钥和路由，
-保存在设备身份目录下的 `agent-net-v1`。已经关联的分享重启后可以直接恢复 Agent-Net，
-无需先建立旧 WebSocket。分享列表和首次关联仍依赖现有 Device Link 服务。
+组主机和执行机都必须支持同区 Agent-Net 授权。新设备首次关联时通过 Device Link
+交换公钥，配对完成即关闭该连接。分享列表仍使用 Cindy 的授权接口。
+Magpie 用 Windows 当前用户的 DPAPI 保护密钥和路由，保存在设备身份目录下的
+`agent-net-v1`。已关联的分享重启后直接使用 Agent-Net。
 
-组主机确认 `linkedShareExecutor=true` 后，执行机必须通过 Agent-Net 的签名目录校验。
-组主机分配普通执行机时，该执行机仍可用 Device Link。未关联、跨区或明确不支持关联的分享
-保留兼容路径。直连授权失败或续租更换链路时，当前任务不会切换通道重发。
-`guest_agent_net=true` 表示本次运行的执行流量使用了 Agent-Net，物理链路可能经过 Agent-Net 中继。
+目录读取、任务执行和工具续接都走 Agent-Net。每次分配和续租都要求组主机确认
+`linkedShareExecutor=true`。执行机必须在签名目录内，并声明支持访客直连。
+授权缺失或执行机不支持时会停止本次运行，释放已收到的租约，并报告
+`agent_net_required`。握手超时不会触发 Device Link 回退或组主机代转。
 
-在适配器诊断中，`guest_direct=true` 表示这次运行使用了授权直连。`false` 表示受限的兼容中继。
-分配超时、拒绝授权、执行机不可用或响应无法校验时不会自动转发到组主机。
+`catalog_route` 只记录目录连接。实际执行请核对同一请求的 `guest_agent_net=true`
+和 `guest_direct=true`。Agent-Net 底层仍可能经其自身的中继传输。
 
 等待本地工具时仍保持续租和状态心跳。租约失效时客户端会停止等待，不能靠重复发送原任务恢复。
 更换宿主后，直连检查点只允许在重新获准的原执行机上关闭旧运行。正常结束、取消和宿主有序退出会尝试释放租约。
