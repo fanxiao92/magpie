@@ -119,7 +119,7 @@ export function closeSharedConnections(account) {
   return stopTransport(state);
 }
 
-async function readySharedPeer(account, state, peer, signal, refresh = false) {
+async function readySharedPeer(account, state, peer, signal, refresh = false, handshakeMs = 20_000) {
   const { client } = state;
   const check = () => {
     signal?.throwIfAborted();
@@ -148,7 +148,7 @@ async function readySharedPeer(account, state, peer, signal, refresh = false) {
     if (!opening) {
       state.peers.add(peer);
       opening = client.openLink(peer, { controllerName: account.device.name, protocolVersion: 1, appVersion: manifest.version,
-        capabilities: [SHARE_CAPABILITY] }, 20_000);
+        capabilities: [SHARE_CAPABILITY] }, handshakeMs);
       state.opening.set(peer, opening);
       const clear = () => { if (state.opening.get(peer) === opening) state.opening.delete(peer); };
       opening.then(clear, clear);
@@ -194,7 +194,27 @@ export async function connectShare(account, session, share, { signal, shared = f
   let ownerTransport;
   try {
     ownerTransport = await waitForCaller(state.routes.select(share, session), signal);
-    await readySharedPeer(account, ownerTransport ?? state, peer, signal);
+    // A scoped socket may be online while its owner never accepts link-open.
+    // Leave time for discovery inside Magpie's 20 s catalog budget. This
+    // fallback is before any RPC, never on a denied grant or an active run.
+    if (ownerTransport?.linked) {
+      const link = ownerTransport;
+      if (link.ownerRetryAt > Date.now() && !link.client.isLinkReady(peer)) {
+        ownerTransport = undefined;
+      } else {
+        try {
+          await readySharedPeer(account, link, peer, signal, false, 5_000);
+          delete link.ownerRetryAt;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (state.closed || link.closed || error?.code !== "INVOKE_TIMEOUT" ||
+              !/^no link-accept within \d+ms after first socket write$/.test(error.message)) throw error;
+          link.ownerRetryAt = Date.now() + 60_000;
+          ownerTransport = undefined;
+        }
+      }
+    }
+    if (!ownerTransport) await readySharedPeer(account, state, peer, signal);
   } catch (error) { if (!shared) stopTransport(state); throw error; }
   const client = (ownerTransport ?? state).client;
   let released = false;

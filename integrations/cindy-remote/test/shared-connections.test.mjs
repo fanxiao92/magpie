@@ -353,3 +353,60 @@ test("replacement host closes a checkpoint only on the original authorized execu
   await assert.rejects(lease.invoke(REMOTE_AGENT_CHANNEL,[{op:"open",runId:randomUUID()}]))
   assert.equal(seen.filter(c=>c.op==="open").length,0)
 })
+
+function scopedOwner(open) {
+  let ready = false
+  const linked = { linked:true, peers:new Set(), opening:new Map(), authorize:async()=>{},
+    client:{ waitUntilOnline:async()=>{},isLinkReady:()=>ready,
+      async openLink(...args){ await open(...args); ready=true },
+      closeLink(){}, stop(){} } }
+  return {linked,makeRoutes:()=>({select:async()=>linked,close(){}})}
+}
+
+test("a scoped owner missing link-accept can rediscover over Device Link before allocation only",async t=>{
+  const a=account(), s=session(), row=share(), calls=[]
+  const f=fixture(t,{remote:(peer,{args:[op]})=>{
+    calls.push({peer,...op})
+    if(op.op==="allocate")return {deviceId:"worker",generation:randomUUID(),leaseDurationMs:90000}
+    if(op.op==="caps")return {version:1,agents:[{kind:"pi",available:true}],directGuestExecution:true,
+      virtualWorkspace:true,localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
+    return {}
+  }})
+  t.after(()=>shares.closeSharedConnections(a))
+  let attempts=0
+  const {linked,makeRoutes}=scopedOwner(async (_peer,_hello,timeout)=>{
+    assert.equal(timeout,5000)
+    if(++attempts===1)throw Object.assign(new Error("no link-accept within 5000ms after first socket write"),{code:"INVOKE_TIMEOUT"})
+  })
+  const connect=()=>shares.connectShare(a,s,row,{shared:true,makeRoutes,signal:new AbortController().signal})
+  const first=await connect()
+  assert.equal(f.starts,1)
+  assert.equal((await connect()).client,first.client)
+  assert.equal(attempts,1)
+  const run=await first.prepareRun({runId:randomUUID(),sessionId:randomUUID(),agentKind:"pi",model:"fixture"})
+  assert.equal(calls[0].op,"allocate")
+  assert.equal(calls[0].linkedShareExecutor,undefined)
+  assert.equal(calls[1].op,"caps")
+  assert.equal(calls[1].peer,providerShareHostPeer(row.shareId,"worker"))
+  linked.ownerRetryAt=0
+  assert.equal((await connect()).client,linked.client)
+  assert.equal(attempts,2)
+  await run.finish()
+  assert.equal(calls.at(-1).op,"direct-release")
+  assert.equal(calls.filter(c=>c.op==="allocate").length,1)
+  assert.equal(calls.filter(c=>c.op==="open").length,0)
+})
+
+test("a denial, a different RPC timeout or cancellation cannot switch the owner transport",async t=>{
+  const f=fixture(t)
+  for(const code of ["FORBIDDEN","INVOKE_TIMEOUT","cancelled"]) {
+    const a=account(), control=new AbortController()
+    const {makeRoutes}=scopedOwner(async()=>{
+      if(code==="cancelled")control.abort()
+      throw Object.assign(new Error(code==="INVOKE_TIMEOUT" ? "no invoke-result within 5000ms after first socket write"
+        : "no link-accept within 5000ms after first socket write"),{code:code==="cancelled"?"INVOKE_TIMEOUT":code})
+    })
+    await assert.rejects(shares.connectShare(a,session(),share(),{makeRoutes,signal:control.signal}))
+    assert.equal(f.starts,0)
+  }
+})

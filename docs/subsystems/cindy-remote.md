@@ -645,7 +645,12 @@ Only an authenticated scoped owner connection requests `linkedShareExecutor`
 on allocation and renewal. The executor must be visible in the verified
 directory before any RPC. Refresh the directory when the owner has just added
 that executor. Pin the accepted transport to the run through uploads, reconnects
-and tool continuations. An explicitly unlinked executor can still use Device
+and tool continuations. If a verified owner socket receives no link-accept within five seconds, discovery
+can use Device Link for the next minute, before any allocation. A ready scoped
+link takes precedence immediately. A denial, cancellation, grant failure or
+timeout on a task RPC never triggers this change. The same allocation, executor
+capability and release checks apply on both transports. An explicitly
+unlinked executor can still use Device
 Link while owner control remains on Agent-Net. Changing transport during renewal
 ends the run and releases the grants. The `guest_agent_net` boolean records the
 execution transport independently of `guest_direct`. An Agent-Net connection
