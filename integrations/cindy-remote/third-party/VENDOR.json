@@ -4,14 +4,14 @@
   "cindyRevision": "e39f54d24165ad2e4d03988e66ed928efda883c2",
   "files": {
     "cindy-account.js": "eeadbeb69b6331525a470f9e16578f8a4de924e2988dce7ebfd7721c72912696",
-    "cindy-shares.js": "d7d4497f6c9f5a7860fe3e01667da8e82e737c919f2340c237a8aaecd202745e",
+    "cindy-shares.js": "241d4e7ee6bbf29aae2f36e7ef738a3430be054393ac959eebc9e870bbcb82a5",
     "cindy-agent.js": "eb877056f95dbb87fad93dee42ad48a19e733b332384296db549c687d1f2c057",
     "cindy-session.js": "c7067edb0c4010be1d040d022a562b6eeff01418610fbe4772cfc60428abb69a",
     "windows-cindy-store.js": "6eb331692dbd0528cd9fd5de19fcdcbeb517a13af5646fb1fec8f53930318d09",
     "cindy-upstream/auth.js": "20435bedf3a658a3e1c2e8b674a44f61d9b8d339ee2694cffed42a72852aedc8",
     "cindy-upstream/link.js": "4cc2808d7b0d8a7de98687588babb7dd981caaa4cc376d9f14ce691af40b09e2",
     "cindy-upstream/credential.js": "73b3f434dd720c61d0a5e469ae172dafbf7c6a7d8af4a91cce09aba587e7e0a5",
-    "cindy-upstream/agent-net.js": "28f3947c00f754feed21e914273923721743d2ce931120ae5553045928cf546a",
+    "cindy-upstream/agent-net.js": "75eaa43675a686657ff57c21bd05aab0a50031e7d10a9d403498c4bb003c5512",
     "cindy-upstream/agent-net-core.wasm": "e8997e2d977de0c23e925b65d08644528933a295ef768be2060d5ef50443c8fb"
   },
   "localPatches": {

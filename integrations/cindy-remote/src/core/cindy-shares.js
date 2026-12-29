@@ -208,7 +208,8 @@ export async function connectShare(account, session, share, { signal, shared = f
         } catch (error) {
           signal?.throwIfAborted();
           if (state.closed || link.closed || error?.code !== "INVOKE_TIMEOUT" ||
-              !/^no link-accept within \d+ms after first socket write$/.test(error.message)) throw error;
+              (error.message !== "no answer to session open" &&
+               !/^no link-accept within \d+ms after first socket write$/.test(error.message))) throw error;
           link.ownerRetryAt = Date.now() + 60_000;
           ownerTransport = undefined;
         }
@@ -234,7 +235,18 @@ export async function connectShare(account, session, share, { signal, shared = f
       return router.dispatch(peer, op, timeoutMs, signal);
     }
     signal?.throwIfAborted();
-    return invokeShare(client, peer, channel, args, timeoutMs);
+    const result = await invokeShare(client, peer, channel, args, timeoutMs);
+    if (channel === "maker:provider:list") {
+      // Catalog traffic is never an execution or a successful model turn.
+      const route = ownerTransport?.linked
+        ? (ownerTransport.nativeSession?.(peer) ? "agent_net_session" : "agent_net_frame") : "device_link";
+      if (state.catalogRoute !== route) {
+        state.catalogRoute = route;
+        try { console.error("[cindy-remote] " + JSON.stringify({schema:1,event:"catalog_route",route})); }
+        catch { /* Logging cannot affect discovery. */ }
+      }
+    }
+    return result;
   }
   async function closeCheckpoint(record, agentKind, model) {
     const op = { op: "close", runId: record.runId, mode: "close", reason: "navigation" };

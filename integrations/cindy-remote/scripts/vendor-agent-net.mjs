@@ -19,6 +19,8 @@ const digest = createHash("sha256").update(wasm).digest("hex")
 if (digest !== "e8997e2d977de0c23e925b65d08644528933a295ef768be2060d5ef50443c8fb" ||
     digest !== JSON.parse(readFileSync(join(root,dir,"manifest.json"),"utf8")).binaryDigest) throw Error("Unexpected Agent-Net core")
 const entry = [
+  'export { AgentNetSessionLinks, agentNetSessionLane } from "./packages/agent-net/src/session/sessionLinks.ts"',
+  'export { routeSessionPeers } from "./packages/agent-net/src/session/sessionRouting.ts"',
   'export { AgentNetSharingClient } from "./packages/agent-net/src/sharingClient.ts"',
   'export { AgentNetSharingTransport, isAgentNetDelegationExpired, isAgentNetGuestAuthRejection } from "./packages/agent-net/src/sharingTransport.ts"',
   'export { AgentNetSocket } from "./packages/agent-net/src/portableSocket.ts"',

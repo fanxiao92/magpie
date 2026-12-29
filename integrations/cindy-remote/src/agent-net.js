@@ -91,6 +91,7 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
       guestSubject:sdk.agentNetSharingSubject(userId,account.endpoints.region,region)} })
   const clientFor = grant => new sdk.AgentNetClient(server,identity,grant.issuerCertificate,rootPublicKey,grant,{fetch:account.fetch})
   let socket
+  const connectedAt = new Map()
   const invalidate = (error,grant) => {
     if (sdk.isAgentNetGuestAuthRejection(error) || sdk.isAgentNetDelegationExpired(error)) lease.invalidate(grant)
   }
@@ -106,6 +107,10 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
     let current
     try {
       current = await sdk.AgentNetSocket.openWithBindings({ client,userId,scoped:true,assertCurrent:guard,lanDiscovery:false,
+        onPathChanged(id,path) {
+          if (path) connectedAt.set(id,performance.now())
+          else connectedAt.delete(id)
+        },
         onRelayClosed(code,_server,_local,closedGrant) {
           if ([4401,4403,4408,4410].includes(code)) lease.invalidate(closedGrant ?? grant)
         },
@@ -115,6 +120,8 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
             ...(stun && {stunServers:[stun],relayUdpServer:stun})}) }
       })
       guard()
+      current.useSessions({ delegatedOnly:true, laneFor:sdk.agentNetSessionLane,
+        handlers:peer=>sessions.handlers(peer) })
     } catch (error) { current?.close(); invalidate(error,grant); throw error }
     socket = current
     let timer, ended = false
@@ -138,15 +145,30 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
         schedule(false)
       } catch(error) { invalidate(error,next ?? grant); schedule(true) }
     }
-    current.once("close",()=>{ended=true;clearTimeout(timer);if(socket===current)socket=undefined})
+    current.once("close",()=>{ended=true;clearTimeout(timer);if(socket===current){socket=undefined;connectedAt.clear()}})
     schedule(false)
     return current
   }
-  const client=makeClient({scopedPeersOnly:true,transportAllowed:()=>!signal.aborted && account.sessionBridge.accountKey===accountKey,
+  const frames=makeClient({scopedPeersOnly:true,transportAllowed:()=>!signal.aborted && account.sessionBridge.accountKey===accountKey,
     timing:{reconnectBaseMs:5000,reconnectMaxMs:60_000},
     getWsUrl:()=>server.replace(/^https:/,"wss:")+"/api/agent-net/guest/ws",
     getToken:async()=>{guard();return "agent-net-scoped-node"},createWebSocket:open})
+  // Match Cindy desktop's scoped session negotiation. Calling openLink on
+  // the raw frame client alone skips the session advertised by modern hosts.
+  const target = peer => socket?.scopedPeerTarget(peer)?.relayId
+  const sessions = new sdk.AgentNetSessionLinks({
+    session:peer=>socket?.session(peer) ?? null,
+    connect:peer=>socket?.connectSession(peer) ?? Promise.resolve(false),
+    agentNetPeer:peer=>target(peer) ? "online" : null,
+    connectionEpoch:()=>frames.getConnectionEpoch(),
+    selfDeviceId:()=>account.device.id,
+    connectedAt:peer=>connectedAt.get(target(peer)) ?? null,
+    path:peer=>socket?.pathTo(target(peer)) ?? null,
+    log:{debug(){},info(){},warn(){},error(){}}
+  })
+  const client=sdk.routeSessionPeers(frames,sessions)
   const transport={client,peers:new Set(),opening:new Map(),linked:true,
+    nativeSession:peer=>sessions.isLinkReady(peer),
     async authorize(peer,parent) {
       guard()
       const current=socket

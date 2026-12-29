@@ -363,7 +363,7 @@ function scopedOwner(open) {
   return {linked,makeRoutes:()=>({select:async()=>linked,close(){}})}
 }
 
-test("a scoped owner missing link-accept can rediscover over Device Link before allocation only",async t=>{
+for(const native of [false,true]) test("a scoped owner missing link-accept can rediscover over Device Link before allocation only, native="+native,async t=>{
   const a=account(), s=session(), row=share(), calls=[]
   const f=fixture(t,{remote:(peer,{args:[op]})=>{
     calls.push({peer,...op})
@@ -376,7 +376,7 @@ test("a scoped owner missing link-accept can rediscover over Device Link before 
   let attempts=0
   const {linked,makeRoutes}=scopedOwner(async (_peer,_hello,timeout)=>{
     assert.equal(timeout,5000)
-    if(++attempts===1)throw Object.assign(new Error("no link-accept within 5000ms after first socket write"),{code:"INVOKE_TIMEOUT"})
+    if(++attempts===1)throw Object.assign(new Error(native?"no answer to session open":"no link-accept within 5000ms after first socket write"),{code:"INVOKE_TIMEOUT"})
   })
   const connect=()=>shares.connectShare(a,s,row,{shared:true,makeRoutes,signal:new AbortController().signal})
   const first=await connect()

@@ -25,7 +25,7 @@ const caps = {version:1,agents:[{kind:"pi",available:true}],directGuestExecution
   localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
 const fakeGrant = fields => ({deviceId:"executor",generation:randomUUID(),leaseDurationMs:90_000,...fields})
 
-test("a signed provider guest reaches the authorized peer through the official socket and WASM core",async t=>{
+for(const native of [true,false]) test("a signed guest reaches both peers using the official WASM core, native sessions="+native,{timeout:20000},async t=>{
   const a=account(), route=offered(), root=newIdentity("root"), host=newIdentity("owner"), record={seed:seed()}
   route.rootPublicKey=root.signingKey
   const guest=sdk.linkedTransportIdentity(share.shareId,record.seed,a.device.id)
@@ -61,20 +61,31 @@ test("a signed provider guest reaches the authorized peer through the official s
   const hello=()=>({deviceName:"fixture",platform:process.platform,appVersion:"0.1.55",remoteControlEnabled:true,
     busy:false,capabilities:[PROVIDER_SHARE_RELAY_CAPABILITY]})
   const createTransport=options=>sdk.createCoreTransport({...options,module,udp:false,portMapping:false})
-  const received=[]
+  const received=[], nativeCalls=[]
   async function serve(identity,cert) {
-    const client=new DeviceLinkClient({getHello:hello,scopedPeersOnly:true,getToken:async()=>"test",
-      getWsUrl:()=>"wss://fixture.invalid",createWebSocket:()=>sdk.AgentNetSocket.openWithBindings({
+    let socket
+    const frames=new DeviceLinkClient({getHello:hello,scopedPeersOnly:true,getToken:async()=>"test",
+      getWsUrl:()=>"wss://fixture.invalid",createWebSocket:async()=>{
+        socket=await sdk.AgentNetSocket.openWithBindings({
         userId:"host-account",scoped:true,lanDiscovery:false,
         client:{base:route.server,identity,certificate:cert,rootPublicKey:route.rootPublicKey,connect:async()=>uplink(identity.deviceId)},
         bindings:{verifyCertificate:sdk.verifyCertificate,verifyDelegation:sdk.verifyDelegation,
           createTransport:options=>createTransport({...options,identity:identity.transportPrivateKey})}
-      })})
+        })
+        if(native)socket.useSessions({delegatedOnly:true,laneFor:sdk.agentNetSessionLane,
+          handlers:peer=>links.handlers(peer)})
+        return socket
+      }})
+    const links=new sdk.AgentNetSessionLinks({session:peer=>socket?.session(peer)??null,
+      connectionEpoch:()=>frames.getConnectionEpoch(),selfDeviceId:()=>identity.deviceId,
+      log:{debug(){},info(){},warn(){},error(){}}})
+    const client=native?sdk.routeSessionPeers(frames,links):frames
     t.after(()=>client.stop())
     client.onFrame(frame=>{
       if(frame.kind==="link-open")client.sendLinkAccept(frame.src,frame.id,{appVersion:"1.0.0",allowlistHash:"test"})
       if(frame.kind==="invoke"){
         const [op]=frame.payload.args
+        if(links.ownsInbound(frame.src))nativeCalls.push(op.op)
         received.push({device:identity.deviceId,...op})
         const result=op.op==="allocate" ? fakeGrant({generation,linkedShareExecutor:true}) : op.op==="caps" ? caps : {}
         client.sendInvokeResult(frame.src,frame.id,{ok:true,result})
@@ -119,7 +130,7 @@ test("a signed provider guest reaches the authorized peer through the official s
     })
   })
   let connection
-  try { connection=await connectShare(a,session,share,{makeRoutes,signal:AbortSignal.timeout(8000)}) }
+  try { connection=await connectShare(a,session,share,{makeRoutes,signal:AbortSignal.timeout(15000)}) }
   catch(error){throw socketFailure??error}
   t.after(()=>connection.close())
   assert.equal(attempts,0)
@@ -127,12 +138,15 @@ test("a signed provider guest reaches the authorized peer through the official s
   const run=await connection.prepareRun(task)
   assert.equal(run.peer,peer("executor"))
   assert.equal(run.transport,net)
+  assert.equal(net.nativeSession(peer("owner")),native)
+  assert.equal(net.nativeSession(peer("executor")),native)
   for(const op of [{op:"upload"},{op:"open",runId:task.runId},{op:"call",runId:task.runId,method:"send"},
     {op:"poll",runs:[{runId:task.runId}]},{op:"reply",runId:task.runId},{op:"close",runId:task.runId}]){
     await run.invoke(REMOTE_AGENT_CHANNEL,[op])
   }
   await run.finish()
   assert.ok(packets>0)
+  assert.deepEqual(nativeCalls,native?received.map(item=>item.op):[])
   assert.equal(received[0].op,"allocate")
   assert.equal(received[0].linkedShareExecutor,true)
   assert.deepEqual(received.filter(c=>c.device==="executor").map(c=>c.op),["caps","upload","open","call","poll","reply","close"])

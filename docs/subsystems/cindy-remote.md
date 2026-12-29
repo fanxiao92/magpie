@@ -641,6 +641,12 @@ WebSocket. A new socket must still obtain a valid signed delegation. Only the
 Cindy auth origin receives the bearer token when issuing a network identity card.
 The existing share list remains authoritative for membership and model access.
 
+Use the upstream session router on the authorized Agent-Net socket. Negotiate
+native sessions for delegated peers, retaining framed RPC on that socket for
+older hosts. The per-host `catalog_route` event records the first successful
+provider list and changes between `agent_net_session`, `agent_net_frame` and
+`device_link`. It does not count as an execution.
+
 Only an authenticated scoped owner connection requests `linkedShareExecutor`
 on allocation and renewal. The executor must be visible in the verified
 directory before any RPC. Refresh the directory when the owner has just added
