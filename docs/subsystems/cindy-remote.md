@@ -593,8 +593,10 @@ and the single-use guard on an interrupted first or fourth send.
 and [guest controller](https://github.com/makecindy/cindy/blob/fd153396130991a7311ef9a93dcfde0b21a767a7/apps/desktop/src/main/remote-agent/controller/service.ts).
 Use the SDK's `providerShareHostPeer` for both owner and executor. It handles the
 reserved member slot and padding. The provider catalog remains on its discovery
-channel. All task messages use `maker:remote-agent:v1`. This adapter uses Device
-Link and has no linked Agent-Net guest association.
+channel. All task messages use `maker:remote-agent:v1`. [Agent-Net](../../integrations/cindy-remote/src/agent-net.js)
+is the preferred transport for eligible same-realm provider shares. The SDK's
+DeviceLinkClient encodes RPC frames on either transport. Creating this codec
+does not imply a legacy WebSocket connection.
 
 1. The device handoff adopts the existing Magpie ID under the current OS user
    on first start. New installations publish one complete identity by atomic
@@ -627,3 +629,30 @@ cover expiry, late replies, renewal rotation, relay limits and identity races.
 [Transport tests](../../integrations/cindy-remote/test/shared-connections.test.mjs)
 exercise the Pi chat path with a simulated Device Link peer and verify actual
 operation destinations including uploads and cross-host cleanup.
+
+### Linked Agent-Net routes
+
+On first association the owner receives the guest public keys over
+`provider-share:agent-net-link:v1`. The answer must match the official Agent-Net
+origin for the signed-in realm, the host and an account network. A stable
+account signer and independent per-membership transport keys are protected by
+Windows CurrentUser DPAPI under `agent-net-v1`. A cached route skips the legacy
+WebSocket. A new socket must still obtain a valid signed delegation. Only the
+Cindy auth origin receives the bearer token when issuing a network identity card.
+The existing share list remains authoritative for membership and model access.
+
+Only an authenticated scoped owner connection requests `linkedShareExecutor`
+on allocation and renewal. The executor must be visible in the verified
+directory before any RPC. Refresh the directory when the owner has just added
+that executor. Pin the accepted transport to the run through uploads, reconnects
+and tool continuations. An explicitly unlinked executor can still use Device
+Link while owner control remains on Agent-Net. Changing transport during renewal
+ends the run and releases the grants. The `guest_agent_net` boolean records the
+execution transport independently of `guest_direct`. An Agent-Net connection
+can itself use a direct path or an Agent-Net relay.
+
+[Offline tests](../../integrations/cindy-remote/test/agent-net.test.mjs) connect
+a guest, group owner and executor with the official socket and prebuilt WASM
+core. An in-memory uplink replaces the external network. The executor is
+published after allocation. These tests exercise control and execution RPCs,
+encrypted storage, cooldowns, shutdown and refusal to downgrade after denial.

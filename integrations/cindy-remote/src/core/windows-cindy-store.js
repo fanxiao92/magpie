@@ -14,6 +14,20 @@ function run(file, args, { timeout, input }) {
   });
 }
 
+// Magpie owns these records. Do not read or write Cindy's linked-share vault.
+// DPAPI binds the secret seed and pinned route to this Windows user.
+export async function protectAgentNetRecord(value, seal) {
+  if (process.platform !== "win32") throw new Error("The Agent-Net guest key requires Windows DPAPI");
+  const operation = seal ? "Protect" : "Unprotect";
+  const script = "Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); " +
+    "$r=[Security.Cryptography.ProtectedData]::" + operation + "($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); " +
+    "[Console]::Out.Write([Convert]::ToBase64String($r))";
+  const output = await run("powershell.exe", ["-NoProfile","-NonInteractive","-Command",script],
+    {input:seal ? Buffer.from(value).toString("base64") : value,timeout:15_000});
+  if (!output.trim()) throw new Error("Cannot protect Agent-Net record");
+  return seal ? output.trim() : Buffer.from(output.trim(),"base64").toString("utf8");
+}
+
 const records = new Set(["cindy_auth_session_v1", "cindy_auth_accounts_v1", "cindy_auth_account_logout_tombstones_v1", "cindy_auth_refresh_token"]);
 
 export async function windowsCindyDeviceId(profile) {

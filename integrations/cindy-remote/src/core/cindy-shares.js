@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import manifest from "../../package.json" with { type: "json" };
+import { createAgentNetRoutes } from "../agent-net.js";
 import { createGuestRouter } from "../guest-execution.js";
 import { CINDY_CN, CINDY_GLOBAL, cindyRequest, resolveCindyAuthorization } from "./cindy-account.js";
 import { DeviceLinkClient, providerShareHostPeer, createProviderShareApi, PROVIDER_SHARE_RELAY_CAPABILITY, REMOTE_AGENT_CHANNEL } from "./cindy-upstream/link.js";
@@ -74,14 +75,14 @@ function waitForCaller(promise, signal) {
   });
 }
 
-function shareClient(account, session) {
+function shareClient(account, session, transport) {
   return new DeviceLinkClient({
     getWsUrl: () => session().endpoints.link.replace(/^http/, "ws") + "/api/device-link/ws",
     authorizationScheme: session().authorizationScheme, getToken: () => session().getToken(),
     getHello: () => ({ deviceName: account.device.name, platform: process.platform, appVersion: manifest.version,
       remoteControlEnabled: false, busy: false, capabilities: [SHARE_CAPABILITY] }),
     createWebSocket: (url, headers) => new WebSocket(url, { headers }),
-    peerFailurePolicy: "isolate-peer",
+    peerFailurePolicy: "isolate-peer", ...transport,
   });
 }
 
@@ -101,7 +102,8 @@ function stopTransport(state) {
   state.closed = true;
   const stop = () => {
     for (const peer of state.peers) state.client.closeLink(peer, "user");
-    state.client.stop();
+    state.routes.close();
+    if (state.started) state.client.stop();
   };
   const drain = state.router.stop();
   if (drain) state.stopping = drain.finally(stop);
@@ -125,6 +127,10 @@ async function readySharedPeer(account, state, peer, signal, refresh = false) {
   };
   check();
   // Catalog discovery and concurrent turns share only same-peer handshakes.
+  if (!state.linked && !state.started) {
+    state.client.start();
+    state.started = true;
+  }
   if (!state.online) {
     const pending = Promise.resolve(client.waitUntilOnline(15_000));
     state.online = pending;
@@ -133,6 +139,10 @@ async function readySharedPeer(account, state, peer, signal, refresh = false) {
   }
   await waitForCaller(state.online, signal);
   check();
+  if (state.linked) {
+    await state.authorize(peer, signal);
+    check();
+  }
   if (refresh || state.opening.has(peer) || !client.isLinkReady(peer)) {
     let opening = state.opening.get(peer);
     if (!opening) {
@@ -151,7 +161,7 @@ async function readySharedPeer(account, state, peer, signal, refresh = false) {
   }
 }
 
-export async function connectShare(account, session, share, { signal, shared = false } = {}) {
+export async function connectShare(account, session, share, { signal, shared = false, makeRoutes = createAgentNetRoutes } = {}) {
   if (share.status !== "active") throw new Error("This provider share is paused");
   signal?.throwIfAborted();
   const disconnected = () => Object.assign(new Error("Shared connection lease ended"), { code: "NOT_CONNECTED" });
@@ -161,29 +171,39 @@ export async function connectShare(account, session, share, { signal, shared = f
   if (!state) {
     state = { session, peers: new Set(), opening: new Map() };
     state.client = shareClient(account, () => state.session);
+    state.routes = makeRoutes(account, {
+      makeClient: transport => shareClient(account, () => state.session, transport),
+      async bootstrap(row, channel, args, active) {
+        const target = providerShareHostPeer(row.shareId, row.hostDeviceId);
+        await readySharedPeer(account, state, target, active);
+        return state.client.invoke(target, { channel, args }, 10_000);
+      },
+    });
     state.router = createGuestRouter({
-      ready: (target, active, refresh) => readySharedPeer(account, state, target, active, refresh),
-      rpc: (target, op, timeout) => invokeShare(state.client, target, REMOTE_AGENT_CHANNEL, [op], timeout),
+      ready: (target, active, refresh, transport) => readySharedPeer(account, transport ?? state, target, active, refresh),
+      rpc: (target, op, timeout, transport) => invokeShare((transport ?? state).client, target, REMOTE_AGENT_CHANNEL, [op], timeout),
     });
     if (shared) sharedTransports.set(account, state);
-    try { state.client.start(); }
-    catch (error) { if (shared) sharedTransports.delete(account); stopTransport(state); throw error; }
   } else {
     if (state.session.endpoints.link !== session.endpoints.link || state.session.authorizationScheme !== session.authorizationScheme) {
       throw new Error("Shared transport authorization realm changed");
     }
     state.session = session;
   }
-  const { client, router } = state;
-  try { await readySharedPeer(account, state, peer, signal); }
-  catch (error) { if (!shared) stopTransport(state); throw error; }
+  const { router } = state;
+  let ownerTransport;
+  try {
+    ownerTransport = await waitForCaller(state.routes.select(share, session), signal);
+    await readySharedPeer(account, ownerTransport ?? state, peer, signal);
+  } catch (error) { if (!shared) stopTransport(state); throw error; }
+  const client = (ownerTransport ?? state).client;
   let released = false;
   const check = () => { if (released || state.closed) throw disconnected(); };
   async function prepareRun(options) {
     check();
-    const run = await router.prepare(peer, share.shareId, { ...options, signal });
+    const run = await router.prepare(peer, share.shareId, { ...options, signal, ownerTransport });
     // Keep the shared upload window keyed by transport and actual executor.
-    return { ...run, client };
+    return { ...run, client:(run.transport ?? state).client };
   }
   async function invoke(channel, args, timeoutMs = 30_000) {
     check();
@@ -215,7 +235,7 @@ export async function connectShare(account, session, share, { signal, shared = f
     abandon: runId => router.abandon(peer, runId),
     reconnect: async () => {
       check();
-      await readySharedPeer(account, state, peer, signal);
+      await readySharedPeer(account, ownerTransport ?? state, peer, signal);
       check();
     }, close: () => {
       released = true;

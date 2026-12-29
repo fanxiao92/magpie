@@ -294,7 +294,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       mayClose = true;
       signal = bound.signal;
       caps = bound.caps ?? caps;
-      diagnostics?.mark({ guest_direct: !!bound.executorDeviceId });
+      diagnostics?.mark({ guest_direct: !!bound.executorDeviceId, guest_agent_net: bound.transport?.linked === true });
     }
     if (!caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
       throw diagnosticError("capability_unsupported");

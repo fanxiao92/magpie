@@ -56,22 +56,22 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
   const runs = new Map(), tasks = new Set(), pending = new Set()
   let closing = false
   const batches = new Map()
-  function flush(owner) {
-    const statuses = batches.get(owner)
+  function flush(owner, transport) {
+    const statuses = batches.get(transport ?? owner)
     if (!statuses) return
-    batches.delete(owner)
-    void rpc(owner, { op:"direct-status-batch", statuses }, 5000).catch(ignore)
+    batches.delete(transport ?? owner)
+    void rpc(owner, { op:"direct-status-batch", statuses }, 5000, transport).catch(ignore)
   }
-  function enqueueStatus(owner, status) {
-    let list = batches.get(owner)
+  function enqueueStatus(owner, status, transport) {
+    let list = batches.get(transport ?? owner)
     if (list && (list.length >= 32 || list.some(item => item.sessionId === status.sessionId))) {
-      flush(owner)
+      flush(owner, transport)
       list = undefined
     }
     if (!list) {
       list = []
-      batches.set(owner, list)
-      queueMicrotask(() => flush(owner))
+      batches.set(transport ?? owner, list)
+      queueMicrotask(() => flush(owner, transport))
     }
     list.push(status)
   }
@@ -86,18 +86,18 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     id.unref?.()
     return id
   }
-  function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId }) {
+  function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport }) {
     const task = JSON.stringify([owner, sessionId])
     if (tasks.has(task) || runs.has(runId)) throw diagnosticError("open_queue_full")
     tasks.add(task)
     const life = new AbortController()
-    let grant, peer, caps, ending, renewTimer, deadlineTimer, heartbeat
+    let grant, peer, transport, caps, ending, renewTimer, deadlineTimer, heartbeat
     let running = false, opened = false, closeSent = false, allocating = false, ended = false
     const elapsed = start => Math.max(now() - start.monotonic, wall() - start.wall)
     const remaining = () => grant ? grant.duration - elapsed(grant) : Infinity
-    const ownerRpc = (op, timeout = 30_000) => rpc(owner, op, timeout)
+    const ownerRpc = (op, timeout = 30_000) => rpc(owner, op, timeout, ownerTransport)
     async function release(row) {
-      flush(owner)
+      flush(owner, ownerTransport)
       const op = { op: "direct-release", sessionId, generation: row.generation }
       try { await ownerRpc(op, 3000) }
       catch (error) {
@@ -105,7 +105,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         // A generation-scoped release is idempotent. Never retry a model RPC.
         if (!closing && transient(error)) {
           const timeout = AbortSignal.timeout(2000)
-          try { await ready(owner, timeout); await ownerRpc(op, 2000) } catch { /* bounded by server TTL */ }
+          try { await ready(owner, timeout, false, ownerTransport); await ownerRpc(op, 2000) } catch { /* bounded by server TTL */ }
         }
       }
     }
@@ -113,7 +113,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       if (!grant || typeof value !== "boolean" || (!force && value === running)) return
       running = value
       const status = { sessionId, running, generation: grant.generation }
-      if (grant.batch) enqueueStatus(owner, status)
+      if (grant.batch) enqueueStatus(owner, status, ownerTransport)
       else void ownerRpc({ op: "direct-status", ...status }, 5000).catch(ignore)
     }
     function finish(reason) {
@@ -126,7 +126,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         let close
         if (opened && !closeSent) {
           closeSent = true
-          close = rpc(peer, { op: "close", runId, mode: "close", reason: "navigation" }, 3000).catch(ignore)
+          close = rpc(peer, { op: "close", runId, mode: "close", reason: "navigation" }, 3000, transport).catch(ignore)
         }
         if (grant) {
           report(false)
@@ -173,13 +173,14 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }
     }
     async function requestGrant(preferred, signal) {
-      await ready(owner, signal)
+      await ready(owner, signal, false, ownerTransport)
       check()
       signal.throwIfAborted()
       const start = { monotonic: now(), wall: wall() }
-      // This transport has Device Link only. Never claim a linked Agent-Net
-      // guest route based on an owner's advertised capabilities.
+      // Only the scoped, authenticated owner socket can request linked execution.
+      const linked = ownerTransport?.linked === true
       const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId,
+        ...(linked && {linkedShareExecutor:true}),
         ...(preferred && { preferredExecutorDeviceId: preferred }) })
       if (result === null) return null
       if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
@@ -188,11 +189,14 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         check()
         signal.throwIfAborted()
         if (typeof generation !== "string" || !generationId.test(generation) ||
-            !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0 || result.linkedShareExecutor === true) throw invalid()
+            !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0 ||
+            (result.linkedShareExecutor !== undefined && typeof result.linkedShareExecutor !== "boolean") ||
+            (result.linkedShareExecutor && !linked)) throw invalid()
         const target = providerShareHostPeer(shareId, deviceId)
         const duration = Math.min(maxLease, leaseDurationMs)
         if (elapsed(start) >= duration) throw expired()
-        return { ...start, duration, deviceId, generation, target, batch: result.directStatusBatch === true }
+        return { ...start, duration, deviceId, generation, target, transport:result.linkedShareExecutor ? ownerTransport : undefined,
+          batch: result.directStatusBatch === true }
       } catch (error) {
         // A cancelled caller may have stopped waiting before the grant arrived.
         if (typeof generation === "string" && generationId.test(generation)) await release(result)
@@ -215,8 +219,8 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }
       try {
         check()
-        if (!next || next.target !== peer) throw expired()
-        await ready(peer, life.signal, true)
+        if (!next || next.target !== peer || next.transport !== transport) throw expired()
+        await ready(peer, life.signal, true, transport)
         check()
         arm(next)
       } catch {
@@ -233,16 +237,17 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (ending || closing) { await release(row); throw stopped() }
         grant = row
         peer = row.target
+        transport = row.transport
         check()
         signal.throwIfAborted()
         // A slow handshake must not extend even the initial authorization.
         deadlineTimer = timer(() => void finish(expired()), remaining())
         let legacy = false
         try {
-          await ready(peer, signal, true)
+          await ready(peer, signal, true, transport)
           check()
           signal.throwIfAborted()
-          const raw = await rpc(peer, { op: "caps" }, 20_000)
+          const raw = await rpc(peer, { op: "caps" }, 20_000, transport)
           check()
           signal.throwIfAborted()
           caps = parseRemoteAgentCaps(raw)
@@ -265,6 +270,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       check()
       signal.throwIfAborted()
       peer = owner
+      transport = ownerTransport
     }
     function bind(parent) {
       check()
@@ -279,15 +285,15 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         const send = () => {
           if (op.op === "open") opened = true
           if (op.op === "call" && op.method === "send") report(true)
-          return rpc(peer, op, timeout)
+          return rpc(peer, op, timeout, transport)
         }
         const result = await (!grant && op.op === "open" ? relayOpen(owner, signal, send) : send())
         // A suspended machine can deliver a poll before its overdue timer.
         if (!cleanup) { check(); signal.throwIfAborted() }
         return result
       }
-      return { invoke, signal, caps, report, finish, executorDeviceId:grant?.deviceId, peer,
-        reconnect: async () => { check(); await ready(peer, signal); check() } }
+      return { invoke, signal, caps, report, finish, executorDeviceId:grant?.deviceId, peer, transport,
+        reconnect: async () => { check(); await ready(peer, signal, false, transport); check() } }
     }
     const run = { owner, sessionId, agentKind, model, authorize, bind, finish, life }
     runs.set(runId, run)

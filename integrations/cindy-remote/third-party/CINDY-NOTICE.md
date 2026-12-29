@@ -37,3 +37,18 @@ Normalize native errorStatus, usage limits and structured context errors without
 Open, send and reply payloads above 64 KiB use lossless gzip uploads following Cindy runClient.ts. The operation references the upload only after all chunks are acknowledged.
 
 Native session recovery validates handles and preserves task identity across tool handoffs.
+
+## Agent-Net guest transport
+
+Copyright XD Inc. and Cindy contributors. Licensed under Apache-2.0, see
+[CINDY-LICENSE](CINDY-LICENSE). The [pinned Cindy source](https://github.com/makecindy/cindy/tree/f97e6d2ee60a41a636c67592bd325312a40e6a6b)
+supplies the Agent-Net socket, transport, protocol and relay client, the Device
+Link protocol helpers and the desktop linked-share parsers. The generated
+`src/core/cindy-upstream/agent-net.js` bundles selected exports with esbuild
+0.25.12. The `ws` package remains external. The companion `agent-net-core.wasm`
+is the unmodified prebuilt `packages/agent-net-core/prebuilt/core.wasm` from
+that revision. The script checks the binary against the upstream manifest and
+the pinned SHA-256 before copying it.
+
+Run `node scripts/vendor-agent-net.mjs <Cindy-checkout> [path-to-esbuild-main]`
+to reproduce the bundle. See [VENDOR.json](VENDOR.json) for checksums.

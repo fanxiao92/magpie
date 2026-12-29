@@ -15,7 +15,7 @@ export const CINDY_CN = Object.freeze({ region: "cn", auth: "https://auth.cindy.
   callback: "https://auth.cindy.com.cn/api/auth/desktop/callback" });
 
 const identityName = "cindy-remote-device.json";
-const identityHome = () => process.platform === "win32" && process.env.LOCALAPPDATA
+export const identityHome = () => process.platform === "win32" && process.env.LOCALAPPDATA
   ? join(process.env.LOCALAPPDATA, "Magpie", "cindy-remote")
   : join(homedir(), ".magpie", "cindy-remote");
 
