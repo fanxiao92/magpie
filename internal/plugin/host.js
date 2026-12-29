@@ -1659,6 +1659,21 @@ function holdReload() {
   }
 }
 
+// After stdin EOF, give parked provider leases a chance to be released
+// within Go's two-second stop budget. A broken plugin cannot block exit.
+const shutdownHooks = new Set()
+function onShutdown(hook) {
+  if (typeof hook !== "function") throw new TypeError("Expected a shutdown hook")
+  shutdownHooks.add(hook)
+  return () => shutdownHooks.delete(hook)
+}
+function exitAfterDrain() {
+  if (!shutdownHooks.size) return process.exit(0)
+  setTimeout(() => process.exit(0), 1500)
+  void Promise.allSettled([...shutdownHooks].map(hook => Promise.resolve().then(hook)))
+    .then(() => process.exit(0))
+}
+
 async function loadPlugins(list) {
   const input = {
     client: makeClient(),
@@ -1677,7 +1692,7 @@ async function loadPlugins(list) {
     // (provider.AskedOnly) for another model only when Settings names it,
     // and tells no other magpie it searches, whatever the plugin says of
     // its search: agy-cli says its searches only then (tmr11235 on X)
-    magpie: { holdReload, option: optionValue, options: optionValues, load: reportLoad, tag: reportTag, usage: reportUsage, account: keyFor, cardActions: true, askedOnlySearches: true },
+    magpie: { holdReload, onShutdown, option: optionValue, options: optionValues, load: reportLoad, tag: reportTag, usage: reportUsage, account: keyFor, cardActions: true, askedOnlySearches: true },
   }
   // pi's packages and extensions are loaded as pi loads them (pi.js)
   let pi
@@ -4342,7 +4357,7 @@ function waitForReady(record) {
 let pending = 0
 let closed = false
 const done = () => {
-  if (--pending === 0 && closed) process.exit(0)
+  if (--pending === 0 && closed) exitAfterDrain()
 }
 
 const gatewayInflight = new Map() // RPC id -> AbortController
@@ -4488,5 +4503,5 @@ rl.on("line", (line) => {
 })
 rl.on("close", () => {
   closed = true
-  if (pending === 0) process.exit(0)
+  if (pending === 0) exitAfterDrain()
 })

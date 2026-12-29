@@ -576,6 +576,15 @@ remembering its layer (`Source`):
 
 [checkList](../../internal/plugin/store.go) keeps the last observed path stamp while a host fetch is in flight or the host has a pending reply. A plugin can call `input.magpie.holdReload()` when parking a callback and invoke the returned release function on every exit. [The Bun host](../../internal/plugin/host.js) reports only the first hold and last release. The next check after draining applies all path edits together. [The deadline](../../internal/plugin/pathstamp.go) is 65 minutes from the first edit, independent of later edits. List changes, installed dependency changes, inaccessible paths, explicit restarts and shutdown do not wait for a callback. See [path edit tests](../../internal/plugin/pathstamp_test.go).
 
+## Releasing provider leases on host shutdown
+
+The Bun host invokes callbacks registered with `input.magpie.onShutdown(fn)`
+once stdin closes and outstanding calls drain. The returned function unregisters
+the callback. The host runs these callbacks concurrently and waits up to 1.5
+seconds within Go's normal two-second stop budget. A rejection cannot skip a
+sibling's cleanup. Forced termination still requires the provider's lease TTL.
+See [the shutdown test](../../internal/plugin/host_shutdown_test.go).
+
 ## Memory pressure while a tool is running
 
 [The Bun host](../../internal/plugin/host.js) checks resident memory each minute after the initial ten minutes. On Windows the normal and emergency thresholds are 1024 and 1280 MiB. Other systems retain 512 and 640 MiB. Above the normal threshold after collection the host requests replacement. An active provider fetch or a pending reload hold can delay that request until the next idle check, up to five minutes from the first high reading. New requests cannot extend this grace period. A reading at or above the emergency threshold after collection bypasses the wait. A reading at or below the normal threshold clears the pending decision. These [limits](../../internal/plugin/host.go) are independent of the path edit deadline. See [host memory tests](../../internal/plugin/host_heavy_test.go).
