@@ -11,7 +11,7 @@ export function remoteContext(previous) {
 
 export function observeContext(ctx, event, diagnostics) {
   const data = event.data
-  if (!ctx || !data || event.turnScope === "background") return
+  if (!ctx || !data || event.turnScope === "background" || event.agentMeta?.parentUuid) return
   if (event.type === "compact_boundary") {
     if (!["auto","manual"].includes(data.trigger)) return
     ctx.epoch++

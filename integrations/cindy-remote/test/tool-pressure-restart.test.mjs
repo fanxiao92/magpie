@@ -40,6 +40,7 @@ async function host(directory,phase,id) {
   const diagnostics=createDiagnostics({deadline,write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
   const event=(type,data)=>({t:"event",event:{type,data}})
   const body=branch(id)
+  if (phase==="continue") body.messages.push({role:"user",content:"a fresh instruction"})
   const connect=async()=>({
     close(){}, async reconnect(){},
     async invoke(channel,[op]) {
@@ -78,6 +79,7 @@ async function host(directory,phase,id) {
           sends.push("foreground")
           assert.match(text,/private checkpoint[\s\S]*last correction[\s\S]*private command/)
           assert.ok(text.endsWith(body.messages.at(-1).content))
+          if (phase==="continue") queue.push(event("done",{result:"new visible answer"}))
           assert.equal(text.split("private tool output").length,2)
           assert.doesNotMatch(text,/private record/)
         }
@@ -117,6 +119,16 @@ async function host(directory,phase,id) {
     writeSync(1,JSON.stringify({call}))
     process.exit(0)
   }
+  if (phase==="continue") {
+    assert.equal(response.status,200)
+    assert.equal(d.tool_recovery_restored,true)
+    assert.equal(d.segments_reused,1)
+    assert.deepEqual(sends,["foreground"])
+    assert.match(output,/new visible answer/)
+    backend.close()
+    writeSync(1,JSON.stringify({phase}))
+    return
+  }
   assert.equal(response.status,422)
   assert.equal(response.headers.get("x-should-retry"),"false")
   assert.doesNotMatch(output,/server.?error|timeout|timed? out|private/i)
@@ -125,6 +137,9 @@ async function host(directory,phase,id) {
     assert.deepEqual(sends,["summary","foreground"])
     assert.equal(snapshots,77)
     assert.equal(d.tool_pressure_tokens,247212)
+    assert.equal(d.tool_projected_tokens,247212+countTokens(body.messages.at(-1).content))
+    assert.equal(d.tool_recovery_saved,true)
+    assert.equal(d.tool_probe_status,"unavailable")
     assert.equal(d.tool_extension_ms,0)
     assert.equal(d.tool_wait_ms,150000)
     assert.equal(d.deadline_kind,"tool_first_content")
@@ -144,7 +159,7 @@ async function host(directory,phase,id) {
 
 if (process.argv[2]==="--pressure-host") {
   await host(...process.argv.slice(3))
-} else test("351913 tokens across three hosts: 77 state polls never authorize a second tool send",{timeout:190000},t=>{
+} else test("351913 tokens across four hosts: 77 state polls, duplicate denied, new instruction reuses summary",{timeout:190000},t=>{
   const directory=mkdtempSync(join(tmpdir(),"mp-tool-pressure-"))
   t.after(()=>rmSync(directory,{recursive:true,force:true}))
   const launch=(phase,...args)=>JSON.parse(execFileSync(process.execPath,
@@ -153,6 +168,7 @@ if (process.argv[2]==="--pressure-host") {
   const {call}=launch("park")
   assert.equal(launch("deliver",call).phase,"deliver")
   assert.equal(launch("duplicate",call).phase,"duplicate")
+  assert.equal(launch("continue",call).phase,"continue")
   for (const file of readdirSync(directory)) {
     assert.doesNotMatch(readFileSync(join(directory,file)).toString(),/private record|private command|private checkpoint|private tool output/)
   }

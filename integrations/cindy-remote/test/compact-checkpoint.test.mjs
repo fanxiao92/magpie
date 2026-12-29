@@ -37,15 +37,17 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
         localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
       if (op.op==="open") runs.set(op.runId,[{t:"started",handle:{id:f.mismatch ? "other" : native}}])
       const queue = runs.get(op.runId)
+      if (op.method==="getContextUsage" && f.probeSwitched) queue.push({t:"state",state:{turnRunning:true,currentTurnId:"turn-b"}})
+      if (op.method==="getContextUsage" && f.probeHang) return new Promise(()=>{})
       if (op.method==="getContextUsage" && f.timeout) throw Object.assign(Error("timeout"),{code:"INVOKE_TIMEOUT"})
       if (op.method==="getContextUsage" && f.denied) {
         queue.push({t:"result",callId:op.callId,ok:false,error:{code:"FORBIDDEN",message:"private"}})
         return {}
       }
-      if (op.method==="getContextUsage") queue.push({t:"result",callId:op.callId,ok:true,value:{totalTokens:f.empty ? 0 : 32750,maxTokens:f.window ?? 272000}})
+      if (op.method==="getContextUsage") queue.push({t:"result",callId:op.callId,ok:true,value:{totalTokens:f.empty ? 0 : (f.probeTokens ?? 32750),maxTokens:f.window ?? 272000}})
       if (op.method==="send") {
         if (f.sendFail) throw Object.assign(new Error("private"),{code:"INVOKE_TIMEOUT"})
-        queue.push({t:"result",callId:op.callId,ok:true})
+        if (!f.hideSendResult) queue.push({t:"result",callId:op.callId,ok:true})
         if (f.sends().length===1) {
           queue.push(frame("status",{contextWindow:f.reportedWindow ?? 272000}))
           if (f.compact) queue.push(frame("compact_boundary",{trigger:"auto",preTokens:245675,postTokens:32000}))
@@ -53,6 +55,7 @@ function fixture(t, {stream=false, compact=true, park=true} = {}) {
           if (f.park) {queue.push(callback(1));return {}}
         }
         if (f.quota) { queue.push(...f.quota); return {} }
+        if (f.stallForeground && !op.payload.json[1].toolsDisabled) return {}
         if (f.abortSuccessor) { f.ctl.abort(); throw f.ctl.signal.reason }
         if (f.parkSuccessor) queue.push(callback(2))
         else queue.push(frame("done",{result:"finished"}))
@@ -969,7 +972,7 @@ for(const mode of ["below","unknown","other window","unscoped","no earlier excha
   test("leave a live tool in place when pressure compaction is unsafe: "+mode,async t=>{
     const f=pressureFixture(t,{compact:false})
     f.http=true
-    if(mode==="below") f.total=244799
+    if(mode==="below") f.total=244790
     if(mode==="unknown") f.unmeasured=true
     if(mode==="other window") f.reportedWindow=436000
     if(mode==="unscoped") f.session=undefined
@@ -1030,7 +1033,7 @@ for (const lost of [true,false]) test("a pressure summary survives failed foregr
   }
 })
 
-for (const finish of [true,false]) test("fresh foreground work extends the reply once, finish="+finish,async t=>{
+for (const finish of [true,false]) test("fresh foreground work renews the idle wait twice, finish="+finish,async t=>{
   const f=fixture(t)
   f.http=true
   await f.result()
@@ -1044,16 +1047,16 @@ for (const finish of [true,false]) test("fresh foreground work extends the reply
     switch(++polls) {
       case 1: now=145000; return state
       case 2: now=149000; return progress
-      case 3: now=150000; return state
+      case 3: now=167000; return state
       case 4: now=169000; return progress
-      case 5: now=finish?169999:170000; return {t:"event",event:{type:"done",data:{result:"finished"}}}
+      case 5: now=finish?318999:319000; return {t:"event",event:{type:"done",data:{result:"finished"}}}
       default: assert.fail("an extra poll was not expected")
     }
   }
   const out=await f.ask(), d=f.logs.at(-1)
-  assert.equal(d.tool_extension_ms,20000)
+  assert.equal(d.tool_extension_ms,169000)
   assert.equal(d.tool_progress_events,2)
-  assert.equal(d.tool_wait_ms,finish?169999:170000)
+  assert.equal(d.tool_wait_ms,finish?318999:319000)
   assert.equal(f.sends().length,1)
   assert.equal(f.ops.filter(op=>op.op==="reply").length,1)
   assert.doesNotMatch(JSON.stringify([out,d]),/private reasoning/)
@@ -1082,4 +1085,316 @@ for (const restart of [false,true]) test("quota after "+(restart?"restored":"liv
   assert.equal(f.sends().length,restart ? 2 : 1)
   assert.equal(f.ops.filter(op=>op.op==="reply").length,restart ? 0 : 1)
   assert.doesNotMatch(JSON.stringify([f.logs,res]),/private_switch_token|private actual output/)
+})
+
+for (const [size,compact,restart] of [[631,false,false],[632,false,false],[1031,true,true],[1031,false,true],[1031,true,false]]) {
+  test("tool text crosses the measured watermark only at 90%, tokens="+size+" compact="+compact+" restart="+restart,async t=>{
+    const f=pressureFixture(t,{compact})
+    f.http=true
+    f.total=244168
+    const result=" output".repeat(size)
+    const first=await f.result(result)
+    assert.equal(first.cindy_context.tokens,244168)
+    if (restart) f.restart()
+    const out=await f.ask(), d=f.logs.at(-1)
+    assert.equal(out.choices?.[0].message.content,"finished")
+    assert.equal(d.tool_base_tokens,244168)
+    assert.equal(d.tool_result_tokens,size)
+    assert.equal(d.tool_projected_tokens,244168+size)
+    assert.equal(!!d.branch_compacted,size>=632)
+    assert.equal(out.usage,undefined)
+    assert.notEqual(out.cindy_context?.tokens,244168+size)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,size>=632?0:1)
+    if (size>=632) {
+      assert.equal(f.sends().length,3)
+      assert.equal(f.sends()[2].payload.json[0].content[0].text.split(result).length,2)
+      assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+    }
+    assert.doesNotMatch(JSON.stringify(d),/private| output/)
+  })
+}
+
+for (const mode of ["live","restart","new receipt","boundary","unknown boundary"]) {
+  test("consecutive tool results accumulate only since the last measurement: "+mode,async t=>{
+    const f=pressureFixture(t)
+    f.total=244168
+    f.http=true
+    await f.result(" output".repeat(400))
+    f.more=2
+    if (mode==="new receipt") f.receipt={inputTokens:20000,outputTokens:5}
+    if (mode.includes("boundary")) f.boundary={trigger:"auto",preTokens:244568,postTokens:mode==="boundary"?30000:undefined}
+    await f.result(" output".repeat(232))
+    f.more=undefined
+    if (mode==="restart") f.restart()
+    assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+    const d=f.logs.at(-1)
+    const high=mode==="live" || mode==="restart"
+    assert.equal(d.tool_projected_tokens,high?244800:mode==="new receipt"?20237:mode==="boundary"?30232:undefined)
+    if (high) assert.equal(d.tool_prior_result_tokens,400)
+    assert.equal(!!d.branch_compacted,high)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,high?1:2)
+  })
+}
+
+function stalledClock(f,mode) {
+  let now=0, n=0
+  const state={t:"state",state:{turnRunning:true,currentTurnId:"turn-a"}}
+  f.clock=()=>now
+  toolStall(f,mode==="silent"?"no-receipt":"delivered")
+  f.limits={}
+  f.endPoll=()=>{
+    n++
+    now=n===1?110000:n===2?120000:n===3?140000:mode==="boundary"?270052:150052
+    if (n===2 && mode==="changed") return {t:"state",state:{turnRunning:true,currentTurnId:"turn-b"}}
+    if (n===2 && mode==="stopped") return {t:"state",state:{turnRunning:false}}
+    if (n===2 && mode==="boundary") return {t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:244168,postTokens:12000}}}
+    return state
+  }
+}
+
+for(const mode of ["silent","flat","mismatch","denied","hang","changed","stopped","boundary","late switch"]) {
+  test("stalled tool probes the original run once without extending or replaying: "+mode,async t=>{
+    const f=fixture(t)
+    f.http=true
+    f.total=244168
+    await f.result()
+    stalledClock(f,mode)
+    if (mode==="flat") f.probeTokens=244168
+    if (mode==="mismatch") f.window=436000
+    if (mode==="denied") f.denied=true
+    if (mode==="hang") f.probeHang=true
+    if (mode==="late switch") f.probeSwitched=true
+    const out=await f.ask(), d=f.logs.at(-1)
+    assert.equal(out.error.code,"tool_reply_incomplete")
+    assert.equal(d.deadline_kind,"tool_first_content")
+    assert.equal(d.tool_extension_ms,mode==="boundary"?120000:0)
+    assert.equal(d.tool_wait_ms,mode==="boundary"?270052:150052)
+    const probes=f.ops.filter(o=>o.method==="getContextUsage")
+    const skip=["changed","stopped","boundary"].includes(mode)
+    assert.equal(probes.length,skip?0:1)
+    if (!skip) assert.equal(probes[0].runId,f.opens()[0].runId)
+    assert.equal(d.tool_probe_status,skip?undefined:["flat","silent"].includes(mode)?"verified":"unavailable")
+    assert.equal(d.tool_context_decreased,mode==="flat"?false:mode==="silent"?true:undefined)
+    assert.equal(d.tool_compacted,mode==="boundary")
+    assert.equal(d.tool_turn_changed,mode==="changed" || mode==="late switch")
+    assert.equal(d.tool_run_state,"closed")
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
+    assert.equal(f.sends().length,1)
+    assert.doesNotMatch(JSON.stringify(d),/private|turn-a|turn-b/)
+  })
+}
+
+for(const mode of ["exact","edited","lost close","different session"]) {
+  test("a timed-out pressure send reuses only its sealed prefix on a new instruction: "+mode,async t=>{
+    const f=pressureFixture(t,{compact:false})
+    f.http=true
+    f.total=244168
+    const text="measured result"+" output".repeat(1031)
+    await f.result(text)
+    f.stallForeground=true
+    if (mode==="lost close") f.noReceipt=()=>f.sends().length===3?{closed:false}:{}
+    stalledClock(f,"silent")
+    const out=await f.ask(), d=f.logs.at(-1)
+    assert.equal(out.error?.code,"tool_reply_incomplete")
+    assert.equal(d.tool_recovery_saved,mode==="lost close"?undefined:true)
+    assert.equal(f.sends().length,3)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+    f.restart()
+    f.stallForeground=f.abortMode=f.afterReply=f.limits=f.clock=f.noReceipt=undefined
+    assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+    if (mode==="edited") f.messages.at(-1).content+=" edited"
+    if (mode==="different session") f.session=["client","another"]
+    f.messages.push({role:"user",content:"new instruction"},{role:"user",content:"another instruction"})
+    const next=await f.ask(), restored=f.logs.at(-1)
+    assert.equal(next.choices?.[0].message.content,"finished")
+    assert.equal(f.sends().length,4)
+    assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+    const prompt=f.sends().at(-1).payload.json[0].content[0].text
+    for (const token of [text,"latest user correction","new instruction","another instruction"]) assert.equal(prompt.split(token).length,2)
+    assert.equal(restored.segments_reused,mode==="exact"?1:undefined)
+    assert.equal(prompt.includes("private initial history"),mode!=="exact")
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+    assert.doesNotMatch(JSON.stringify(f.logs),/measured result|private initial history/)
+  })
+}
+
+for (const unmeasured of [true,false]) test("an uncompacted timeout spends even a first tool without a native checkpoint, unmeasured="+unmeasured,async t=>{
+  const f=fixture(t,{compact:false})
+  f.http=true
+  f.unmeasured=unmeasured
+  await f.result()
+  stalledClock(f,"silent")
+  assert.equal((await f.ask()).error.code,"tool_reply_incomplete")
+  f.restart()
+  f.abortMode=f.afterReply=f.limits=f.clock=undefined
+  assert.equal((await f.ask()).error?.code,"checkpoint_duplicate")
+  assert.equal(f.sends().length,1)
+  f.messages.push({role:"user",content:"check progress"})
+  assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+  assert.equal(f.logs.at(-1).tool_recovery_restored,true)
+  assert.equal(f.sends().length,2)
+  assert.equal(f.opens()[1].payload.json.options.resumeSessionId,undefined)
+  assert.equal(f.sends()[1].payload.json[0].content[0].text.split("private actual output").length,2)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
+})
+
+test("a restored handoff anchors the next tool to its newly checked native usage",async t=>{
+  const f=pressureFixture(t)
+  f.http=true
+  f.total=20000
+  await f.result(" output".repeat(400))
+  f.restart()
+  f.probeTokens=244168
+  f.parkSuccessor=true
+  await f.result(" output".repeat(232))
+  f.parkSuccessor=false
+  assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+  const d=f.logs.at(-1)
+  assert.equal(d.tool_base_tokens,244168)
+  assert.equal(d.tool_prior_result_tokens,400)
+  assert.equal(d.tool_projected_tokens,244800)
+  assert.equal(d.branch_compacted,true)
+})
+
+test("an unacknowledged handoff cannot carry a stale measured baseline into another pressure plan",()=>{
+  const prior={tokens:244168,window:272000,extra:400}
+  const request={sessionKey:"s",remoteContext:{epoch:1},handoff:{epoch:1,pressure:prior,history:{}}}
+  assert.equal(toolPressure(request,272000,{awaiting:[],acknowledgedTool:false}),undefined)
+  assert.deepEqual(toolPressure(request,272000,{awaiting:[],acknowledgedTool:true}),prior)
+  assert.equal(toolPressure(request,436000,{awaiting:[],acknowledgedTool:true}),undefined)
+})
+
+// Actual incident timing, with synthetic data. The 146s compaction ran
+// on the native peer. No tool result or paid prompt may be sent again.
+const activeTool={t:"state",state:{turnRunning:true,currentTurnId:"foreground"}}
+const measuredBoundary={t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:246319,postTokens:32577}}}
+const thinkingDelta={t:"event",event:{type:"thinking",data:{stage:"delta",text:"private reasoning"}}}
+function postCompactClock(f, steps, mode="delivered") {
+  let at=0
+  f.clock=()=>at
+  toolStall(f,mode)
+  f.limits={}
+  f.endPoll=()=>{
+    const step=steps.shift()
+    assert.ok(step,"unexpected extra poll")
+    at=step[0]
+    return step[1]
+  }
+}
+
+for (const stream of [false,true]) test("146s native compaction followed by real thinking survives 170s and completes, stream="+stream,async t=>{
+  const f=fixture(t,{stream})
+  f.total=241680
+  // No earlier exchange fits a split, so the live peer must handle it.
+  await f.result(" output".repeat(4898))
+  postCompactClock(f,[
+    [145000,activeTool],[146315,measuredBoundary],[150990,thinkingDelta],
+    [166000,activeTool],[166695,thinkingDelta],[170125,activeTool],
+    [205000,{t:"event",event:{type:"done",data:{result:"finished"}}}]
+  ])
+  const out=await f.ask(), d=f.logs.at(-1)
+  assert.equal(d.event,"complete")
+  assert.equal(out.error,undefined)
+  assert.equal(d.tool_projected_tokens,246578)
+  assert.equal(d.branch_compacted,undefined)
+  assert.equal(d.remote_post_tokens,32577)
+  assert.equal(d.tool_progress_events,3)
+  assert.equal(d.tool_renewals,3)
+  assert.equal(d.tool_after_compact_ms,58685)
+  assert.equal(d.tool_wait_ms,205000)
+  assert.equal(f.sends().length,1)
+  assert.equal(f.ops.filter(o=>o.op==="reply").length,2)
+  assert.equal(d.replayed,false)
+  assert.doesNotMatch(JSON.stringify(d),/private|foreground/)
+})
+
+for(const mode of ["idle","total","old checkpoint","wrong window","stale usage","no-receipt","bad-close","changed turn","wrong handle","non-foreground"]) {
+  test("native post-compaction recovery requires a verified delivery, clean close and matching history: "+mode,async t=>{
+    const f=fixture(t,{compact:mode==="old checkpoint"})
+    f.http=true
+    f.total=241680
+    await f.result()
+    const steps=[[145000,activeTool],[146315,measuredBoundary]]
+    if (mode==="changed turn") steps.push([150000,{t:"state",state:{turnRunning:true,currentTurnId:"different"}}])
+    if (mode==="wrong handle") steps.push([150000,{t:"state",state:{turnRunning:true,id:"unrelated"}}])
+    if (mode==="non-foreground") steps[1]=[146315,{...measuredBoundary,event:{...measuredBoundary.event,agentMeta:{parentUuid:"child"}}}]
+    if (mode==="total") {
+      for (const at of [170000,285000,359999]) steps.push([at,activeTool],[at,thinkingDelta])
+      steps.push([360000,activeTool])
+    } else steps.push([mode==="non-foreground"?150000:296315,activeTool])
+    postCompactClock(f,steps,["bad-close","no-receipt"].includes(mode)?mode:"delivered")
+    const out=await f.ask(), d=f.logs.at(-1)
+    assert.equal(out.status,422)
+    assert.equal(out.error.code,"tool_reply_incomplete")
+    assert.equal(out.shouldRetry,"false")
+    assert.equal(d.deadline_kind,mode==="total"?"tool_total":"tool_first_content")
+    const saved=["idle","total","old checkpoint","wrong window","stale usage"].includes(mode)
+    assert.equal(!!d.tool_compact_saved,saved)
+    assert.equal(f.sends().length,1)
+    f.restart()
+    f.abortMode=f.limits=f.clock=f.afterReply=undefined
+    assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+    if (mode==="wrong window") f.window=436000
+    if (mode==="stale usage") f.probeTokens=246319
+    f.messages.push({role:"user",content:"continue from current progress"})
+    const next=await f.ask(), r=f.logs.at(-1)
+    assert.equal(next.choices?.[0].message.content,"finished")
+    const restored=saved && !["wrong window","stale usage"].includes(mode)
+    assert.equal(!!r.tool_compact_restored,restored)
+    const prompt=f.sends()[1].payload.json[0].content[0].text
+    if (restored) {
+      assert.equal(prompt,"continue from current progress")
+      assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,f.native)
+      assert.equal(r.checkpoint_restored,true)
+    } else assert.match(prompt,/private initial history/)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,1)
+    assert.equal(f.sends().length,2)
+    assert.doesNotMatch(JSON.stringify([d,r]),/private|unrelated/)
+  })
+}
+
+for (const mode of ["confirmed","no send result","missing alias","truncated context"]) {
+  test("a claimed tool compacted by its replacement host needs its own send receipt: "+mode,async t=>{
+    const f=fixture(t)
+    f.http=true
+    await f.result()
+    f.restart()
+    f.stallForeground=true
+    f.hideSendResult=mode==="no send result"
+    postCompactClock(f,[[145000,activeTool],[146315,measuredBoundary],[296315,activeTool]],"no-receipt")
+    const out=await f.ask(), d=f.logs.at(-1)
+    assert.equal(out.error.code,"tool_reply_incomplete")
+    assert.equal(!!d.tool_compact_saved,mode!=="no send result")
+    assert.equal(f.sends().length,2)
+    f.restart()
+    f.stallForeground=f.abortMode=f.limits=f.clock=f.afterReply=f.hideSendResult=undefined
+    if (mode==="missing alias") f.mismatch=true
+    if (mode==="truncated context") f.probeTokens=512
+    assert.equal((await f.ask()).error.code,"checkpoint_duplicate")
+    f.messages.push({role:"user",content:"new question"})
+    assert.equal((await f.ask()).choices?.[0].message.content,"finished")
+    const prompt=f.sends().at(-1).payload.json[0].content[0].text
+    assert.equal(prompt==="new question",mode==="confirmed")
+    assert.equal(!!f.logs.at(-1).tool_compact_restored,mode==="confirmed")
+    assert.equal(f.sends().length,3)
+    assert.equal(f.ops.filter(o=>o.op==="reply").length,0)
+  })
+}
+
+test("a child compaction cannot create a first native recovery record after an acknowledged tool",async t=>{
+  const f=pressureFixture(t,{compact:false})
+  f.http=true
+  f.total=241680
+  await f.result()
+  const child={...measuredBoundary,event:{...measuredBoundary.event,agentMeta:{parentUuid:"child"}}}
+  postCompactClock(f,[[145000,activeTool],[146315,child],[150000,activeTool]])
+  assert.equal((await f.ask()).error.code,"tool_reply_incomplete")
+  assert.notEqual(f.logs.at(-1).cancelled_checkpoint_saved,true)
+  assert.notEqual(f.logs.at(-1).remote_compacted,true)
+  f.abortMode=f.limits=f.clock=f.afterReply=undefined
+  f.restart()
+  f.messages.push({role:"user",content:"verify the task"})
+  await f.ask()
+  assert.equal(f.opens().at(-1).payload.json.options.resumeSessionId,undefined)
+  assert.match(f.sends().at(-1).payload.json[0].content[0].text,/private initial history/)
 })

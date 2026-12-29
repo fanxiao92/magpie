@@ -303,18 +303,36 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
   return {
     segments,
     save(scope,digest,native,diagnostics) {
-      // A measured high-water handoff needs the same single-owner guard
+      // A measured handoff can cross the limit when its result arrives,
       // even before the first native compaction. Completed handles still
       // require a real compaction epoch.
       const pressure = native.runId && native.pressure
-      if (!scope || !digest || !validId(native.nativeId) || !validId(native.task) ||
-          (!(native.context?.epoch > 0) && !pressure)) return false
-      const record = {digest,expires:now()+ttl,nativeId:native.nativeId,task:native.task,context:remoteContext(native.context)}
-      if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
-      if (native.cancelled && !native.runId) record.cancelled=true
-      if (native.branchRef && !native.runId && !native.cancelled) record.branchRef=native.branchRef
+      if (!scope || !digest) return false
+      const record = {digest,expires:now()+ttl}
+      if (native.recoveryOnly && !native.runId) {
+        // No native authority. Bind the next explicit instruction to the
+        // client's exact tool results and any completed local summary.
+        record.recoveryOnly = true
+        record.cancelled = true
+      } else {
+        if (!validId(native.nativeId) || !validId(native.task) || (!(native.context?.epoch > 0) && !pressure)) return false
+        record.nativeId=native.nativeId
+        record.task=native.task
+        record.context=remoteContext(native.context)
+        if (Number.isSafeInteger(native.context.baseTokens)) record.context.baseTokens=native.context.baseTokens
+        if (native.cancelled && !native.runId) {
+          record.cancelled=true
+          if (native.compactedTool) {
+            const {preTokens,postTokens} = native.compactedTool
+            if (!Number.isSafeInteger(preTokens) || !Number.isSafeInteger(postTokens) ||
+                postTokens <= 0 || postTokens >= preTokens) return false
+            record.compactedTool = {preTokens,postTokens}
+          }
+        }
+      }
+      if (native.branchRef) record.branchRef=native.branchRef
       if (native.runId) {
-        if (pressure) record.pressure={tokens:pressure.tokens,window:pressure.window}
+        if (pressure) record.pressure={tokens:pressure.tokens,window:pressure.window,extra:pressure.extra}
         record.runId=native.runId
         record.pending=native.awaiting.map(row=>row.index)
       }
@@ -341,6 +359,25 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
       } finally { discard(temp) }
     },
     take(scope,digest,diagnostics) { return take(scope,digest,diagnostics) },
+    // A first, uncompacted handoff may have no restorable native handle.
+    // Spend its exact call before delivery too, without storing any payload.
+    spendTool(scope,fingerprint,diagnostics) {
+      const name = nameOf(scope,fingerprint)
+      if (!directory) {
+        if (receipts.get(name)?.until > now()) duplicate(diagnostics)
+        remember(receipts,name,{until:now()+ttl})
+        return
+      }
+      try {
+        mkdirSync(directory,{recursive:true,mode:0o700})
+        maintain(diagnostics)
+        writeFileSync(join(directory,name.slice(0,64)+".used"),"",{flag:"wx",mode:0o600})
+      } catch (error) {
+        if (error.code === "EEXIST") duplicate(diagnostics)
+        diagnostics?.mark({checkpoint_error:true})
+        throw diagnosticError("session_closed")
+      }
+    },
     takeTool(scope,fingerprint,diagnostics,liveRun) {
       if (fingerprint) return take(scope,()=>fingerprint,diagnostics,fingerprint,liveRun)
     },

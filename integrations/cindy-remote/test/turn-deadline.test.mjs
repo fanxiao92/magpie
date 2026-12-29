@@ -232,27 +232,27 @@ test("a late tool receipt cannot resurrect an expired clock or restart visible o
 const running = {t:"state",state:{turnRunning:true,currentTurnId:"original"}}
 const thinking = {t:"event",event:{type:"thinking",data:{stage:"delta",text:"private reasoning"}}}
 const compacted = {t:"event",event:{type:"compact_boundary",data:{trigger:"auto",preTokens:240000,postTokens:42000}}}
-for(const event of [thinking,compacted]) test("one bounded extension for a live run with recent "+event.event.type,()=>{
+for(const event of [thinking,compacted]) test("real foreground activity resets the tool idle budget: "+event.event.type,()=>{
   let now=0
   const d=turnDeadline(undefined,{},()=>now)
   try {
     d.toolReply()
     d.stage("waiting_completion")
-    now=149000
-    d.observeTool(event)
+    now=146315
     d.observeTool(running)
-    now=150000
+    d.observeTool(event)
+    now=170000
     d.check()
-    assert.equal(d.toolMetrics().tool_extension_ms,20000)
-    assert.equal(d.toolMetrics().tool_state_age_ms,1000)
-    assert.equal(d.toolMetrics().tool_progress_age_ms,1000)
-    now=169999
+    assert.equal(d.toolMetrics().tool_extension_ms,146315)
+    now=296314
     d.observeTool(running)
-    d.observeTool(event)
+    d.observeTool(compacted===event?compacted:{t:"event",event:{type:"status",data:{}}})
     d.check()
     now++
     assert.throws(()=>d.check(),{name:"TimeoutError"})
-    assert.equal(d.expired.deadline_ms,170000)
+    assert.equal(d.expired.deadline_kind,"tool_first_content")
+    assert.equal(d.toolMetrics().tool_idle_ms,150000)
+    assert.equal(d.toolMetrics().tool_renewals,1)
     assert.doesNotMatch(JSON.stringify(d.toolMetrics()),/private|original/)
   } finally { d.finish() }
 })
@@ -286,18 +286,93 @@ for(const mode of ["idle","stale","stale state","unchanged","missing","late","ch
   })
 }
 
-test("a late acknowledgement cannot extend the tool wait past the request cap",()=>{
+test("the absolute tool cap includes setup, survives retries and wins over fresh thinking",()=>{
   let now=0
   const d=turnDeadline(undefined,{},()=>now)
   try {
     d.stage("waiting_completion")
     now=40000
     d.toolReply()
-    now=169001
-    d.observeTool(thinking)
-    d.observeTool(running)
-    now=170000
+    for (now of [140000,169001,250000,359999]) {
+      d.observeTool(running)
+      d.observeTool(thinking)
+      d.stage("poll_resume_wait")
+      d.stage("waiting_completion")
+      d.toolReply()
+      d.check()
+    }
+    now=360000
+    d.observeTool(compacted)
     assert.throws(()=>d.check(),{name:"TimeoutError"})
-    assert.equal(d.toolMetrics().tool_extension_ms,0)
+    assert.equal(d.expired.deadline_kind,"tool_total")
+    assert.equal(d.expired.deadline_ms,360000)
+    assert.equal(d.toolMetrics().tool_wait_ms,320000)
+    assert.equal(d.toolMetrics().tool_idle_ms,1)
+    assert.equal(d.toolMetrics().tool_compacted,false)
   } finally {d.finish()}
+})
+
+test("completed private segments cannot reset the original tool request cap",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{},()=>now)
+  try {
+    d.toolRequest()
+    for(const time of [110000,220000,330000]) {
+      d.stage("waiting_completion")
+      d.startSummary()
+      now=time
+      d.checkpoint()
+    }
+    d.stage("waiting_completion")
+    d.toolReply()
+    now=359999
+    d.observeTool(running)
+    d.observeTool(compacted)
+    d.check()
+    now++
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_kind,"tool_total")
+  } finally { d.finish() }
+})
+
+for (const mode of ["background","child","zero","growth","changed","stopped","late","snapshot","blank","visible","backoff"]) {
+  test("tool idle clock ignores noise, inactive runs and late work: "+mode,()=>{
+    let now=0
+    const d=turnDeadline(undefined,{},()=>now)
+    try {
+      d.toolReply()
+      d.stage("waiting_completion")
+      d.observeTool(running)
+      now=149999
+      d.observeTool(running)
+      const event=structuredClone(compacted)
+      if (mode==="background") event.event.turnScope="background"
+      if (mode==="child") event.event.agentMeta={parentUuid:"parent"}
+      if (mode==="zero") event.event.data.postTokens=0
+      if (mode==="growth") event.event.data.postTokens=250000
+      if (mode==="changed") d.observeTool({t:"state",state:{turnRunning:true,currentTurnId:"other"}})
+      if (mode==="stopped") d.observeTool({t:"state",state:{turnRunning:false}})
+      if (mode==="late") now++
+      if (mode==="visible") d.content()
+      if (mode==="backoff") d.stage("poll_resume_wait")
+      if (mode==="snapshot" || mode==="blank") event.event={type:"thinking",data:{stage:"delta",isFullText:mode==="snapshot",text:mode==="blank"?"    ":"snapshot"}}
+      d.observeTool(event)
+      now=150000
+      if (mode==="visible") d.check()
+      else assert.throws(()=>d.check(),{name:"TimeoutError"})
+      assert.equal(d.toolMetrics().tool_renewals,0)
+    } finally { d.finish() }
+  })
+}
+
+test("binding a tool cap never restarts an existing authorization deadline",()=>{
+  let now=0
+  const d=turnDeadline(undefined,{},()=>now)
+  try {
+    now=19000
+    d.toolRequest()
+    now=20000
+    assert.throws(()=>d.check(),{name:"TimeoutError"})
+    assert.equal(d.expired.deadline_kind,"authorization")
+  } finally { d.finish() }
 })

@@ -5,22 +5,41 @@ import { clientError } from "./diagnostics.js"
 import { renderBranch } from "./branch-history.js"
 import { renderSummary } from "./summary.js"
 
-// A handoff estimate can include history that the native agent has
-// already compacted. Only its current, measured usage can authorize a
-// paid summary while an exact live continuation is still available.
+// Keep the remote measurement separate from result text counted locally.
+// A UI handoff estimate can contain an entire already-compacted history.
 export function toolPressure(request, limit, pending) {
-  const {tokens,window} = request.remoteContext
+  const {tokens,window,epoch} = request.remoteContext
   if (!request.sessionKey || request.imageTokens || request.piSummary || pending.awaiting.length ||
       !Number.isSafeInteger(limit) || limit < 8192 || limit > 2147483647 ||
-      (window !== undefined && window !== limit) ||
-      !Number.isSafeInteger(tokens) || tokens < rebuildThreshold(limit) || tokens > 2147483647) return
-  return {tokens,window:limit}
+      (window !== undefined && window !== limit)) return
+  const turn = request.handoff
+  if (tokens === undefined && pending.acknowledgedTool && turn && turn.epoch === epoch) {
+    const checked = turn.history.checkedTokens
+    if (Number.isSafeInteger(turn.restoredResultTokens) && turn.history.checkedWindow === limit &&
+        Number.isSafeInteger(checked) && checked > 0 && checked <= limit) {
+      return {tokens:checked,window:limit,extra:turn.restoredResultTokens}
+    }
+    if (turn.pressure?.window === limit) return turn.pressure
+  }
+  if (Number.isSafeInteger(tokens) && tokens > 0 && tokens <= 2147483647) return {tokens,window:limit}
 }
 
-export async function planToolPressure(request, limit, pressure) {
-  if (!pressure || pressure.window !== limit || request.imageTokens) return
+// Called only after matching a single tool result to its parked call.
+// Carry only result increments from this native history until its next receipt.
+export async function planToolPressure(request, limit, pressure, diagnostics) {
+  const result = request.transcript?.at(-1)
+  if (!pressure || pressure.window !== limit || request.imageTokens || request.piSummary ||
+      result?.role !== "tool" || typeof result.text !== "string") return
+  const {tokens,extra=0} = pressure
+  if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens > 2147483647 ||
+      !Number.isSafeInteger(extra) || extra < 0 || extra > 2147483647) return
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
-  return planBranch(request,limit,text => countTokens(text,{disallowedSpecial:new Set()}))
+  const count = text => countTokens(text,{disallowedSpecial:new Set()})
+  const added = count(result.text), projected = tokens + extra + added
+  diagnostics?.mark({tool_base_tokens:tokens,tool_prior_result_tokens:extra,
+    tool_result_tokens:added,tool_projected_tokens:projected})
+  const plan = projected >= rebuildThreshold(limit) ? planBranch(request,limit,count) : undefined
+  return {plan,added,pressure:{tokens,window:limit,extra:extra+added}}
 }
 
 // A fresh run receives serialized history, not the parked agent's context.

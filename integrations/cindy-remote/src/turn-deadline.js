@@ -7,11 +7,12 @@ const limits = { validation: 20_000, authorization: 20_000, catalog_lookup: 30_0
 export function turnDeadline(client, overrides, now = () => performance.now()) {
   const budgets = { ...limits, ...overrides }
   budgets.tool_first_content ??= budgets.first_content
+  budgets.tool_total ??= 360_000
   budgets.summary_idle ??= budgets.first_content
   budgets.summary_total ??= 360_000
   const controller = new AbortController()
   const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal
-  let startup, opening, tool, phase, summary
+  let startup, opening, tool, phase, summary, toolCap = Infinity
   const start = now()
   let firstDue = start + budgets.first_content, due = Infinity, timer, kind, budget, expired, stopped
   const clear = () => { clearTimeout(timer); timer = undefined }
@@ -19,18 +20,6 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     if (stopped || signal.aborted || due === Infinity) return
     const at = now(), lag = at - due
     if (lag < 0) return
-    // Use the same cursor reader's latest state. A competing poll could
-    // race a tool callback. Heartbeats alone cannot move this deadline.
-    if (kind === "tool_first_content" && !tool.extended && phase === "waiting_completion" &&
-        tool.running === true && !tool.changedTurn && at-tool.stateAt <= 10_000 && at-tool.progressAt <= 30_000) {
-      const next = Math.min(tool.cap,firstDue+20_000)
-      if (next > at) {
-        tool.extended = next-firstDue
-        due = firstDue = next
-        budget = next-tool.at
-        return
-      }
-    }
     if (tool) tool.end ??= at
     if (summary) summary.end = at
     expired = { deadline_kind: kind, deadline_ms: Math.round(budget), deadline_lag_ms: Math.round(lag) }
@@ -49,10 +38,12 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     phase = name
     const ms = startup && name === "waiting_start" ? undefined : budgets[name]
     const end = ms ? now() + ms : Infinity
+    firstDue = Math.min(firstDue,toolCap)
     due = Math.min(end, firstDue)
-    kind = due !== firstDue ? name : summary ? (firstDue === summary.cap ? "summary_total" : "summary_idle")
+    kind = due !== firstDue ? name : due !== Infinity && due === toolCap ? "tool_total"
+      : summary ? (firstDue === summary.cap ? "summary_total" : "summary_idle")
       : tool ? "tool_first_content" : "first_content"
-    budget = kind === "tool_first_content" ? firstDue-tool.at : budgets[kind]
+    budget = kind === "tool_first_content" ? budgets.tool_first_content : budgets[kind]
     schedule()
   }
   // A hidden run has no visible first byte. Start its own bounded wait
@@ -82,43 +73,92 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
       summary_wait_ms:Math.round(at-summary.at),summary_idle_ms:Math.round(at-summary.last),
       summary_progress_events:summary.text+summary.thinking,summary_text_events:summary.text}
   }
-  // An MCP result can follow an approval, an upload and a reconnect.
-  // Start once, after the result RPC returns. A permission alone never
-  // earns more time. Poll retries still use this absolute deadline.
+  // Bind the limit to HTTP admission, before authorization, segmentation
+  // and any reconnect. A private checkpoint cannot buy another six minutes.
+  function toolRequest() {
+    if (toolCap !== Infinity || stopped || firstDue === Infinity || signal.aborted) return
+    check()
+    if (signal.aborted) return
+    toolCap = start + budgets.tool_total
+    firstDue = Math.min(firstDue,toolCap)
+    // Binding a shorter total may reduce an active stage, never restart it.
+    if (toolCap <= due) {
+      due = toolCap
+      kind = "tool_total"
+      budget = budgets.tool_total
+      schedule()
+    }
+  }
   function toolReply() {
     check()
     signal.throwIfAborted()
     if (tool || stopped || firstDue === Infinity) return
-    tool = {at:now(), progress:0, extended:0, cap:firstDue+20_000}
-    due = firstDue = Math.min(tool.cap,tool.at+budgets.tool_first_content)
-    kind = "tool_first_content"
-    budget = firstDue-tool.at
-    schedule()
+    toolRequest()
+    signal.throwIfAborted()
+    const at = now()
+    firstDue = Math.min(toolCap,at+budgets.tool_first_content)
+    tool = {at, initialDue:firstDue, last:at, progress:0, renewals:0, extended:0}
+    stage("waiting_completion")
   }
   function observeTool(item) {
     if (!tool || tool.end !== undefined || signal.aborted || stopped) return
-    // A delayed event loop can deliver late frames before the timer runs.
+    // Check the old deadline before admitting a possibly delayed frame.
     check()
-    if (signal.aborted) return
-    const event = item.event
+    const event = item.event, at = now()
     if (item.t === "state") {
       const {currentTurnId,turnRunning} = item.state
       if (typeof currentTurnId === "string" && currentTurnId) {
         tool.turn ??= currentTurnId
         if (tool.turn !== currentTurnId) tool.changedTurn = true
       }
-      tool.running = typeof turnRunning === "boolean" ? turnRunning : undefined
-      tool.stateAt = now()
+      if (turnRunning === false || item.state.providerGroupSwitch !== undefined) tool.stopped = true
+      // A late snapshot can disqualify a handle, never earn more time.
+      if (!signal.aborted) {
+        tool.running = typeof turnRunning === "boolean" ? turnRunning : undefined
+        tool.stateAt = at
+      }
+      if (tool.changedTurn || tool.stopped) return "inactive"
+      return
     }
-    if (item.t !== "event" || event?.turnScope === "background" || event?.agentMeta?.parentUuid) return
+    if (signal.aborted || phase !== "waiting_completion" || tool.changedTurn || tool.stopped ||
+        item.t !== "event" || event?.turnScope === "background" || event?.agentMeta?.parentUuid) return
     const data = event?.data
-    if ((event?.type === "thinking" && data?.stage === "delta" && typeof data.text === "string" && data.text.trim()) ||
-        (event?.type === "compact_boundary" && ["manual","auto"].includes(data?.trigger) &&
-          Number.isSafeInteger(data.preTokens) && Number.isSafeInteger(data.postTokens) &&
-          data.preTokens > data.postTokens && data.postTokens >= 0)) {
-      tool.progress++
-      tool.progressAt = now()
+    // A measured reduction is its own evidence. A repeated snapshot of
+    // that boundary must never reset idle time. Thinking also needs a
+    // recent running snapshot from this reader, never a background agent.
+    const compact = event?.type === "compact_boundary" && tool.compactAt === undefined &&
+      ["manual","auto"].includes(data?.trigger) && Number.isSafeInteger(data.preTokens) &&
+      Number.isSafeInteger(data.postTokens) && data.preTokens <= 2147483647 &&
+      data.preTokens > data.postTokens && data.postTokens > 0
+    const thinking = event?.type === "thinking" && data?.stage === "delta" &&
+      data.isFullText !== true && typeof data.text === "string" && data.text.trim() &&
+      tool.running === true && at-tool.stateAt <= 10_000
+    if (!compact && !thinking) return
+    if (compact) tool.compactAt = at
+    tool.progress++
+    tool.last = at
+    const next = Math.min(toolCap,at+budgets.tool_first_content)
+    if (next > firstDue) {
+      tool.renewals++
+      firstDue = next
+      tool.extended = firstDue - tool.initialDue
+      stage("waiting_completion")
     }
+    if (compact) return "compacted"
+  }
+  // A read-only query shares the foreground cursor. It never counts as
+  // progress, even if the supplier reports a smaller context.
+  function probeTool() {
+    if (!tool || tool.probed || tool.end !== undefined || signal.aborted || stopped ||
+        tool.changedTurn || tool.stopped || phase !== "waiting_completion") return false
+    const at = now()
+    if (at >= due || at-tool.last < 120_000 ||
+        tool.running !== true || at-tool.stateAt > 10_000) return false
+    tool.probed = true
+    return true
+  }
+  function toolProbeCurrent() {
+    return tool?.probed && !tool.changedTurn && !tool.stopped && !signal.aborted && !stopped && tool.end === undefined
   }
   function toolMetrics() {
     if (!tool) return
@@ -126,8 +166,11 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
     const age = time => time === undefined ? undefined : Math.max(0,Math.round(at-time))
     return {tool_first_content_budget_ms:budgets.tool_first_content,
       tool_wait_ms:age(tool.at), tool_extension_ms:Math.round(tool.extended),
-      tool_state_age_ms:age(tool.stateAt), tool_progress_age_ms:age(tool.progressAt),
-      tool_running:tool.running, tool_progress_events:tool.progress}
+      tool_total_budget_ms:budgets.tool_total, tool_renewals:tool.renewals,
+      tool_idle_ms:age(tool.last), tool_after_compact_ms:age(tool.compactAt),
+      tool_state_age_ms:age(tool.stateAt), tool_progress_age_ms:tool.progress ? age(tool.last) : undefined,
+      tool_running:tool.running, tool_progress_events:tool.progress,
+      tool_compacted:tool.compactAt !== undefined, tool_turn_changed:!!tool.changedTurn}
   }
 
   // Keep the request clock alive long enough to verify a lost open ACK.
@@ -189,14 +232,14 @@ export function turnDeadline(client, overrides, now = () => performance.now()) {
   signal.addEventListener("abort", clear, { once: true })
   stage("authorization")
   return {
-    toolReply, observeTool, toolMetrics, startSummary, summaryProgress, summaryMetrics,
+    toolRequest, toolReply, observeTool, probeTool, toolProbeCurrent, toolMetrics, startSummary, summaryProgress, summaryMetrics,
     signal, stage, finish, watchStartup, watchOpening, failOpening, firstBudget: budgets.first_content, get expired() { return expired },
     check() { check(); signal.throwIfAborted() },
     content() {
       check()
       signal.throwIfAborted()
       if (tool) tool.end ??= now()
-      firstDue = due = Infinity
+      firstDue = due = toolCap = Infinity
       clear()
     },
     // A segmented Pi summary intentionally hides intermediate checkpoints.

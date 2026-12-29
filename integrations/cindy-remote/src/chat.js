@@ -312,6 +312,7 @@ export async function chatResponse(body, route, backend, signal, diagnostics, se
   if (route.agentKind === "pi") {
     request.remoteContext = remoteContext()
     request.messageCount = transcript.length
+    if (!summary && transcript.at(-1).role === "tool") diagnostics?.deadline?.toolRequest?.()
     if (transcript.findLast(row=>row.role !== "user")?.role === "tool") request.toolBoundary = true
     request.rebuildLimit = route.context
   }

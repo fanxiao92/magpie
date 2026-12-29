@@ -164,7 +164,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   const remember = value => {
     if (typeof value === "string" && value.trim() && value.length <= 4096) nativeId = value;
   };
-  let budgetCall;
+  let budgetCall, probeCall;
   let parked = false;
   // A switch offer belongs to one task. Only a foreground rejection on
   // a clean send may carry that task over to a fresh native session.
@@ -172,9 +172,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   let quotaBlocked = !!(prior || history?.claim || history?.cancelled || recovery?.toolBoundary);
   // Keep only indexes into the verified transcript, never the tool results.
   const awaiting = prior?.awaiting ?? [];
-  // A cancelled continuation is reusable only at a fully consumed poll
-  // boundary after exactly one acknowledged result and its foreground echo.
-  let eligible = !!prior?.checkpoint && !awaiting.length, delivered = false, observed = false, atBoundary = false;
+  // A cancelled continuation needs a complete poll boundary, one
+  // acknowledged delivery and its matching foreground echo or send result.
+  const claimedTool = !!history?.claim && continuation?.transcript.at(-1)?.role === "tool";
+  let eligible = !!(prior?.nativeId || claimedTool) && !awaiting.length;
+  let delivered = false, observed = false, atBoundary = false, compactedTool;
+  let originalNative = prior?.nativeId;
   if (prior?.permissionId) awaiting.push({ index: continuation.transcript.length - 1,
     permissionId: prior.permissionId, requestId: prior.requestId });
   let answeredId = prior?.requestId;
@@ -340,7 +343,6 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       const operation = { op: "poll", runs: [{ runId, cursor }], waitMs: 10_000, maxBytes: 256 * 1024 };
       const wasDelivered = delivered;
       const afterReply = acknowledgedTool;
-      atBoundary = eligible && observed && !pending.length && !awaiting.length;
       const polled = firstPoll ?? parse(parseRemoteAgentPollResult, await reader.read(() => invoke(operation),
         connection.reconnect ? () => connection.reconnect() : undefined, startup?.signal));
       firstPoll = undefined;
@@ -368,7 +370,16 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           if (!item) continue;
           // A buffered frame following a request in the same poll predates
           // our reply. It cannot prove activity after that reply.
-          if (afterReply) diagnostics?.deadline?.observeTool?.(item);
+          if (afterReply) {
+            const activity = diagnostics?.deadline?.observeTool?.(item);
+            if (activity === "inactive" || (signal?.aborted && item.t !== "state")) eligible = false;
+            // A matching foreground echo (or the claimed send's result)
+            // must precede the boundary. A lower usage probe is insufficient.
+            if (eligible && activity === "compacted" && (observed || (claimedTool && returned))) {
+              const { preTokens, postTokens } = item.event.data;
+              compactedTool = { preTokens, postTokens };
+            }
+          }
           // The host may append a handle snapshot after every text event.
           // Passive snapshots do not interrupt a text burst. A stop or
           // switch hint is still a control boundary, even mixed with text.
@@ -384,8 +395,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             if (history) history.waitingStart = false;
             if (history?.resume && item.handle?.id !== history.resume) throw diagnosticError("session_missing");
             remember(item.handle?.id);
+            originalNative ??= nativeId;
           }
-          if (item.t === "state") remember(item.state?.id);
+          if (item.t === "state") {
+            remember(item.state?.id);
+            if (originalNative && nativeId !== originalNative) eligible = false;
+          }
           if (item.t === "state" && recovery && item.state.providerGroupSwitch !== undefined) {
             const token = item.state.providerGroupSwitch;
             recovery.nextGroupSwitchToken = validGroupSwitchToken(token) ? token : undefined;
@@ -435,7 +450,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
                   cursor === from + bytes.length && cursor >= pending.length) {
                 event.park = text => {
                   parked = continuation.park(toolCall, text, {
-                    runId, callId, nativeId, nativeTask: sessionId, cursor: cursor - pending.length, returned, requestId: item.requestId, awaiting, ...target
+                    runId, callId, nativeId, nativeTask: sessionId, cursor: cursor - pending.length, returned,
+                    requestId: item.requestId, awaiting, acknowledgedTool, ...target
                   });
                   diagnostics?.mark({ run_parked: parked });
                 };
@@ -466,11 +482,19 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               }
               if (history?.cancelled && (nativeId !== history.resume || actual !== history.expectedWindow ||
                   item.value.totalTokens >= actual)) throw diagnosticError("session_missing");
+              if (history?.compactedTool) {
+                const { preTokens, postTokens } = history.compactedTool;
+                if (actual !== continuation?.window || item.value.totalTokens < postTokens || item.value.totalTokens >= preTokens)
+                  throw diagnosticError("session_missing");
+              }
               if (history?.followupTokens && (!Number.isSafeInteger(item.value?.totalTokens) || item.value.totalTokens <= 0 || actual !== history.expectedWindow ||
                   item.value.totalTokens + history.followupTokens >= actual - Math.floor(actual / 10))) {
                 throw diagnosticError("session_missing");
               }
-              if (history?.checkpoint) history.checkedTokens = item.value.totalTokens;
+              if (history?.checkpoint) {
+                history.checkedTokens = item.value.totalTokens;
+                history.checkedWindow = actual;
+              }
               if (contextWindowBudget && actual < contextWindowBudget) {
                 throw clientError("Requested context " + contextWindowBudget + ", supplier reported " +
                   (actual || "no verified window") + ". No inference sent. Use /magpie context default.", 422, "context_budget_unavailable");
@@ -481,6 +505,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               diagnostics?.mark({ history_resumed: true });
               if (history.checkpoint) diagnostics?.mark({ checkpoint_restored: true });
               if (history.cancelled) diagnostics?.mark({ cancelled_checkpoint_restored: true });
+              if (history.compactedTool) diagnostics?.mark({tool_compact_restored:true});
             }
             const sendPayload = await preparePayload([
                 userMessage(prompt, imageRows), { toolsDisabled: tools.length === 0 },
@@ -516,11 +541,11 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             if (["tool_use", "tool_result", "done", "compact_boundary"].includes(event?.type) ||
                 (["thinking", "text"].includes(event?.type) && event.data?.text) ||
                 (event?.type === "account_usage" && event.data?.usage)) quotaBlocked = true;
-            if (eligible && event?.turnScope !== "background") {
+            if (eligible && event?.turnScope !== "background" && !event?.agentMeta?.parentUuid) {
               if (event?.type === "tool_result") {
                 const ids = event.data?.toolUseIds ?? (event.data?.toolUseId ? [event.data.toolUseId] : []);
-                if (!wasDelivered || observed || !Array.isArray(ids) || ids.length > 1 ||
-                    (prior.permissionId && ids.length && ids[0] !== prior.permissionId)) eligible = false;
+                if (!wasDelivered || !acknowledgedTool || observed || !Array.isArray(ids) || ids.length > 1 ||
+                    (prior?.permissionId && ids.length && ids[0] !== prior.permissionId)) eligible = false;
                 else observed = true;
               } else if (["text","tool_use","error","done"].includes(event?.type)) eligible = false;
             }
@@ -548,6 +573,16 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
             if (done) diagnostics?.mark({ terminal_seen: true });
             yield awaiting.length && event?.type === "text" ? { ...event, standaloneText: true } : event;
+          } else if (probeCall && item.t === "result" && item.callId === probeCall) {
+            probeCall = undefined;
+            const { totalTokens, maxTokens } = item.value ?? {};
+            const window = prior?.pressure?.window ?? history?.expectedWindow ?? continuation?.window;
+            const base = prior?.pressure?.tokens ?? history?.checkedTokens;
+            if (diagnostics.deadline.toolProbeCurrent() && item.ok && maxTokens === window && Number.isSafeInteger(totalTokens) &&
+                totalTokens > 0 && totalTokens <= window) {
+              diagnostics.mark({tool_probe_status:"verified", tool_probe_tokens:totalTokens,
+                tool_context_decreased:Number.isSafeInteger(base) ? totalTokens < base : undefined});
+            }
           } else if (item.t === "result" && item.callId === callId) {
             if (!item.ok) throw diagnosticError("remote_call_failed", item.error);
             returned = true;
@@ -563,6 +598,19 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           return;
         }
         if (run.done && !done) throw diagnosticError("missing_completion");
+      }
+      // Publish eligibility only after the entire batch is consumed. Keep
+      // it while the next poll is outstanding, including an idle timeout.
+      atBoundary = eligible && !pending.length && !awaiting.length &&
+        (observed || (claimedTool && returned && !!compactedTool));
+      if (afterReply && !done && !pending.length && !awaiting.length && diagnostics?.deadline?.probeTool?.()) {
+        // Best effort only. A stalled RPC must not block the next poll or
+        // start a second reader. Only its correlated result verifies usage.
+        probeCall = randomUUID();
+        diagnostics.mark({tool_probe_status:"unavailable"});
+        const op = {op:"call",runId,callId:probeCall,method:"getContextUsage",payload:{json:[]}};
+        const watch = AbortSignal.timeout(500);
+        void untilCancelled(() => connection.invoke(REMOTE_AGENT_CHANNEL,[op],500),watch).catch(() => {});
       }
       // Coalesce small text fragments already streaming from an independent
       // producer. Never delay startup, callbacks, backlog drains or idle reads.
@@ -601,24 +649,32 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
     signal?.removeEventListener("abort", abort);
     if (opened && !parked) {
       const began = performance.now();
-      let summaryClosed = false;
+      let runClosed = false;
+      const toolTimedOut = acknowledgedTool && ["tool_first_content","tool_total"].includes(diagnostics?.deadline?.expired?.deadline_kind);
       try {
         const result = await invoke({ op: "close", runId, mode: "close", reason: "navigation" });
         const closed = confirmedClose(result);
-        summaryClosed = closed;
+        runClosed = closed;
         if (quotaRejected && closed && !signal?.aborted) recovery.quotaTask = sessionId;
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
         if (recovery?.startTimedOut) recovery.startClosed = closed;
         if (closed && history) {
           history.closed = true;
           if (done && returned && nativeId) history.completed = { nativeId, task: sessionId };
-          if (atBoundary && !done && signal?.aborted && nativeId && nativeId === prior?.nativeId && prior.nativeTask) {
-            continuation.saveCancelled?.({ nativeId, task: sessionId });
+          if (atBoundary && !done && signal?.aborted && nativeId && nativeId === originalNative &&
+              (prior?.nativeTask || claimedTool)) {
+            continuation.saveCancelled?.({ nativeId, task: sessionId, compactedTool });
+          }
+          if (!done && toolTimedOut) {
+            continuation?.saveTimeout?.();
           }
         }
       } catch { /* Preserve the original failure. A lost close receipt forbids speculative recovery. */ }
+      if (toolTimedOut) {
+        diagnostics.mark({tool_run_state:runClosed ? "closed" : "unknown"});
+      }
       if (summaryTimedOut || (sent && diagnostics?.beforeSummarySend && diagnostics.deadline?.expired)) {
-        diagnostics.summaryState(summaryClosed ? "closed" : await summaryRunState(connection,runId,cursor));
+        diagnostics.summaryState(runClosed ? "closed" : await summaryRunState(connection,runId,cursor));
       }
       if (recovery?.startTimedOut) diagnostics?.mark({start_cleanup_ok:!!recovery.startClosed});
       if (recovery?.openFailure) {

@@ -297,9 +297,10 @@ The adapter sends the attachment bytes through Cindy Remote. A resumed native se
 
 The adapter allows 20 seconds for authorization, 30 seconds each for catalog
 lookup and share connection, 90 seconds for opening a run, 60 seconds for
-startup and 30 seconds for a send. The first visible text or tool call has an
-overall 150-second limit including retries. Long replies can continue after
-that first output. Each validated intermediate Pi summary renews this limit.
+startup and 30 seconds for a send. Ordinary requests have 150 seconds for
+the first visible text or tool call, including retries. Long replies can
+continue after that output. A validated intermediate Pi summary renews
+the idle budget. Tool-result requests also have the total limit below.
 
 On timeout check the diagnostic stage, `deadline_kind`, `deadline_ms` and
 `deadline_lag_ms`. A large lag means the timer itself ran late. Check completed
@@ -368,14 +369,15 @@ open_run_state and open_warmup. On a new host, concurrent requests share
 relay warmup. One initial Pi open per remote host establishes readiness
 before normal concurrency resumes.
 
-### Pi tool results in 0.1.50
+### Pi tool results
 
-After a tool result is acknowledged, the adapter starts a separate
-150-second wait for visible output. An approval or a successful poll
-does not count as progress. A recent running state and foreground
-thinking or measured compaction can grant one extension. The tool
-wait and setup together are capped at 170 seconds for that stage.
-Completed hidden summaries continue to renew the next stage's budget.
+An acknowledged result starts a 150-second idle timer. In 0.1.53 the
+first measured native compaction on the foreground turn restarts that
+timer. A nonempty thinking delta on the same recently active turn can
+renew it again. The tool-result request has at most six minutes from
+admission to the first visible output, including startup, retries and
+private summaries. A permission approval, heartbeat or usage check
+cannot renew either budget.
 
 HTTP 422 tool_reply_incomplete means the tool result was delivered
 but the final outcome is unknown. Check the original task and follow
@@ -383,7 +385,7 @@ up in the same branch. Do not rerun the tool. Use the diagnostic ID
 to look up deadline_kind, tool_wait_ms, tool_progress_events and
 tool_extension_ms. A second claim remains blocked.
 
-At 90% measured context usage (244,800 tokens on a 272,000 window),
+At 90% context pressure (244,800 tokens on a 272,000 window),
 a scoped Pi text tool handoff can summarize earlier records before
 sending the result. This requires an exact match, a confirmed close
 and enough space to keep the last instruction, call and result intact.
@@ -427,3 +429,28 @@ stalled segment. Summary text and remote run identifiers stay private.
 无法安全换机或尝试次数用尽时，响应包含 `usage_limit` 和 `retryable: false`。在流开始前返回 HTTP 422 和 `x-should-retry: false`。已开始的流以错误结束。请先检查本轮进度，在额度恢复或选用其他可用账号后继续。压缩上下文不会重置上游额度。
 
 `scripts/stream-health.mjs` 的 `usage_limits` 按逻辑请求统计限额、已恢复会话、换机机会、计划换机、成功恢复、失败和未确认的结果。报告不包含换机凭证或会话内容。
+
+### 0.1.53 工具结果回传与超时恢复
+
+Pi 返回单个文本工具结果后，适配器会把结果的本地 token 数加到同一分支最近的远端实测值上。
+连续回传只累计已确认且尚未被新测量覆盖的结果。收到新的用量或压缩边界后重新计算。
+例如实测 244,168 加上本次 1,031，预计为 245,199，达到 272,000 窗口的 90% 阈值 244,800。
+只有能完整保留最后指令、调用和结果，且旧运行确认关闭、授权复核通过，才会提前摘要。
+本地估算不会计入账单，也不会覆盖远端实测值。排查时可查看
+`tool_base_tokens`、`tool_prior_result_tokens`、`tool_result_tokens` 和 `tool_projected_tokens`。
+
+工具结果已确认，连续 120 秒没有前台进展且同一回合仍在运行时，适配器最多查询一次远端上下文。
+`tool_probe_status` 表示查询结果，`tool_context_decreased` 表示用量是否下降。
+只有明确的压缩事件才会置位 `tool_compacted`。心跳和查询都不会延长等待。
+
+首次确认远端压缩成功后，重新给予 150 秒等待首个可见回复。最近 10 秒有同一回合的运行快照时，
+新的前台思考增量可以续期。整个工具回传请求从网关接收开始计时，最多等待 360 秒，
+包含授权、重连和分段摘要。收到可见输出后解除首字保护。诊断中的 `tool_first_content`
+表示无进展超时，`tool_total` 表示已达到请求总时限。`tool_idle_ms` 和
+`tool_after_compact_ms` 分别记录距最后有效进展和压缩完成的时间。
+
+遇到 HTTP 422 `tool_reply_incomplete`，请核对任务进度，再在原分支发送新指令。
+适配器记录已使用的调用指纹，阻止重复回传。若已核实结果回执、压缩边界和关闭回执，
+下次会优先核对远端会话、窗口、实际用量和新指令所需空间，通过后只发送新增指令。
+可在日志中查看 `tool_compact_saved` 和 `tool_compact_restored`。核验未通过时，
+会按原分支历史和可用的加密摘要执行重建检查。工具原文不会写入恢复记录。

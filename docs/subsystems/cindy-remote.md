@@ -378,15 +378,21 @@ thinking deltas and compaction boundaries. Poll traffic alone counts as
 neither. tool_wait_ms measures time from the acknowledgement. Diagnostic
 records contain no thinking text, tool content or raw state.
 
-At expiry the clock inspects the same run's latest poll state. A running
-snapshot within ten seconds plus an actual foreground thinking delta
-or a measured compaction reduction within thirty seconds allows one
-extension of at most twenty seconds. A changed turn ID, retry backoff,
-stale state, cancellation or late frames cannot grant it. The original
-first-content deadline plus twenty seconds caps the entire tool wait,
-including initial setup. No second poll reader or model send is started.
-tool_state_age_ms, tool_progress_age_ms and tool_extension_ms describe
-the decision without exposing snapshots or turn IDs.
+In 0.1.53 the first foreground auto or manual compact_boundary with
+positive integer counts and a real reduction starts a fresh 150-second
+idle window. A nonblank thinking delta renews it while a running snapshot
+on the same turn is at most ten seconds old. Background and child events,
+full snapshots, duplicate boundaries, passive state, retry backoff, a
+changed or stopped turn and frames arriving at expiry cannot renew it.
+The reader checks expiry before admitting a frame. It uses one cursor.
+
+The absolute tool_total limit runs from HTTP admission to first visible
+output, including authorization, startup, retry waits and hidden segments.
+It defaults to 360 seconds. A segment checkpoint can reset the idle timer
+only within that limit. tool_first_content indicates an idle timeout.
+tool_renewals, tool_idle_ms, tool_after_compact_ms, tool_extension_ms
+and tool_total_budget_ms describe the timing without exposing event text.
+Visible content releases both guards. Client cancellation remains immediate.
 
 On a timeout after a confirmed tool delivery, the
 [chat adapter](../../integrations/cindy-remote/src/chat.js) returns
@@ -399,12 +405,21 @@ still applies before delivery. A second checkpoint claim remains blocked.
 ## Early compaction at a Pi tool boundary
 
 The [handoff check](../../integrations/cindy-remote/src/rebuild.js)
-uses measured foreground context at or above 90% of the selected
-window. Estimates, mismatched windows, unscoped branches, images and
-pending groups of results are ineligible. The encrypted tool reservation
-can carry the measured count and window even before a first native
-compaction. This exception never publishes an uncompacted completed
-session. A missing reservation leaves the live tool on its original path.
+retains measured foreground usage and its window. On an exact single
+text result, 0.1.53 adds the result token count to that measurement and
+any acknowledged results since it. A fresh usage report, a verified
+native restore or a compaction boundary replaces the old anchor. An
+unmeasured boundary clears it. The 90% check excludes standalone local
+history estimates, mismatched windows, unscoped branches, images and
+pending groups. Only a measured handoff can authorize early compaction
+before the first native boundary. No uncompacted completed session is
+published. A first tool without a resumable handle still spends its call
+fingerprint before delivery.
+
+For a 272,000 window, 244,168 measured tokens plus 1,031 new result
+tokens reach 245,199, above 244,800. Inspect tool_base_tokens,
+tool_prior_result_tokens, tool_result_tokens and tool_projected_tokens.
+The projection does not change measured usage or billing.
 
 For an exact result at the branch tip, plan the split before giving up
 a live continuation. Preserve the last instruction, call and full tool
@@ -418,13 +433,46 @@ A missing close receipt or dispatched send keeps it spent.
 
 ## Reproducing a post-tool stall offline
 
-The [three-process test](../../integrations/cindy-remote/test/tool-pressure-restart.test.mjs)
+After 120 seconds without foreground progress, a fresh running state on
+the same turn permits one read-only getContextUsage call on the same
+run. Its response must match the call ID and window. The existing reader
+keeps its cursor and neither the probe nor a lower count earns time.
+Only an explicit foreground boundary confirms compaction. Diagnostics
+distinguish tool_probe_status, tool_context_decreased, tool_compacted
+and the cleanup receipt in tool_run_state.
+
+After an acknowledged delivery times out and the writer confirms close,
+a single-use sealed reference binds the precise client branch to any
+completed summary. Only new user messages following that exact prefix
+can use it. A tool-tip summary excludes the latest user goal, so its
+row index is retained and the goal is prepended once to the verbatim
+tail. This reference contains no tool output or resumable native ID.
+The native recovery path takes priority after a measured compaction.
+A live reply needs its foreground tool echo. A replacement host needs the
+successful result for its own reserved send. Both must precede compaction.
+Only a completely consumed batch, stable native handle and confirmed close
+allow a single-use encrypted native reference. A new user instruction must
+match the branch exactly. The same peer must report the selected window,
+usage at least the measured post-compaction count and below the old count,
+and enough room for the new suffix under the safety threshold. A rejected
+handle falls back to the usual checked rebuild after safe cleanup. Logs
+carry tool_compact_saved and tool_compact_restored. Neither path releases
+the spent tool claim.
+
+The [integration suite](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
+uses a synthetic 4,898-token result after 241,680 measured tokens, a
+native compaction at 146.315 seconds and foreground thinking past the
+former 170-second cutoff. It covers JSON and streaming, idle and total
+expiry, host replacement and rejection of stale or incomplete evidence.
+
+The [four-process test](../../integrations/cindy-remote/test/tool-pressure-restart.test.mjs)
 builds 635 synthetic messages and a 351,913-token rendered prompt.
 One process parks a tool at 247,212 measured tokens on a 272,000
 window and exits. A second verifies the compressed payloads, sends
 one summary and one foreground result, then receives 77 state polls
 without useful progress. A third process checks that the spent claim
-cannot start a new run. The [clock integration cases](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
+cannot start a new run. A fourth sends a fresh instruction and verifies
+that the saved summary is reused exactly once. The [clock integration cases](../../integrations/cindy-remote/test/compact-checkpoint.test.mjs)
 also test visible completion immediately before and at the hard limit.
 
 ## Pi notification batches and private summaries in 0.1.51

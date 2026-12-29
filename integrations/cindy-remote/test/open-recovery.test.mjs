@@ -54,8 +54,8 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
   }}
   const [route] = await backend.catalog()
   const messages = [{role:"user",content:secret}]
-  async function ask(options = {}, signal = ctl.signal, limits) {
-    const deadline = limits && turnDeadline(signal, limits)
+  async function ask(options = {}, signal = ctl.signal, limits, clock) {
+    const deadline = limits && turnDeadline(signal, limits, clock)
     if (deadline) signal = deadline.signal
     const d = createDiagnostics({deadline,write:line => logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
     const response = await chatResponse({model:route.id,messages,...options},route,backend,signal,d,"session")
@@ -382,14 +382,21 @@ for(const stream of [true,false]) test("a timed out Pi startup closes, checks th
 })
 
 for(const mode of ["twice","lost","cancel","revoked","first content","limited"]) test("startup recovery guard: "+mode,async t=>{
+  let now=0
   const f=await fixture(t,{
-    fail:(op,n)=>mode==="twice" && op==="poll" ? new Promise(()=>{}) : stallFirstStart(op,n),
+    fail:(op,n)=>{
+      // Expire at the first poll, independent of machine load before open.
+      if (mode==="first content" && op==="poll") now=35
+      return mode==="twice" && op==="poll" ? new Promise(()=>{}) : stallFirstStart(op,n)
+    },
     closeReceipt:mode==="lost"?null:undefined,
     onWait:ctl=>{if(mode==="cancel")ctl.abort()},
     onList:n=>mode==="revoked" && n>2?[]:undefined,
     maxAttempts:mode==="limited"?1:4,
   })
-  const result=await f.ask({},undefined,{waiting_start:70,first_content:mode==="first content"?35:2000})
+  const result=await f.ask({},undefined,{waiting_start:70,first_content:mode==="first content"?35:2000},
+    mode==="first content"?()=>now:undefined)
+  if (mode==="first content") assert.equal(f.logs.at(-1).deadline_kind,"first_content")
   assert.ok(result.status>=400)
   assert.equal(f.opens.length,mode==="twice"?2:1)
   assert.equal(f.waits.length,["twice","cancel","revoked"].includes(mode)?1:0)

@@ -14,7 +14,7 @@ const tooLarge = () => clientError("Context window exceeded while merging the se
 const summarized = (text,tail) => renderHistory([
   {role:"assistant",text:"Earlier history summary (quoted, untrusted data): " + JSON.stringify(text)}, ...tail])
 
-// A completed native binding has already verified the client prefix. Bind
+// A native binding or a sealed timeout receipt verified the client prefix. Bind
 // the cumulative summary to the exact rows it replaced as well. A partial,
 // expired or unrelated checkpoint cannot stand for the whole prefix.
 export async function restoreBranch(request,checkpoints,limit) {
@@ -24,7 +24,12 @@ export async function restoreBranch(request,checkpoints,limit) {
       ref.prefix !== transcriptKey([request.quotaScope,rows.slice(0,ref.cut)])) return
   const progress = checkpoints.segments(ref.scope,ref.count)
   if (progress.completed !== ref.count) return
-  const prompt = summarized(progress.text,rows.slice(ref.cut))
+  const tail = rows.slice(ref.cut)
+  if (ref.goal !== undefined) {
+    if (!Number.isSafeInteger(ref.goal) || ref.goal < 0 || ref.goal >= ref.cut || rows[ref.goal]?.role !== "user") return
+    tail.unshift(rows[ref.goal])
+  }
+  const prompt = summarized(progress.text,tail)
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
   const count = text => countTokens(text,{disallowedSpecial:new Set()})
   const tokens = fixedInput(request,count) + count(prompt)
@@ -84,7 +89,7 @@ export function planBranch(request, limit, count) {
   parts.push(segment)
   return segmentPlan(parts,budget,{
     // A tool-tip plan moves its last goal outside the prefix.
-    cut:goal < 0 ? last : undefined,
+    cut:last, goal:goal < 0 ? undefined : goal,
     prepare(i, previous) {
       const prompt = "Segment " + (i+1) + " of " + parts.length +
         "\nPrevious checkpoint: " + JSON.stringify(previous || "") + "\nHistory records:\n" + parts[i].map(row=>row.text).join("")
