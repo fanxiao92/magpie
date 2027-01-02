@@ -613,7 +613,7 @@ native sessions or frames on the authenticated Agent-Net socket.
    Subsequent tool replies, hold polls, reconnects and closes use the same
    peer. A sealed checkpoint may carry an executor preference, never a grant.
 3. Each allocation and renewal requires `linkedShareExecutor: true` in both
-   directions. Reject a null allocation, an unlinked executor, an unsupported
+   directions. Retry an empty initial assignment twice with jitter (1s, 2s) on the same task and owner. No grant means no open. Reject an unlinked executor, an unsupported
    operation or a peer lacking direct guest execution. Release any valid
    generation received before the rejection. The owner never relays an open.
    A checkpoint without a known executor cannot be closed by guessing a peer.
@@ -728,3 +728,9 @@ controller and engine support. Requests with tools on a text-only route
 return HTTP 400. Diagnostics distinguish guest_acp and acp_text_only from
 guest_agent_net. A subscription can be unavailable after discovery. Never
 replay a failed request elsewhere. See [network regressions](../../integrations/cindy-remote/test/multi-network.test.mjs).
+### Agent-Net admission and recovery (0.1.58)
+
+[Guest routing](../../integrations/cindy-remote/src/guest-execution.js) distinguishes an
+empty assignment from a missing capability. Only an explicit null gets the two
+extra initial allocation calls. The task, executor preference and cancellation
+scope stay fixed. Exhaustion reports `grant_unavailable`; explicit denials stop immediately.

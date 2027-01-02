@@ -37,7 +37,7 @@ function fixture({ allocate = () => grant(), capabilities = () => caps, rpc, rea
   const executor = providerShareHostPeer(shareId, "executor")
   const calls = [], links = []
   const router = createGuestRouter({
-    now: () => time, wall: () => time + drift,
+    now: () => time, wall: () => time + drift, random: () => 0,
     schedule: (fn, delay) => { timers.set(fn,time+delay); return fn }, clear: fn => timers.delete(fn),
     ready: async (peer, signal, refresh) => { links.push({peer, refresh}); await ready?.(peer, signal, refresh) },
     async rpc(peer, op, timeout, transport, requestOptions) {
@@ -184,8 +184,8 @@ test("the guest router cannot allocate without an Agent-Net owner",async()=>{
     assert.deepEqual(f.calls,[])
   }
 })
-test("a null allocation or unsupported peer cannot open on the group host",async()=>{
-  for(const config of [{allocate:()=>null},{allocate:()=>{throw fail("UNSUPPORTED_OPERATION")}},
+test("an unsupported peer cannot open on the group host",async()=>{
+  for(const config of [{allocate:()=>{throw fail("UNSUPPORTED_OPERATION")}},
     {capabilities:()=>({...caps,directGuestExecution:false})},{capabilities:()=>{throw fail("REMOTE_AGENT_PEER_TOO_OLD")}}]) {
     const f=fixture(config)
     await assert.rejects(f.prepare(),error=>classifyFailure(error).reason==="agent_net_required")
@@ -429,4 +429,39 @@ test("withdrawn renewal cannot leave the wire queue or retain a late generation"
   await stamp()
   assert.deepEqual(f.by("direct-release").map(c=>c.generation),[initial.generation,late.generation])
   assert.equal(f.by("open").length,0)
+})
+test("null grants back off under one reservation, then validate the executor once", async()=>{
+  let n=0
+  const f=fixture({allocate:()=>++n<3?null:grant()}), opts=options(), fields={}
+  const pending=f.prepare({...opts,preferredExecutorDeviceId:"executor",diagnostics:{mark:v=>Object.assign(fields,v)}})
+  await stamp()
+  await f.advance(999)
+  assert.equal(n,1)
+  await f.advance(1)
+  assert.equal(n,2)
+  await f.advance(2000)
+  const b=await pending
+  assert.equal(fields.grant_retries,2)
+  assert.equal(n,3)
+  assert.ok(f.by("allocate").every(x=>x.sessionId===opts.sessionId && x.preferredExecutorDeviceId==="executor"))
+  assert.equal(f.by("caps").length,1)
+  assert.equal(f.by("open").length,0)
+  await b.finish()
+  assert.equal(f.by("direct-release").length,1)
+})
+test("persistent null, explicit denial and cancellation never fall through to open",async()=>{
+  for(const final of ["grant_unavailable","authorization_revoked","cancelled"]){
+    let n=0
+    const ctl=new AbortController(), f=fixture({allocate:()=>{
+      if(++n===2 && final==="authorization_revoked") throw fail("FORBIDDEN")
+      return null
+    }})
+    const pending=assert.rejects(f.prepare({...options(),signal:ctl.signal}),err=>classifyFailure(err).reason===final)
+    await stamp()
+    if(final==="cancelled") ctl.abort()
+    await f.advance(5000)
+    await pending
+    assert.deepEqual(f.calls.map(x=>x.op),Array({grant_unavailable:3,authorization_revoked:2,cancelled:1}[final]).fill("allocate"))
+    assert.equal(f.timers.size,0)
+  }
 })

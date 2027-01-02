@@ -25,7 +25,7 @@ export function guestTaskId(deviceId, region, shareId, sessionKey) {
 // The owner and every executor share one authenticated Agent-Net transport.
 // A run can survive HTTP/tool boundaries but never changes transports.
 export function createGuestRouter({ rpc, ready, now = () => performance.now(), wall = Date.now,
-  schedule = setTimeout, clear = clearTimeout }) {
+  schedule = setTimeout, clear = clearTimeout, random = Math.random }) {
   const runs = new Map(), tasks = new Set(), pending = new Set()
   let closing = false
   const batches = new Map()
@@ -58,6 +58,20 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     const id = schedule(fn, Math.max(1, Math.ceil(ms)))
     id.unref?.()
     return id
+  }
+  function pause(ms, signal) {
+    signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const id = schedule(() => {
+        signal.removeEventListener("abort", abort)
+        resolve()
+      }, ms)
+      function abort() {
+        clear(id)
+        reject(signal.reason)
+      }
+      signal.addEventListener("abort", abort, { once:true })
+    })
   }
   function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport, diagnostics }) {
     if (ownerTransport?.linked !== true) throw diagnosticError("agent_net_required")
@@ -147,7 +161,20 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       // A cancelled HTTP waiter is free to leave immediately. Keep the task
       // reserved until a late allocate result is known and cleaned up.
       allocating = true
-      try { return await requestGrant(preferred, signal) }
+      try {
+        // A successful RPC with no assignment has no generation to release.
+        // Retry just this readmission, never the caller's open or tool loop.
+        for (let attempt = 0; ; attempt++) {
+          const row = await requestGrant(preferred, signal)
+          if (row) return row
+          diagnostics?.mark({grant_missing:true})
+          if (grant || attempt >= 2) throw diagnosticError("grant_unavailable")
+          const ms = Math.round((1000 << attempt) * (1 + random() * 0.25))
+          diagnostics?.mark({grant_retries:attempt + 1, grant_backoff_ms:ms})
+          await pause(ms, signal)
+          check()
+        }
+      }
       finally {
         allocating = false
         if (ended) tasks.delete(task)
@@ -161,7 +188,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId, ...(!ownerTransport.nativeShare && {linkedShareExecutor:true}),
         ...(preferred && { preferredExecutorDeviceId: preferred }) }, 30_000,
         {preSend:()=>{check();signal.throwIfAborted();ownerTransport.assertCurrent?.()}})
-      if (result === null) { diagnostics?.mark({grant_missing:true}); throw diagnosticError("agent_net_required") }
+      if (result === null) return null
       if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
       const { deviceId, generation, leaseDurationMs = maxLease } = result
       try {
