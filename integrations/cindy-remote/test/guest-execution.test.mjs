@@ -536,3 +536,21 @@ test("empty renewal keeps the original deadline and affinity, with bounded retri
     assert.equal(f.timers.size,0)
   }
 })
+test("an empty grant before a tool run never reopens, resends or redelivers on handoff",async()=>{
+  const opts=options(),{runId}=opts
+  let attempts=0
+  const f=fixture({allocate:()=>++attempts===1?null:grant()})
+  const ready=f.prepare(opts)
+  await stamp()
+  await f.advance(1000)
+  const original=await ready
+  await original.invoke(channel,[{op:"open",runId}])
+  await original.invoke(channel,[{op:"call",runId,method:"send"}])
+  await assert.rejects(f.prepare({...opts,runId:randomUUID()}))
+  const resumed=await f.prepare({...opts,resume:true})
+  await resumed.invoke(channel,[{op:"reply",runId,requestId:"tool"}])
+  await resumed.finish()
+  assert.equal(f.by("allocate").length,2)
+  for (const op of ["caps","open","call","reply","direct-release"]) assert.equal(f.by(op).length,1,op)
+  assert.equal(f.timers.size,0)
+})

@@ -500,7 +500,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             if (history.claim && history.closed && history.waitingStart && !recovery.sendDispatched &&
                 diagnostics?.deadline?.expired?.deadline_kind === "waiting_start") history.claim.release()
             // No second paid operation, even if the send receipt was lost.
-            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.openBlocked || error.status === 422) throw error
+            if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.admitting || recovery.openBlocked || error.status === 422) throw error
             if (recovery.startTimedOut || recovery.startRejected) {
               if (recovery.startClosed) request.retryBinding = { key, binding }
               throw error

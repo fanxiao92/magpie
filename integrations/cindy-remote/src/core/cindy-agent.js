@@ -311,8 +311,12 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   let bound, mayClose = !connection.prepareRun, startSeen = false;
   try {
     if (connection.prepareRun) {
+      // Allocation errors say nothing about the validity of saved history.
+      // Keep a failed restore from spending another admission budget.
+      if (recovery) recovery.admitting = true;
       bound = await connection.prepareRun({ runId, sessionId, model, agentKind, resume: !!prior, diagnostics, ...(plugin && {providerId,engineCaps:caps}),
         preferredExecutorDeviceId: history?.executorDeviceId });
+      if (recovery) recovery.admitting = false;
       connection = bound;
       mayClose = true;
       signal = bound.signal;

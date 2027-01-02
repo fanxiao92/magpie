@@ -695,6 +695,7 @@ If a cold catalog has no models, normal Pi routing cannot reach the plugin.
 The gateway's [plugin watch loop](../../internal/plugin/store.go) uses a
 [scoped refresh](../../internal/plugin/cindy_catalog.go) for a signed-in,
 empty Cindy fallback after an online wait or catalog transport failure.
+It also handles an incomplete registration without an endpoint or SDK.
 The first eligible watch tick is after 35 seconds. Subsequent retries double
 up to five minutes. A new listing with models or a permanent authorization
 error clears the retry state. It never opens a run.
@@ -728,24 +729,32 @@ controller and engine support. Requests with tools on a text-only route
 return HTTP 400. Diagnostics distinguish guest_acp and acp_text_only from
 guest_agent_net. A subscription can be unavailable after discovery. Never
 replay a failed request elsewhere. See [network regressions](../../integrations/cindy-remote/test/multi-network.test.mjs).
+
 ### Agent-Net admission and recovery (0.1.58)
 
 [Guest routing](../../integrations/cindy-remote/src/guest-execution.js) distinguishes an
 empty assignment from a missing capability. Only an explicit null gets the two
 extra initial allocation calls. The task, executor preference and cancellation
-scope stay fixed. Exhaustion reports `grant_unavailable`; explicit denials stop immediately.
+scope stay fixed. Exhaustion reports `grant_unavailable`. Explicit denials stop immediately.
+
 A temporary catalog disconnect or exhausted empty assignment before any
 dispatch returns 503 with Retry-After. Pending tools, resumed runs and
 summary work remain protected. Access revocation and explicit lack of
 Agent-Net capability keep their non-retryable responses.
+
 A task has one writer. During admission or teardown one independent caller
 may wait up to two seconds for the reservation to clear. An active writer
 (including a parked tool handoff) cannot be replaced. A late cancelled grant
 is released before ownership changes. Two empty renewal retries retain the
 original executor and never move the expiry deadline without a new grant.
+
 Only a structured busy or temporary startup refusal can use the single
 startup retry after a confirmed close, before a start, tool action or send.
 [Startup handling](../../integrations/cindy-remote/src/core/cindy-agent.js)
 treats an opaque unavailable response as inconclusive. Subscription, policy
 and limit failures stop the request without guessing from upstream text or
 rebuilding a native session.
+
+A rejection while acquiring a guest run cannot invalidate a saved session.
+The [backend](../../integrations/cindy-remote/src/backend.js) keeps that failure
+out of history reconstruction, so it cannot double the allocation budget.

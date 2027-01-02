@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
-import { createDiagnostics } from "../src/diagnostics.js"
+import { createDiagnostics, diagnosticError } from "../src/diagnostics.js"
 import { turnDeadline } from "../src/turn-deadline.js"
 
 const secret = "private-fixture-value"
@@ -15,7 +15,7 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
   const ctl = new AbortController()
   let lists = 0
   const backend = shareBackend({
-    account:{}, bridge:{close(){}}, region:"cn",
+    account:{device:{id:"fixture"}}, bridge:{close(){}}, region:"cn",
     list:async () => ({shares:onList?.(++lists) ?? [share]}),
     connect:async () => ({
       close(){}, async reconnect() { calls.push("check") }, ...onConnect?.(),
@@ -512,5 +512,24 @@ test("an unconfirmed close, repeated busy start or cancellation cannot open agai
     assert.equal((await f.ask()).status,409)
     assert.equal(f.opens.length,count)
     assert.deepEqual(f.sends,[])
+  }
+})
+test("failed guest admission cannot fall through to native history rebuild",async t=>{
+  for(const reason of ["grant_unavailable","open_queue_full","agent_net_required","authorization_revoked"]){
+    let admissions=0
+    const f=await fixture(t,{onConnect:()=>({
+      async prepareRun(){
+        if(++admissions>1)throw diagnosticError(reason)
+        return {invoke:this.invoke.bind(this),finish(){},transport:{linked:true},executorDeviceId:"fixture"}
+      }
+    })})
+    assert.equal((await f.ask()).status,200)
+    f.messages.push({role:"assistant",content:"answer"},{role:"user",content:"follow up"})
+    const reply=await f.ask()
+    assert.ok(reply.status>=400)
+    assert.equal(admissions,2,reason)
+    assert.equal(f.logs.at(-1).history_fallback,undefined)
+    assert.equal(f.opens.length,1)
+    assert.deepEqual(f.sends,[secret])
   }
 })
