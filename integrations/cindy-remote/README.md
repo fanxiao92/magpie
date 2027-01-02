@@ -522,3 +522,11 @@ group does not clear a healthy one. Ordinary ACP guests use a virtual
 workspace and are advertised as text only. Use Pi with --no-tools for
 those routes. Requests with tools or tool history are rejected before
 model dispatch. A subscription can still be busy or exhausted after discovery.
+
+### Agent-Net admission in 0.1.58
+
+An empty allocation is retried twice on the original task before open.
+A signed-in directory still loading may return 503 and Retry-After.
+Respect the delay. A 422 for a pending tool, unconfirmed summary, denied
+share or missing subscription must not trigger a blind retry. A structured
+busy start can reopen once after the original run closes, before any send.

@@ -7417,10 +7417,20 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		// With an empty plugin catalog there is no request endpoint yet.
 		// Only the scoped background listing can restore it. A generic 502
 		// would repeat the same failed routing decision six times.
-		if p.ID == "cindy-remote" && plugin.CindyCatalogUnavailable(p.ListError()) {
-			msg := "Cindy Remote: Agent-Net 分享连接暂不可用，正在后台恢复目录。本次未发送推理请求。"
-			w.Header().Set("Retry-After", "35")
-			return writeError(w, from, http.StatusServiceUnavailable, msg), msg
+		if p.ID == "cindy-remote" && p.IsPlugin() {
+			listError := p.ListError()
+			switch listError {
+			case "ACCESS_REVOKED", "FORBIDDEN", "UNAUTHORIZED", "TOKEN_EXPIRED":
+				msg := "Cindy Remote: 请核对分享权限及登录状态。本次未发送推理请求。"
+				w.Header().Set("X-Should-Retry", "false")
+				return writeError(w, from, http.StatusUnprocessableEntity, msg), msg
+			}
+			current, found := provider.PluginOf(p.ID)
+			if plugin.CindyCatalogUnavailable(listError) || (listError == "" && found && plugin.CindyCatalogPending(current, plugin.Relisting())) {
+				msg := "Cindy Remote: Agent-Net 目录尚未就绪，正在后台恢复。本次未发送推理请求。"
+				w.Header().Set("Retry-After", "35")
+				return writeError(w, from, http.StatusServiceUnavailable, msg), msg
+			}
 		}
 		msg := p.Name + " has no endpoint configured"
 		return writeError(w, from, 502, msg), msg

@@ -33,3 +33,28 @@ func TestColdCindyCatalog(t *testing.T) {
 		t.Fatal("did not reset after recovery")
 	}
 }
+func TestCindyRegistrationWindowAndAccessErrors(t *testing.T) {
+	p := Provider{ID: "cindy-remote", Spec: "test", SignedIn: true, API: "https://cindy-remote.invalid/v1", NPM: "@ai-sdk/openai-compatible"}
+	if CindyCatalogPending(p, false) || !CindyCatalogPending(p, true) {
+		t.Fatal("a valid empty directory is quiet after listing")
+	}
+	p.FellBack = true
+	if !CindyCatalogPending(p, false) {
+		t.Fatal("a pending fallback needs the scoped refresh")
+	}
+	p.Accounts = []Account{{ListError: "ACCESS_REVOKED", FellBack: true}}
+	if CindyCatalogPending(p, true) {
+		t.Fatal("reloading must not retry an access refusal")
+	}
+	p.Accounts = nil
+	p.FellBack = false
+	p.NPM, p.API = "", ""
+	var c coldCatalog
+	if c.due([]Provider{p}, 35*time.Second) != p.Spec {
+		t.Fatal("registration did not schedule a refresh")
+	}
+	p.Models = []Model{{ID: "visible"}}
+	if c.due([]Provider{p}, time.Minute) != "" || c.spec != "" {
+		t.Fatal("healthy listing did not clear cooldown")
+	}
+}

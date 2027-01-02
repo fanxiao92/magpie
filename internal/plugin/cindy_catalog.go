@@ -10,12 +10,27 @@ type coldCatalog struct {
 	delay time.Duration
 }
 
+// A signed-in plugin may have published only its registration while the
+// host is (re)listing. A completed empty list with an endpoint can also
+// mean that this member has no visible models. Don't refresh that case.
+func CindyCatalogPending(p Provider, listing bool) bool {
+	if p.ID != "cindy-remote" || !p.SignedIn || len(p.Models) != 0 || p.Spec == "" {
+		return false
+	}
+	for _, a := range p.Accounts {
+		if a.ListError != "" && !CindyCatalogUnavailable(a.ListError) {
+			return false
+		}
+	}
+	if p.ListError != "" {
+		return p.FellBack && CindyCatalogUnavailable(p.ListError)
+	}
+	return listing || p.FellBack || (p.API == "" && p.NPM == "")
+}
+
 func (c *coldCatalog) due(ps []Provider, age time.Duration) string {
 	for _, p := range ps {
-		if p.ID != "cindy-remote" || !p.SignedIn || !p.FellBack || len(p.Models) != 0 || p.Spec == "" {
-			continue
-		}
-		if !CindyCatalogUnavailable(p.ListError) {
+		if !CindyCatalogPending(p, false) {
 			continue
 		}
 		if c.spec != p.Spec {

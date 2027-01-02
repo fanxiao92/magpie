@@ -626,9 +626,10 @@ rule. This changes the trace, not the candidates' routing order.
 
 An empty Cindy Remote catalog can leave a signed-in plugin with no endpoint.
 For [recognized Agent-Net connection errors](../../internal/plugin/cindy_catalog.go)
-the gateway returns HTTP 422 with automatic retry disabled. The plugin watch
-loop refreshes the catalog separately. Other endpoint failures keep their
-normal routing behavior.
+and incomplete registrations the gateway returns one HTTP 503 with Retry-After.
+The plugin watch loop refreshes the catalog separately. A signed-out plugin,
+a denied refresh or a completed empty model list with a configured endpoint
+does not qualify for registration recovery.
 
 - A client's tool search on a Responses request tells the model every tool it loaded: functions and freeform `custom` tools, a namespace's under their flattened names (#8805). `searchFound` reads the same `foundNames` list as the loading metadata, on a translated request and a Responses relay alike, so a search that found only custom tools no longer reads "No tools matched the search." ([`responses.go`](../../internal/gateway/responses.go); `TestToolSearchSummaryIncludesCustomTools`, `TestToolSearchCustomSummaryThroughGateway`).
 - An upstream that explicitly refuses optional request fields is retried without those fields (`refusedOptional`, `unsupportedFieldList` in [`gateway.go`](../../internal/gateway/gateway.go)), and that provider's later requests on the same API leave them out while the gateway runs. NVIDIA NIM's ``Validation: Unsupported parameter(s): `enable_thinking` `` is such a refusal (#6132, shileixiansheng), as is a comma-separated list of unsupported parameters. Only named root fields are dropped: a value error, a nested location, an input echo or another provider's accepted field stays. A client's `reasoning_effort`, native `thinking` object and other fields survive when only `enable_thinking` is refused. `TestNIMUnsupportedParameterList` and `TestNIMUnsupportedThinkingRetriedWithEffort` cover the literal error, wrapped errors and high/max Chat requests, whole and streamed.
@@ -5031,6 +5032,7 @@ go test -tags nogui ./internal/provider -run 'TestGroup|TestCodexCreditsSwitch|T
 
 The gateway's `TestMain` gives the package a home of its own, so these tests
 never read real providers or accounts.
+
 ### Cindy Remote admission cooldown
 
 For Cindy Remote only, [routing](../../internal/gateway/gateway.go) releases
