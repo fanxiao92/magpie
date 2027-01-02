@@ -497,7 +497,7 @@ test("one follower waits for cleanup while another cannot start a second writer"
 test("concurrent admissions share the decision without sharing the live grant",async()=>{
   const late=Promise.withResolvers(),opts=options(),f=fixture({allocate:()=>late.promise})
   const first=f.prepare(opts)
-  const duplicate=assert.rejects(f.prepare({...opts,runId:randomUUID()}),e=>classifyFailure(e).reason==="open_queue_full")
+  const duplicate=assert.rejects(f.prepare({...opts,runId:randomUUID()}),e=>classifyFailure(e).reason==="guest_task_busy")
   late.resolve(grant())
   const b=await first
   await duplicate
@@ -553,4 +553,35 @@ test("an empty grant before a tool run never reopens, resends or redelivers on h
   assert.equal(f.by("allocate").length,2)
   for (const op of ["caps","open","call","reply","direct-release"]) assert.equal(f.by(op).length,1,op)
   assert.equal(f.timers.size,0)
+})
+
+for(const collision of ["task","run","both"]) test("guest "+collision+" collision is a non-retryable conflict before open",async()=>{
+  const f=fixture(), opts=options(), first=await f.prepare(opts)
+  const d=createDiagnostics({write:()=>{}})
+  d.stage("capabilities")
+  const reason=collision==="task"?"guest_task_busy":"guest_run_busy"
+  const other={...opts,diagnostics:d}
+  if(collision==="task")other.runId=randomUUID()
+  if(collision==="run")other.sessionId=randomUUID()
+  try{
+    await assert.rejects(f.prepare(other),err=>{
+      assert.equal(classifyFailure(err).reason,reason)
+      const record=d.fail(err)
+      assert.equal(record.guest_task_busy,collision!=="run")
+      assert.equal(record.guest_run_busy,collision!=="task")
+      assert.equal(record.open_dispatched,false)
+      assert.equal(record.model_send_attempts,0)
+      assert.equal(record.open_queue_depth,undefined)
+      return true
+    })
+    const response=errorResponse(diagnosticError(reason),true,d)
+    const {error}=await response.json()
+    assert.equal(response.status,409)
+    assert.equal(response.headers.get("x-should-retry"),"false")
+    assert.equal(error.reason,reason)
+    assert.equal(error.code,reason)
+    assert.equal(error.retryable,false)
+    assert.equal(f.by("allocate").length,1)
+    assert.equal(f.by("open").length,0)
+  }finally{await first.finish()}
 })

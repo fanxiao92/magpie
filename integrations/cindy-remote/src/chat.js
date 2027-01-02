@@ -69,6 +69,13 @@ export function readChat(body, capture) {
   return { prompt, instructions: instructions.join("\n\n"), ...(tools.length ? { tools } : {}), ...(effort !== undefined ? { effort } : {}) }
 }
 
+const admissionConflicts = new Map([
+  ["guest_task_busy", "同一会话已有任务占用，可能正在等待工具结果。请核对原任务进度，勿重复执行工具。"],
+  ["guest_run_busy", "远端运行标识已被占用。请核对原任务进度，勿重复提交。"],
+  ["open_peer_limit", "同时打开连接的远端主机数已达上限。请先核对原任务进度。"],
+  ["open_queue_full", "目标主机的连接等待队列已满。请先核对原任务进度。"],
+])
+
 function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   // Pi also classifies the serialized error text. Keep timing details
@@ -76,6 +83,11 @@ function errorBody(error, started, diagnostics) {
   const accessLost = record?.source_code === "ACCESS_REVOKED" && record.reason === "authorization_revoked"
   const unavailable = ["catalog_lookup","share_connect"].includes(record?.stage) &&
     ["connection_lost","authorization_revoked"].includes(record.reason)
+  if (admissionConflicts.has(record?.reason)) {
+    const {reason, diagnostic_id, stage} = record
+    return {message:admissionConflicts.get(reason) + " [diagnostic_id=" + diagnostic_id + " stage=" + stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false, diagnostic_id, stage}
+  }
   const allocation = record?.reason === "grant_unavailable"
   // Retry-After belongs to the downstream caller. Once work may be live
   // (including an earlier hidden summary), never advertise an HTTP replay.
@@ -174,7 +186,8 @@ export function errorResponse(error, started = false, diagnostics) {
     return Response.json({error:body},{status:503,headers:{"retry-after":String(body.retry_after)}})
   }
   if (body.retryable === false) {
-    return Response.json({error:body},{status:422,headers:{"x-should-retry":"false"}})
+    const status = admissionConflicts.has(body.reason) ? 409 : 422
+    return Response.json({error:body},{status,headers:{"x-should-retry":"false"}})
   }
   const status = diagnostics?.deadline?.expired ? (started ? 409 : 504)
     : Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : started ? 409 : 502

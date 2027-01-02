@@ -40,8 +40,8 @@ export function createOpenGate({now = () => performance.now(), schedule = setTim
   }
 
   function enter(p, {signal, diagnostics, maxRuns}) {
-    if (p.queue.length >= maxWaiting) throw diagnosticError("open_queue_full")
     diagnostics?.mark({open_queue_depth:p.queue.length, open_inflight:p.active})
+    if (p.queue.length >= maxWaiting) throw diagnosticError("open_queue_full")
     return new Promise((resolve,reject)=>{
       const item = {limit:maxRuns === 1 ? 1 : 2, diagnostics, resolve, detach, cancel}
       const abort = () => cancel(signal.reason)
@@ -74,7 +74,7 @@ export function createOpenGate({now = () => performance.now(), schedule = setTim
       if (!p.active && !p.queue.length && start-p.last >= streakWindow) peers.delete(id)
     }
     if (!peers.has(key)) {
-      if (peers.size >= maxPeers) throw diagnosticError("open_queue_full")
+      if (peers.size >= maxPeers) throw diagnosticError("open_peer_limit")
       peers.set(key,{ready:warm.has(key),active:0,queue:[],failures:0,last:-Infinity,until:0,probing:false})
     }
     const p = peers.get(key)

@@ -89,7 +89,11 @@ test("waiters leave on abort, timeout, shutdown and queue saturation without inv
   const abort=assert.rejects(enqueue(ctrl.signal),{name:"AbortError"})
   ctrl.abort(); await abort
   const batch=Array.from({length:64},()=>assert.rejects(enqueue(),isReason("open_wait_timeout")))
-  await assert.rejects(enqueue(),isReason("open_queue_full"))
+  const diagnostics=createDiagnostics({write:()=>{}})
+  await assert.rejects(gate.run("a",{maxRuns:1,diagnostics},()=>hits++),isReason("open_queue_full"))
+  const full=diagnostics.complete()
+  assert.equal(full.open_queue_depth,64)
+  assert.equal(full.open_inflight,1)
   await clock.advance(20000)
   await Promise.all(batch)
   const closing=assert.rejects(enqueue(),isReason("session_closed"))
@@ -223,4 +227,17 @@ test("a rejected cold open hands one slot to the next caller",async t=>{
   try { assert.deepEqual(entered,[1]) }
   finally { next.resolve(); await Promise.all(jobs) }
   assert.deepEqual(entered,[1,2,3])
+})
+
+test("the active peer limit is independent of a full host queue",async()=>{
+  const gate=createOpenGate()
+  const block=Promise.withResolvers()
+  const jobs=Array.from({length:128},(_,i)=>gate.run(String(i),{},()=>block.promise))
+  try{
+    await assert.rejects(gate.run("extra",{},()=>assert.fail("unexpected open")),isReason("open_peer_limit"))
+  }finally{
+    block.resolve()
+    await Promise.all(jobs)
+    gate.close()
+  }
 })

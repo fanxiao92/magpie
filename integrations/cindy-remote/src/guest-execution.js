@@ -77,9 +77,10 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
   function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport, diagnostics }) {
     if (ownerTransport?.linked !== true) throw diagnosticError("agent_net_required")
     const task = JSON.stringify([owner, sessionId])
-    if (tasks.has(task) || runs.has(runId)) {
-      diagnostics?.mark({guest_task_busy:tasks.has(task),guest_run_busy:runs.has(runId)})
-      throw diagnosticError("open_queue_full")
+    const taskBusy = tasks.has(task), runBusy = runs.has(runId)
+    if (taskBusy || runBusy) {
+      diagnostics?.mark({guest_task_busy:taskBusy,guest_run_busy:runBusy})
+      throw diagnosticError(runBusy ? "guest_run_busy" : "guest_task_busy")
     }
     // One writer per owner/task. A follower can wait for a failed admission
     // or a closing writer, but must never borrow a live grant or tool run.
