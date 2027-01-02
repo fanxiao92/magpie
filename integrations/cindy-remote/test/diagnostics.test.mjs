@@ -344,3 +344,14 @@ test("retry flags count outer sends, including ambiguous delivery but excluding 
   assert.equal(result.open_queue_depth,undefined)
   assert.equal(result.open_probe,undefined)
 })
+
+test("Agent-Net denial survives a disconnected wrapper; arbitrary SDK fields remain private",async()=>{
+  const { classifyFailure } = await import("../src/diagnostics.js")
+  const { networkFailure } = await import("../src/agent-net-health.js")
+  const cause=Object.assign(Error("private token"),{code:"ACCESS_REVOKED"})
+  const error=Object.assign(Error("offline",{cause}),{code:"NOT_CONNECTED"})
+  assert.deepEqual(classifyFailure(error,false),{reason:"authorization_revoked",source_code:"ACCESS_REVOKED"})
+  assert.equal(classifyFailure(error,true).reason,"cancelled")
+  assert.deepEqual(networkFailure({code:"private",message:"sensitive",status:503}),{code:"unknown",status:503})
+  assert.deepEqual(networkFailure(Error("AGENT_NET_SHARING_HOST_UNAVAILABLE")),{code:"AGENT_NET_SHARING_HOST_UNAVAILABLE"})
+})

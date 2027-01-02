@@ -41,7 +41,7 @@ Native session recovery validates handles and preserves task identity across too
 ## Agent-Net guest transport
 
 Copyright XD Inc. and Cindy contributors. Licensed under Apache-2.0, see
-[CINDY-LICENSE](CINDY-LICENSE). The [pinned Cindy source](https://github.com/makecindy/cindy/tree/f97e6d2ee60a41a636c67592bd325312a40e6a6b)
+[CINDY-LICENSE](CINDY-LICENSE). The [pinned Cindy source](https://github.com/makecindy/cindy/tree/225e182294b253b109e331b2edfeac017840b7b2)
 supplies the Agent-Net socket, transport, protocol and relay client, the Device
 Link protocol helpers and the desktop linked-share parsers. The generated
 `src/core/cindy-upstream/agent-net.js` bundles selected exports with esbuild

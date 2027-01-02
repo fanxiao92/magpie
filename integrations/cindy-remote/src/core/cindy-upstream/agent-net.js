@@ -1,4 +1,4 @@
-// Generated from makecindy/cindy @ f97e6d2ee60a41a636c67592bd325312a40e6a6b. Apache-2.0. See third-party/CINDY-NOTICE.md.
+// Generated from makecindy/cindy @ 225e182294b253b109e331b2edfeac017840b7b2. Apache-2.0. See third-party/CINDY-NOTICE.md.
 
 // packages/device-link-protocol/src/sharedTask.ts
 var SHARED_TASK_RELAY_CAPABILITY = "shared-task-v2";
@@ -62,6 +62,7 @@ function parseProviderShareScope(value, withSource = false) {
 
 // packages/device-link-protocol/src/protocol.ts
 var PROTOCOL_VERSION = 1;
+var DEVICE_SHARE_RELAY_CAPABILITY = "device-share-v1";
 var MAX_FRAME_BYTES = 2 * 1024 * 1024;
 var WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 var ROUTED_KINDS = /* @__PURE__ */ new Set([
@@ -75,47 +76,65 @@ var ROUTED_KINDS = /* @__PURE__ */ new Set([
 var CONTROL_KINDS = /* @__PURE__ */ new Set(["link-open", "invoke"]);
 var SERVER_CAPABILITY_NOTIFY = "notify";
 
-// packages/device-link/src/providerSharePeer.ts
-var TAG = "provider-share";
-function key(peer) {
-  return JSON.stringify([TAG, peer.shareId, peer.role, peer.role === "guest" ? peer.memberId : null, peer.deviceId]).padEnd(129, "~");
-}
-function providerShareHostPeer(shareId, deviceId) {
-  return key({ shareId: providerShareIdentifier(shareId), role: "host", deviceId: sharedTaskDeviceId(deviceId) });
-}
-function providerShareGuestPeer(shareId, memberId, deviceId) {
-  return key({ shareId: providerShareIdentifier(shareId), role: "guest", memberId: providerShareIdentifier(memberId), deviceId: sharedTaskDeviceId(deviceId) });
-}
-function parseProviderSharePeer(value) {
-  if (typeof value !== "string" || value.length <= 128 || value.length > 2048) return null;
-  try {
-    const parts = JSON.parse(value.replace(/~+$/, ""));
-    if (!Array.isArray(parts) || parts.length !== 5 || parts[0] !== TAG) return null;
-    const [, share, role, member, device] = parts;
-    const shareId = providerShareIdentifier(share);
-    const deviceId = sharedTaskDeviceId(device);
-    let peer;
-    if (role === "host" && member === null) peer = { shareId, role, deviceId };
-    else if (role === "guest") peer = { shareId, role, deviceId, memberId: providerShareIdentifier(member) };
-    else return null;
-    return key(peer) === value ? peer : null;
-  } catch {
-    return null;
+// packages/device-link/src/namedSharePeer.ts
+function namedSharePeer(TAG) {
+  function key2(peer) {
+    return JSON.stringify([TAG, peer.shareId, peer.role, peer.role === "guest" ? peer.memberId : null, peer.deviceId]).padEnd(129, "~");
   }
-}
-function isProviderSharePeer(value) {
-  return parseProviderSharePeer(value) !== null;
+  function host(shareId, deviceId) {
+    return key2({ shareId: providerShareIdentifier(shareId), role: "host", deviceId: sharedTaskDeviceId(deviceId) });
+  }
+  function guest(shareId, memberId, deviceId) {
+    return key2({ shareId: providerShareIdentifier(shareId), role: "guest", memberId: providerShareIdentifier(memberId), deviceId: sharedTaskDeviceId(deviceId) });
+  }
+  function parse(value) {
+    if (typeof value !== "string" || value.length <= 128 || value.length > 2048) return null;
+    try {
+      const parts = JSON.parse(value.replace(/~+$/, ""));
+      if (!Array.isArray(parts) || parts.length !== 5 || parts[0] !== TAG) return null;
+      const [, share, role, member, device] = parts;
+      const shareId = providerShareIdentifier(share);
+      const deviceId = sharedTaskDeviceId(device);
+      let peer;
+      if (role === "host" && member === null) peer = { shareId, role, deviceId };
+      else if (role === "guest") peer = { shareId, role, deviceId, memberId: providerShareIdentifier(member) };
+      else return null;
+      return key2(peer) === value ? peer : null;
+    } catch {
+      return null;
+    }
+  }
+  function isPeer(value) {
+    return parse(value) !== null;
+  }
+  return { host, guest, parse, isPeer };
 }
 
+// packages/device-link/src/deviceSharePeer.ts
+var {
+  host: deviceShareHostPeer,
+  guest: deviceShareGuestPeer,
+  parse: parseDeviceSharePeer,
+  isPeer: isDeviceSharePeer
+} = namedSharePeer("device-share");
+
+// packages/device-link/src/providerSharePeer.ts
+var {
+  host: providerShareHostPeer,
+  guest: providerShareGuestPeer,
+  parse: parseProviderSharePeer,
+  isPeer: isProviderSharePeer
+} = namedSharePeer("provider-share");
+
 // packages/device-link/src/sharedTaskPeer.ts
-function key2(peer) {
+function key(peer) {
   return JSON.stringify([peer.sharedTaskId, peer.role, peer.role === "guest" ? peer.memberId : null, peer.deviceId]).padEnd(129, "~");
 }
 function sharedTaskHostPeer(sharedTaskId, deviceId) {
-  return key2({ sharedTaskId: sharedTaskIdentifier(sharedTaskId), role: "host", deviceId: sharedTaskDeviceId(deviceId) });
+  return key({ sharedTaskId: sharedTaskIdentifier(sharedTaskId), role: "host", deviceId: sharedTaskDeviceId(deviceId) });
 }
 function sharedTaskGuestPeer(sharedTaskId, memberId, deviceId) {
-  return key2({ sharedTaskId: sharedTaskIdentifier(sharedTaskId), role: "guest", memberId: sharedTaskIdentifier(memberId), deviceId: sharedTaskDeviceId(deviceId) });
+  return key({ sharedTaskId: sharedTaskIdentifier(sharedTaskId), role: "guest", memberId: sharedTaskIdentifier(memberId), deviceId: sharedTaskDeviceId(deviceId) });
 }
 function parseSharedTaskPeer(value) {
   if (typeof value !== "string" || value.length <= 128 || value.length > 2048) return null;
@@ -129,7 +148,7 @@ function parseSharedTaskPeer(value) {
     if (role === "host" && member === null) peer = { sharedTaskId, role, deviceId };
     else if (role === "guest") peer = { sharedTaskId, role, deviceId, memberId: sharedTaskIdentifier(member) };
     else return null;
-    return key2(peer) === value ? peer : null;
+    return key(peer) === value ? peer : null;
   } catch {
     return null;
   }
@@ -140,7 +159,7 @@ function isSharedTaskPeer(value) {
 
 // packages/device-link/src/protocol.ts
 function isScopedPeer(value) {
-  return isSharedTaskPeer(value) || isProviderSharePeer(value);
+  return isSharedTaskPeer(value) || isProviderSharePeer(value) || isDeviceSharePeer(value);
 }
 var DeviceLinkError = class extends Error {
   constructor(code, message) {
@@ -178,6 +197,8 @@ var COMPOSER_DRAFT_LIST_CHANNEL = "maker:composer-draft:list";
 var COMPOSER_DRAFT_MUTATE_CHANNEL = "maker:composer-draft:mutate";
 var COMPOSER_DRAFT_CHANGED_CHANNEL = "maker:composer-draft:changed";
 var COMPOSER_DRAFT_MAX_TEXT_BYTES = 512 * 1024;
+var COMPOSER_DRAFT_MAX_ANNOTATION_BYTES = 512 * 1024;
+var COMPOSER_DRAFT_MAX_BROWSER_COMMENTS_BYTES = 512 * 1024;
 var COMPOSER_DRAFT_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
 var COMPOSER_DRAFT_ATTACHMENT_PREUPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 var COMPOSER_DRAFT_MUTATE_TIMEOUT_MS = 3e4;
@@ -440,6 +461,9 @@ function webTunnelInvokeHoldMs(channel2, args) {
   return isWebTunnelReadInvoke(channel2, args) ? WEB_TUNNEL_READ_WAIT_MS : 0;
 }
 
+// packages/device-link/src/pluginPreview.ts
+var PLUGIN_PREVIEW_OPEN_CHANNEL = "ghosts:remote-preview-open";
+
 // packages/device-link/src/peerAppUpdate.ts
 var PEER_APP_UPDATE_CHANNEL = "device-link:peer-app-update:v1";
 var PEER_APP_UPDATE_TIMEOUT_MS = 2e4;
@@ -464,6 +488,7 @@ var REMOTE_TERMINAL_MAX_INPUT_BYTES = 16 * 1024;
 var REMOTE_TERMINAL_MAX_PUSH_BYTES = 8 * 1024;
 var REMOTE_TERMINAL_PENDING_MAX_BYTES = 32 * 1024;
 var REMOTE_TERMINAL_RING_MAX_BYTES = 128 * 1024;
+var REMOTE_TERMINAL_IDLE_TIMEOUT_MS = 10 * 6e4;
 
 // packages/device-link/src/providerGroup.ts
 var PROVIDER_GROUP_REMOTE_CHANNEL = "provider-group:remote";
@@ -574,7 +599,14 @@ var REMOTE_RESOURCE_CHANNELS = [
 var MAX_ACTION_INPUT_BYTES = 64 * 1024;
 
 // packages/device-link/src/topics.ts
+var FILE_BROWSER_EVENT_CHANNEL = "maker:file-browser:event";
+var RECENT_WORKDIRS_CHANGED_CHANNEL = "local-db:recent-workdirs:changed";
+var PR_STATUS_CHANGED_CHANNEL = "git-context:pr-status-changed";
+var PR_REFS_CHANGED_CHANNEL = "git-context:pr-refs-changed";
 var TASK_ACTIVITY_SNAPSHOT = "agent-island:task-activity";
+var SESSION_ACTIVITY_CHANNEL = "local-db:sessions:activity";
+var SESSION_SYNC_CHANNEL = "maker:session-sync";
+var MAKER_EVENT_BATCH_CHANNEL = "maker:event:batch";
 var PLUGIN_ENGINES_CHANGED_CHANNEL = "maker:plugin-engines:changed";
 var CONTROLLED_PLUGIN_ENGINES_CHANGED_CHANNEL = "maker:controlled-plugin-engines:changed";
 
@@ -957,6 +989,70 @@ var REMOTE_INVOKE_ALLOWLIST = /* @__PURE__ */ new Set([
   ...CORE_INVOKE_CHANNELS,
   ...EXTENDED_INVOKE_CHANNELS
 ]);
+var PUSH_FORWARD_ALLOWLIST = /* @__PURE__ */ new Set([
+  "maker:bot-delegation:changed",
+  "maker:bot-autonomy:changed",
+  "maker:bot-direct-message:changed",
+  "maker:event",
+  "maker:history-view-changed",
+  "maker:history-work-patch",
+  "maker:agents:changed",
+  "maker:model-catalog:changed",
+  PROVIDER_GROUP_CHANGED_CHANNEL,
+  PLUGIN_ENGINES_CHANGED_CHANNEL,
+  CONTROLLED_PLUGIN_ENGINES_CHANGED_CHANNEL,
+  REMOTE_RESOURCE_CHANGED_CHANNEL,
+  "maker:status-changed",
+  "maker:input:projection",
+  "maker:interaction-request",
+  "maker:interaction-dismissed",
+  "maker:auto-permission:fallback",
+  "maker:session-credential-switch-applied",
+  "maker:session-credential-switch-failed",
+  "maker:provider:changed",
+  "maker:schedule:event",
+  "maker:project-automation:event",
+  "maker:orca:worker-changed",
+  "maker:goal:status-changed",
+  "maker:turn-change-set:updated",
+  "usage:message-turn-cost",
+  "usage:message-model-mismatch",
+  "usage:session-spend-changed",
+  "usage:session-tokens-changed",
+  "usage:claude-subscription-changed",
+  "subscription-accounts:changed",
+  "usage:codex-account-changed",
+  "usage:codex-provider-account-changed",
+  "usage:subscription-provider-account-changed",
+  "usage:claude-account-changed",
+  "usage:xai-subscription-changed",
+  "usage:xai-rate-limit-changed",
+  "usage:xai-provider-rate-limit-changed",
+  "maker:claude-session-route-changed",
+  "local-db:sessions:created",
+  "local-db:task-tags:changed",
+  "local-db:sessions:patched",
+  TASK_ACTIVITY_SNAPSHOT,
+  SESSION_ACTIVITY_CHANNEL,
+  SESSION_SYNC_CHANNEL,
+  "local-db:messages:created",
+  "local-db:messages:deleted",
+  "local-db:subagent-runs:changed",
+  "local-db:session:error-persisted",
+  "sidebar-settings:project-order-changed",
+  "sidebar-settings:project-imports-changed",
+  "local-db:project-aliases:changed",
+  RECENT_WORKDIRS_CHANGED_CHANNEL,
+  PR_STATUS_CHANGED_CHANNEL,
+  PR_REFS_CHANGED_CHANNEL,
+  PLUGIN_PREVIEW_OPEN_CHANNEL,
+  "maker:new-maker-draft:changed",
+  COMPOSER_DRAFT_CHANGED_CHANNEL,
+  "maker:model-favorites:changed",
+  "maker:new-maker-worktree-branch:changed",
+  "maker:session-model-pref:changed",
+  "learn:event"
+]);
 var INVOKE_TIMEOUT_OVERRIDES_MS = {
   "maker:review:start": 9e4,
   "maker:turn-change-set:apply": 9e4,
@@ -969,6 +1065,8 @@ var INVOKE_TIMEOUT_OVERRIDES_MS = {
   "worktree:restore-for-session": 3e5,
   "maker:create-session": 12e4,
   [CREATE_SESSION_AND_ENQUEUE_CHANNEL]: 12e4,
+  "maker:session:enable-orca": 12e4,
+  "maker:worker:create": 12e4,
   "worktree:sync-branch": 9e4,
   "worktree:discard-precreated": 6e4,
   "worktree:cancel-precreated": 6e4,
@@ -1013,8 +1111,8 @@ var DESKTOP_EXTENDED_KEY_CODES = [
   "MetaRight"
 ];
 var DESKTOP_KEY_CODES = [
-  ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map((key3) => `Key${key3}`),
-  ..."0123456789".split("").map((key3) => `Digit${key3}`),
+  ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map((key2) => `Key${key2}`),
+  ..."0123456789".split("").map((key2) => `Digit${key2}`),
   ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
   "Enter",
   "Escape",
@@ -1179,11 +1277,15 @@ function resolveInvokePriority(channel2, backgroundHint, args) {
   if (isInteractiveInvoke(channel2, args)) return "interactive";
   return backgroundHint ?? isBackgroundInvoke(channel2, args) ? "background" : "foreground";
 }
+function isRemoteTextRelease(channel2, request) {
+  return channel2 === REMOTE_AGENT_CHANNEL && !!request && typeof request === "object" && !Array.isArray(request) && "op" in request && request.op === "text" && "action" in request && request.action === "release";
+}
 function bypassInvokeScheduling(payload) {
   if (payload.channel === "device-link:subscribe" || payload.channel === "device-link:unsubscribe") return true;
   if (isSshTunnelUnscheduledInvoke(payload.channel, payload.args)) return true;
   if (isWebTunnelReadInvoke(payload.channel, payload.args) || isWebTunnelTeardownInvoke(payload.channel, payload.args)) return true;
   const request = payload.args?.[0];
+  if (isRemoteTextRelease(payload.channel, request)) return true;
   if (payload.channel === DL_VOICE_CALL_CHANNEL && !!request && typeof request === "object" && "op" in request && (request.op === "ping" || request.op === "interrupt" || request.op === "end")) {
     return true;
   }
@@ -1192,6 +1294,7 @@ function bypassInvokeScheduling(payload) {
   }
   return payload.channel === "device-link:remote-desktop:v1" && !!request && typeof request === "object" && "op" in request && request.op === "heartbeat";
 }
+var DEVICE_SHARE_EXECUTE_TIMEOUT_MS = 16 * 6e4;
 var PROJECT_CLONE_INVOKE_TIMEOUT_MS = 61 * 6e4;
 var PEER_RESET_RETRYABLE_READ_CHANNELS = /* @__PURE__ */ new Set([
   REMOTE_RESOURCE_MANIFEST_CHANNEL,
@@ -1313,8 +1416,8 @@ function serializeListingKey(channel2, value, fresh = false) {
   } catch {
     return null;
   }
-  const key3 = `${channel2}\0${serialized}`;
-  return key3.length <= MAX_LISTING_KEY_CHARS ? { key: key3, fresh } : null;
+  const key2 = `${channel2}\0${serialized}`;
+  return key2.length <= MAX_LISTING_KEY_CHARS ? { key: key2, fresh } : null;
 }
 function normalizeRemoteListingArgsKey(channel2, args, options) {
   const allowed = options?.allowedChannels ?? COALESCIBLE_LISTING_CHANNELS;
@@ -1327,10 +1430,10 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
   if (channel2 === "maker:subscription-accounts") {
     if (rawArgs.length !== 1 || !isPlainRecord(rawArgs[0]) || rawArgs[0].action !== "read") return null;
     const entries = [];
-    for (const key4 of Object.keys(rawArgs[0]).sort()) {
-      const value = rawArgs[0][key4];
+    for (const key3 of Object.keys(rawArgs[0]).sort()) {
+      const value = rawArgs[0][key3];
       if (value === void 0) continue;
-      entries.push([key4, value]);
+      entries.push([key3, value]);
     }
     return serializeListingKey(channel2, [Object.fromEntries(entries)]);
   }
@@ -1342,7 +1445,7 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
     if (rawArgs.length !== 1 || !isPlainRecord(rawArgs[0])) return null;
     const request = rawArgs[0];
     if (request.op === "locations") {
-      if (Object.keys(request).some((key4) => key4 !== "op" && request[key4] !== void 0)) return null;
+      if (Object.keys(request).some((key3) => key3 !== "op" && request[key3] !== void 0)) return null;
       return serializeListingKey(channel2, [{ op: "locations" }]);
     }
     if (request.op !== "read" || typeof request.agentDeviceId !== "string" || typeof request.channel !== "string" || !Array.isArray(request.args)) {
@@ -1352,10 +1455,10 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
       return null;
     }
     const entries = [];
-    for (const key4 of Object.keys(request).sort()) {
-      const value = request[key4];
+    for (const key3 of Object.keys(request).sort()) {
+      const value = request[key3];
       if (value === void 0) continue;
-      entries.push([key4, value]);
+      entries.push([key3, value]);
     }
     return serializeListingKey(channel2, [Object.fromEntries(entries)]);
   }
@@ -1366,12 +1469,12 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
     const fresh2 = rawOptions2?.forceReload === true;
     const entries = [];
     if (rawOptions2) {
-      for (const key4 of Object.keys(rawOptions2).sort()) {
-        const value = rawOptions2[key4];
+      for (const key3 of Object.keys(rawOptions2).sort()) {
+        const value = rawOptions2[key3];
         if (value === void 0) continue;
-        if (key4 === "forceReload" && typeof value === "boolean") continue;
-        if (key4 === "paletteRefreshId" && typeof value === "string") continue;
-        entries.push([key4, value]);
+        if (key3 === "forceReload" && typeof value === "boolean") continue;
+        if (key3 === "paletteRefreshId" && typeof value === "string") continue;
+        entries.push([key3, value]);
       }
     }
     return serializeListingKey(
@@ -1387,12 +1490,12 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
     const fresh2 = rawOptions2?.forceReload === true;
     const entries = [];
     if (rawOptions2) {
-      for (const key4 of Object.keys(rawOptions2).sort()) {
-        const value = rawOptions2[key4];
+      for (const key3 of Object.keys(rawOptions2).sort()) {
+        const value = rawOptions2[key3];
         if (value === void 0) continue;
-        if (key4 === "forceReload" && typeof value === "boolean") continue;
-        if (key4 === "paletteRefreshId" && typeof value === "string") continue;
-        entries.push([key4, value]);
+        if (key3 === "forceReload" && typeof value === "boolean") continue;
+        if (key3 === "paletteRefreshId" && typeof value === "string") continue;
+        entries.push([key3, value]);
       }
     }
     return serializeListingKey(
@@ -1418,16 +1521,16 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
       }
     }
     const entries = [];
-    for (const key4 of Object.keys(rawOptions2).sort()) {
-      const value = rawOptions2[key4];
+    for (const key3 of Object.keys(rawOptions2).sort()) {
+      const value = rawOptions2[key3];
       if (value === void 0) continue;
-      if (key4 === "omitIcons" && value === false) continue;
-      if (key4 === "knownIcons") {
+      if (key3 === "omitIcons" && value === false) continue;
+      if (key3 === "knownIcons") {
         const sorted = [...new Set(value)].sort();
-        if (sorted.length > 0) entries.push([key4, sorted]);
+        if (sorted.length > 0) entries.push([key3, sorted]);
         continue;
       }
-      entries.push([key4, value]);
+      entries.push([key3, value]);
     }
     return serializeListingKey(channel2, [workingDir, Object.fromEntries(entries)]);
   }
@@ -1440,11 +1543,11 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
     if (rawArgs.length === 1 && plainOptions2 !== null) {
       const entries = [];
       if (plainOptions2) {
-        for (const key4 of Object.keys(plainOptions2).sort()) {
-          const value = plainOptions2[key4];
+        for (const key3 of Object.keys(plainOptions2).sort()) {
+          const value = plainOptions2[key3];
           if (value === void 0) continue;
-          if (key4 === "compact" && value === false) continue;
-          entries.push([key4, value]);
+          if (key3 === "compact" && value === false) continue;
+          entries.push([key3, value]);
         }
       }
       return serializeListingKey(channel2, entries.length > 0 ? [Object.fromEntries(entries)] : []);
@@ -1468,13 +1571,13 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
   const includePinned = plainOptions?.includePinned === true;
   const extraEntries = [];
   if (plainOptions) {
-    for (const key4 of Object.keys(plainOptions).sort()) {
-      const value = plainOptions[key4];
+    for (const key3 of Object.keys(plainOptions).sort()) {
+      const value = plainOptions[key3];
       if (value === void 0) continue;
-      if (key4 === "fresh" && typeof value === "boolean") continue;
-      if (key4 === "includePinned" && typeof value === "boolean") continue;
-      if (!options?.preserveWireEncodingFlags && key4 === "tagCatalog" && value === 1) continue;
-      extraEntries.push([key4, value]);
+      if (key3 === "fresh" && typeof value === "boolean") continue;
+      if (key3 === "includePinned" && typeof value === "boolean") continue;
+      if (!options?.preserveWireEncodingFlags && key3 === "tagCatalog" && value === 1) continue;
+      extraEntries.push([key3, value]);
     }
   }
   let serialized;
@@ -1485,8 +1588,8 @@ function normalizeRemoteListingArgsKey(channel2, args, options) {
   } catch {
     return null;
   }
-  const key3 = `${channel2}\0${serialized}`;
-  return key3.length <= MAX_LISTING_KEY_CHARS ? { key: key3, fresh } : null;
+  const key2 = `${channel2}\0${serialized}`;
+  return key2.length <= MAX_LISTING_KEY_CHARS ? { key: key2, fresh } : null;
 }
 
 // packages/device-link/src/stallDiagnostics.ts
@@ -1534,11 +1637,11 @@ var StallDiagnostics = class {
     if (!isInteractionDiagnosticChannel(channel2)) return;
     let dst = diagnosticRef(destination);
     if (this.interactions.size >= MAX_INTERACTION_GROUPS && !this.interactions.has(`${dst}:${path}`)) dst = "other";
-    const key3 = `${dst}:${path}`;
-    let group = this.interactions.get(key3);
+    const key2 = `${dst}:${path}`;
+    let group = this.interactions.get(key2);
     if (!group) {
       group = { dst, path, channels: /* @__PURE__ */ new Map() };
-      this.interactions.set(key3, group);
+      this.interactions.set(key2, group);
     }
     const counts = group.channels.get(channel2) ?? {
       completed: 0,
@@ -1567,24 +1670,24 @@ var StallDiagnostics = class {
   record(stage, fields, details) {
     try {
       this.armFlush();
-      const key3 = (stage === "execution" || stage === "request") && typeof fields.channel === "string" && isInteractionDiagnosticChannel(fields.channel) ? `${stage}:${fields.channel}:${fields.outcome}` : stage === "admission" ? `${stage}:${fields.reason}` : ["request", "execution", "send", "heartbeat"].includes(stage) ? `${stage}:${fields.outcome}` : stage;
-      const count = this.samples.get(key3) ?? 0;
-      this.samples.set(key3, count + 1);
+      const key2 = (stage === "execution" || stage === "request") && typeof fields.channel === "string" && isInteractionDiagnosticChannel(fields.channel) ? `${stage}:${fields.channel}:${fields.outcome}` : stage === "admission" ? `${stage}:${fields.reason}` : ["request", "execution", "send", "heartbeat"].includes(stage) ? `${stage}:${fields.outcome}` : stage;
+      const count = this.samples.get(key2) ?? 0;
+      this.samples.set(key2, count + 1);
       if (count >= 4) {
-        this.omitted.set(key3, (this.omitted.get(key3) ?? 0) + 1);
+        this.omitted.set(key2, (this.omitted.get(key2) ?? 0) + 1);
         return;
       }
       const event = ++this.sequence;
-      const entries = Object.entries(details ? { ...fields, ...details() } : fields).flatMap(([key4, value]) => JSON.stringify(value ?? null).length > 1200 && value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value).map(([child, v]) => [`${key4}.${child}`, v]) : [[key4, value]]);
+      const entries = Object.entries(details ? { ...fields, ...details() } : fields).flatMap(([key3, value]) => JSON.stringify(value ?? null).length > 1200 && value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value).map(([child, v]) => [`${key3}.${child}`, v]) : [[key3, value]]);
       let data = {};
       const pieces = [];
       const write = () => {
         pieces.push(data);
         data = {};
       };
-      for (const [key4, value] of entries) {
-        if (Object.keys(data).length && JSON.stringify({ ...data, [key4]: value }).length > 1600) write();
-        data[key4] = value;
+      for (const [key3, value] of entries) {
+        if (Object.keys(data).length && JSON.stringify({ ...data, [key3]: value }).length > 1600) write();
+        data[key3] = value;
       }
       write();
       pieces.forEach((piece, index) => this.emit(`device-link diagnostic ${JSON.stringify({
@@ -1679,15 +1782,15 @@ var InvokeScheduler = class {
       const groups = /* @__PURE__ */ new Map();
       for (const job of jobs) {
         const channel2 = diagnosticChannel(job.diagnostic?.channel ?? "unknown");
-        const key3 = `${channel2}:${job.priority}:${job.diagnostic?.source ?? "client"}`;
+        const key2 = `${channel2}:${job.priority}:${job.diagnostic?.source ?? "client"}`;
         const age = Math.round(Math.max(0, now - (job.startedAt ?? job.queuedAt)));
-        const group = groups.get(key3) ?? { channel: channel2, priority: job.priority, count: 0, oldestMs: -1, request: "unknown", source: job.diagnostic?.source ?? "client" };
+        const group = groups.get(key2) ?? { channel: channel2, priority: job.priority, count: 0, oldestMs: -1, request: "unknown", source: job.diagnostic?.source ?? "client" };
         group.count++;
         if (age > group.oldestMs) {
           group.oldestMs = age;
           group.request = diagnosticRef(job.diagnostic?.request);
         }
-        groups.set(key3, group);
+        groups.set(key2, group);
       }
       const ranked = [...groups.values()].sort((a, b) => b.oldestMs - a.oldestMs || b.count - a.count);
       return { top: ranked.slice(0, 3), omittedGroups: Math.max(0, ranked.length - 3) };
@@ -2277,7 +2380,7 @@ var RemoteListingReadCoalescer = class {
     let hasRemainingResourceSlot = false;
     let hasRemainingDraftSlot = false;
     let hasRemainingInteractionSlot = false;
-    for (const [key3, slot] of this.slots) {
+    for (const [key2, slot] of this.slots) {
       if (slot.dst !== dst) continue;
       if (slot.followUp) {
         this.rejectFlightWaiters(slot.followUp, error);
@@ -2285,7 +2388,7 @@ var RemoteListingReadCoalescer = class {
       }
       if (!slot.active.dispatched) {
         this.rejectFlightWaiters(slot.active, error);
-        this.slots.delete(key3);
+        this.slots.delete(key2);
       } else {
         const channel2 = slot.active.basePayload.channel;
         if (CATALOG_LISTING_CHANNELS.has(channel2)) hasRemainingCatalogSlot = true;
@@ -2639,11 +2742,11 @@ function isPlainTextUserContentRecord(content) {
   if (typeof content.text !== "string" || content.text.length > MAX_LIST_MESSAGE_CHARS) {
     return false;
   }
-  return Object.entries(content).every(([key3, value]) => {
-    if (key3 === "text") return true;
-    if (EMPTY_PLAIN_TEXT_USER_ARRAY_KEYS.has(key3))
+  return Object.entries(content).every(([key2, value]) => {
+    if (key2 === "text") return true;
+    if (EMPTY_PLAIN_TEXT_USER_ARRAY_KEYS.has(key2))
       return Array.isArray(value) && value.length === 0;
-    if (key3 === "quotesEncoded") return value === false;
+    if (key2 === "quotesEncoded") return value === false;
     return false;
   });
 }
@@ -2689,12 +2792,12 @@ var SessionMessageReuse = class {
   remember(peer, session, row) {
     if (!isReusableMessage(row) || typeof row.remoteBodyVersion !== "string" || !/^[a-f0-9]{64}$/.test(row.remoteBodyVersion))
       return;
-    const key3 = JSON.stringify([peer, session, row.id]);
-    const previous = this.bodies.get(key3);
+    const key2 = JSON.stringify([peer, session, row.id]);
+    const previous = this.bodies.get(key2);
     if (previous) this.bytes -= previous.body.contentJson.length * 2;
-    this.bodies.delete(key3);
+    this.bodies.delete(key2);
     const contentJson = JSON.stringify(row.content);
-    this.bodies.set(key3, {
+    this.bodies.set(key2, {
       peer,
       session,
       body: { id: row.id, version: row.remoteBodyVersion, contentJson }
@@ -2713,11 +2816,11 @@ var SessionMessageReuse = class {
       this.remember(peer, payload.sessionId, payload.message);
     }
     if (channel2 === "local-db:messages:deleted" || channel2 === "local-db:session:error-persisted" || channel2 === "local-db:sessions:patched" && messageRecord(payload.patch) && ("clearedAt" in payload.patch || payload.patch.status === "deleted" || payload.patch.status === "archived")) {
-      for (const [key3, entry] of this.bodies) {
+      for (const [key2, entry] of this.bodies) {
         if (entry.peer !== peer || entry.session !== payload.sessionId)
           continue;
         this.bytes -= entry.body.contentJson.length * 2;
-        this.bodies.delete(key3);
+        this.bodies.delete(key2);
       }
     }
   }
@@ -2826,20 +2929,20 @@ var HistoryViewDeltaCache = class {
     if (!messageRecord(payload) || typeof payload.sessionId !== "string") return;
     const patch = messageRecord(payload.patch) ? payload.patch : null;
     if (channel2 !== "local-db:messages:deleted" && channel2 !== "local-db:session:error-persisted" && !(channel2 === "local-db:sessions:patched" && patch && ("clearedAt" in patch || patch.status === "deleted" || patch.status === "archived"))) return;
-    for (const [key3, entry] of this.entries) {
-      if (entry.peer === peer && entry.session === payload.sessionId) this.delete(key3);
+    for (const [key2, entry] of this.entries) {
+      if (entry.peer === peer && entry.session === payload.sessionId) this.delete(key2);
     }
   }
-  delete(key3) {
-    const entry = this.entries.get(key3);
+  delete(key2) {
+    const entry = this.entries.get(key2);
     if (!entry) return;
     this.chars -= entry.chars;
-    this.entries.delete(key3);
+    this.entries.delete(key2);
   }
-  store(key3, entry) {
-    this.delete(key3);
+  store(key2, entry) {
+    this.delete(key2);
     if (entry.chars > MAX_PAGE_CHARS) return;
-    this.entries.set(key3, entry);
+    this.entries.set(key2, entry);
     this.chars += entry.chars;
     while (this.entries.size > MAX_ENTRIES || this.chars > MAX_CHARS) {
       this.delete(this.entries.keys().next().value);
@@ -2852,8 +2955,8 @@ var HistoryViewDeltaCache = class {
       return { payload, decode: (value) => value };
     }
     const { messageBodies: _bodies, historyDelta: _delta, ...rest } = options ?? {};
-    const key3 = JSON.stringify([peer, session, rest.lazyDetails === true]);
-    const snapshot = full ? void 0 : this.entries.get(key3);
+    const key2 = JSON.stringify([peer, session, rest.lazyDetails === true]);
+    const snapshot = full ? void 0 : this.entries.get(key2);
     const generation = this.generation;
     const args = [...payload.args];
     args[1] = {
@@ -2900,10 +3003,10 @@ var HistoryViewDeltaCache = class {
             });
           } catch (error) {
             if (!isHistoryViewDeltaMiss(error)) throw error;
-            this.delete(key3);
+            this.delete(key2);
             return restored;
           }
-          this.store(key3, { peer, session, token: delta.token, suffixed: !!suffix, items: stored, chars });
+          this.store(key2, { peer, session, token: delta.token, suffixed: !!suffix, items: stored, chars });
         }
         return restored;
       }
@@ -2967,7 +3070,7 @@ var isPlainObject = (value) => !!value && typeof value === "object" && !Array.is
 function samePlainKeys(a, b) {
   const left = Object.keys(a);
   const right = Object.keys(b);
-  return left.length === right.length && left.every((key3, index) => key3 === right[index]);
+  return left.length === right.length && left.every((key2, index) => key2 === right[index]);
 }
 function diff(base, next, depth) {
   if (depth < MAX_DEPTH && Array.isArray(base) && Array.isArray(next)) {
@@ -2994,10 +3097,10 @@ function diff(base, next, depth) {
   if (depth < MAX_DEPTH && isPlainObject(base) && isPlainObject(next) && samePlainKeys(base, next)) {
     const o = {};
     let changed = false;
-    for (const key3 of Object.keys(next)) {
-      const child = diff(base[key3], next[key3], depth + 1);
+    for (const key2 of Object.keys(next)) {
+      const child = diff(base[key2], next[key2], depth + 1);
       if (child) {
-        o[key3] = child;
+        o[key2] = child;
         changed = true;
       }
     }
@@ -3031,13 +3134,13 @@ function apply(base, patch, depth, budget) {
   }
   if ("o" in patch) {
     if (!isPlainObject(base) || !isPlainObject(patch.o)) throw new Error("invalid object delta");
-    for (const key3 of Object.keys(patch.o)) {
-      if (!Object.prototype.hasOwnProperty.call(base, key3)) throw new Error("invalid object delta key");
+    for (const key2 of Object.keys(patch.o)) {
+      if (!Object.prototype.hasOwnProperty.call(base, key2)) throw new Error("invalid object delta key");
     }
     const result = {};
-    for (const key3 of Object.keys(base)) {
-      const child = Object.prototype.hasOwnProperty.call(patch.o, key3) ? patch.o[key3] : void 0;
-      result[key3] = apply(base[key3], child, depth + 1, budget);
+    for (const key2 of Object.keys(base)) {
+      const child = Object.prototype.hasOwnProperty.call(patch.o, key2) ? patch.o[key2] : void 0;
+      result[key2] = apply(base[key2], child, depth + 1, budget);
     }
     return result;
   }
@@ -3105,11 +3208,11 @@ var InvokeDeltaBases = class {
     return void 0;
   }
   remember(src, requestKey, tag, text, matchedClientTag) {
-    const key3 = `${src}\0${requestKey}`;
-    const existing = this.entries.get(key3);
+    const key2 = `${src}\0${requestKey}`;
+    const existing = this.entries.get(key2);
     if (existing) {
       this.chars -= slotCharCount(existing);
-      this.entries.delete(key3);
+      this.entries.delete(key2);
     }
     if (text.length > MAX_BASE_CHARS_PER_PEER) return;
     const latest = { tag, text };
@@ -3133,28 +3236,46 @@ var InvokeDeltaBases = class {
       confirmed = void 0;
       slot = { latest };
     }
-    this.entries.set(key3, slot);
+    this.entries.set(key2, slot);
     this.chars += slotCharCount(slot);
     const prefix = `${src}\0`;
-    const own = [...this.entries].filter(([entry]) => entry.startsWith(prefix));
-    let ownChars = own.reduce((sum, [, entry]) => sum + slotCharCount(entry), 0);
-    for (let i = 0; i < own.length - 1 && (own.length - i > MAX_BASE_ENTRIES_PER_PEER || ownChars > MAX_BASE_CHARS_PER_PEER); i++) {
-      ownChars -= slotCharCount(own[i][1]);
-      this.delete(own[i][0]);
+    this.reclaim([...this.entries.keys()].filter((entry) => entry.startsWith(prefix)), MAX_BASE_ENTRIES_PER_PEER, MAX_BASE_CHARS_PER_PEER);
+    this.reclaim([...this.entries.keys()], MAX_BASE_ENTRIES, MAX_BASE_CHARS);
+  }
+  reclaim(oldestFirst, maxEntries, maxChars) {
+    const excessEntries = Math.max(0, oldestFirst.length - maxEntries);
+    for (const key2 of oldestFirst.slice(0, excessEntries)) this.delete(key2);
+    const kept = oldestFirst.slice(excessEntries);
+    let chars = kept.reduce((sum, key2) => sum + slotCharCount(this.entries.get(key2)), 0);
+    for (const snapshot of ["previous", "confirmed"]) {
+      for (const key2 of kept) {
+        if (chars <= maxChars) return;
+        chars -= this.dropSnapshot(key2, snapshot);
+      }
     }
-    while (this.entries.size > MAX_BASE_ENTRIES || this.chars > MAX_BASE_CHARS) {
-      this.delete(this.entries.keys().next().value);
+    for (const key2 of kept.slice(0, -1)) {
+      if (chars <= maxChars) return;
+      chars -= slotCharCount(this.entries.get(key2));
+      this.delete(key2);
     }
   }
-  delete(key3) {
-    const entry = this.entries.get(key3);
+  dropSnapshot(key2, snapshot) {
+    const slot = this.entries.get(key2);
+    const before = slotCharCount(slot);
+    delete slot[snapshot];
+    const freed = before - slotCharCount(slot);
+    this.chars -= freed;
+    return freed;
+  }
+  delete(key2) {
+    const entry = this.entries.get(key2);
     if (!entry) return;
     this.chars -= slotCharCount(entry);
-    this.entries.delete(key3);
+    this.entries.delete(key2);
   }
   forgetPeer(src) {
     const prefix = `${src}\0`;
-    for (const key3 of [...this.entries.keys()]) if (key3.startsWith(prefix)) this.delete(key3);
+    for (const key2 of [...this.entries.keys()]) if (key2.startsWith(prefix)) this.delete(key2);
   }
   clear() {
     this.entries.clear();
@@ -3292,9 +3413,9 @@ var InboundInvokeTransferOptions = class {
       const requestKey = invokeRequestKey(invoke);
       if (requestKey) transfer.requestKey = requestKey;
     }
-    const key3 = `${src}\0${requestId}`;
-    this.options.delete(key3);
-    this.options.set(key3, transfer);
+    const key2 = `${src}\0${requestId}`;
+    this.options.delete(key2);
+    this.options.set(key2, transfer);
     while (this.options.size > MAX_INBOUND_OPTIONS) {
       this.options.delete(this.options.keys().next().value);
     }
@@ -3309,38 +3430,66 @@ var InboundInvokeTransferOptions = class {
 function decodeClock() {
   return globalThis.performance?.now?.() ?? Date.now();
 }
-var InvokeResultCache = class {
-  constructor(codec) {
-    this.codec = codec;
-  }
+var CachedResultPool = class {
   entries = /* @__PURE__ */ new Map();
   chars = 0;
-  epoch = 0;
-  prepare(dst, payload, noResultCache = false) {
-    const key3 = noResultCache ? null : cacheKey(dst, payload);
-    const epoch = this.epoch;
-    const cached = key3 ? this.entries.get(key3) : void 0;
-    const transfer = {};
-    if (this.codec?.gunzipBase64) transfer.gzip = 1;
-    if (cached && (cached.unverified ?? 0) < MAX_UNVERIFIED_DELTAS) transfer.ifNoneMatch = cached.tag;
-    if (key3 && transfer.gzip && isInvokeDeltaChannel(payload.channel)) transfer.delta = 1;
-    const prepared = transfer.gzip || transfer.ifNoneMatch || transfer.delta ? { ...payload, transfer } : payload;
-    const state = { deltaFailed: false };
-    return {
-      payload: prepared,
-      decode: (result, observe) => this.decode(key3, epoch, cached, result, observe, state),
-      retryWithoutBase: () => state.deltaFailed
-    };
+  get(key2) {
+    return this.entries.get(key2);
+  }
+  forget(key2) {
+    const entry = this.entries.get(key2);
+    if (!entry) return;
+    this.chars -= entry.text.length;
+    this.entries.delete(key2);
+  }
+  remember(key2, entry) {
+    this.forget(key2);
+    if (entry.text.length > MAX_CACHE_CHARS) return;
+    this.entries.set(key2, entry);
+    this.chars += entry.text.length;
+    while (this.entries.size > MAX_CACHE_ENTRIES || this.chars > MAX_CACHE_CHARS) {
+      this.forget(this.entries.keys().next().value);
+    }
   }
   clear() {
     this.entries.clear();
     this.chars = 0;
+  }
+};
+var InvokeResultCache = class {
+  constructor(codec) {
+    this.codec = codec;
+  }
+  deltaListings = new CachedResultPool();
+  otherResults = new CachedResultPool();
+  epoch = 0;
+  prepare(dst, payload, noResultCache = false) {
+    const key2 = noResultCache ? null : cacheKey(dst, payload);
+    const isDeltaListing = isInvokeDeltaChannel(payload.channel);
+    const slot = key2 ? { pool: isDeltaListing ? this.deltaListings : this.otherResults, key: key2 } : null;
+    const epoch = this.epoch;
+    const cached = slot?.pool.get(slot.key);
+    const transfer = {};
+    if (this.codec?.gunzipBase64) transfer.gzip = 1;
+    if (cached && (cached.unverified ?? 0) < MAX_UNVERIFIED_DELTAS) transfer.ifNoneMatch = cached.tag;
+    if (slot && transfer.gzip && isDeltaListing) transfer.delta = 1;
+    const prepared = transfer.gzip || transfer.ifNoneMatch || transfer.delta ? { ...payload, transfer } : payload;
+    const state = { deltaFailed: false };
+    return {
+      payload: prepared,
+      decode: (result, observe) => this.decode(slot, epoch, cached, result, observe, state),
+      retryWithoutBase: () => state.deltaFailed
+    };
+  }
+  clear() {
+    this.deltaListings.clear();
+    this.otherResults.clear();
     this.epoch += 1;
   }
   fence() {
     this.epoch += 1;
   }
-  decode(key3, epoch, cached, result, observe, state) {
+  decode(slot, epoch, cached, result, observe, state) {
     if (!result.ok || !result.transfer) return result;
     const transfer = result.transfer;
     const failed = (err) => ({
@@ -3363,20 +3512,20 @@ var InvokeResultCache = class {
         observe?.({ inflateMs: inflatedAt - startedAt, parseMs: decodeClock() - inflatedAt });
       } catch {
       }
-      return this.finishDecode(key3, epoch, transfer, text2, value);
+      return this.finishDecode(slot, epoch, transfer, text2, value);
     };
     if (transfer.notModified) {
       if (!cached || cached.tag !== transfer.tag) return failed(new Error("unexpected notModified"));
-      return this.finishDecodeParsed(parsed(cached.text), key3, cached.unverified);
+      return this.finishDecodeParsed(parsed(cached.text), slot, cached.unverified);
     }
     if (transfer.delta) {
-      return this.decodeDelta(key3, cached, transfer, (text2, value, inflatedAt) => {
+      return this.decodeDelta(slot, cached, transfer, (text2, value, inflatedAt) => {
         try {
           observe?.({ inflateMs: inflatedAt - startedAt, parseMs: decodeClock() - inflatedAt });
         } catch {
         }
         const unverified = this.codec?.contentTag ? 0 : (cached?.unverified ?? 0) + 1;
-        return this.finishDecode(key3, epoch, transfer, text2, value, unverified);
+        return this.finishDecode(slot, epoch, transfer, text2, value, unverified);
       }, state);
     }
     if (typeof transfer.gzipBase64 === "string") {
@@ -3398,19 +3547,19 @@ var InvokeResultCache = class {
     } catch (err) {
       return failed(err);
     }
-    return this.finishDecode(key3, epoch, transfer, text, result.result, this.codec?.contentTag ? 0 : 1);
+    return this.finishDecode(slot, epoch, transfer, text, result.result, this.codec?.contentTag ? 0 : 1);
   }
-  finishDecodeParsed(result, key3, unverified) {
-    if (result.ok && key3 && unverified) {
-      const entry = this.entries.get(key3);
+  finishDecodeParsed(result, slot, unverified) {
+    if (result.ok && slot && unverified) {
+      const entry = slot.pool.get(slot.key);
       if (entry) entry.unverified = unverified;
     }
     return result;
   }
-  decodeDelta(key3, cached, transfer, finish, state) {
+  decodeDelta(slot, cached, transfer, finish, state) {
     const delta = transfer.delta;
     const failed = (err) => {
-      if (key3 && this.entries.get(key3) === cached) this.forget(key3);
+      if (slot && slot.pool.get(slot.key) === cached) slot.pool.forget(slot.key);
       if (state) state.deltaFailed = true;
       return {
         ok: false,
@@ -3455,36 +3604,15 @@ var InvokeResultCache = class {
     }
     return rebuild(delta.patch);
   }
-  forget(key3) {
-    const entry = this.entries.get(key3);
-    if (!entry) return;
-    this.chars -= entry.text.length;
-    this.entries.delete(key3);
-  }
-  finishDecode(key3, epoch, transfer, text, value, unverified = 0) {
-    if (key3 && epoch === this.epoch) {
+  finishDecode(slot, epoch, transfer, text, value, unverified = 0) {
+    if (slot && epoch === this.epoch) {
       if (typeof transfer.tag === "string" && transfer.tag.length <= MAX_TAG_CHARS) {
-        this.remember(key3, { tag: transfer.tag, text, ...unverified ? { unverified } : {} });
+        slot.pool.remember(slot.key, { tag: transfer.tag, text, ...unverified ? { unverified } : {} });
       } else {
-        this.forget(key3);
+        slot.pool.forget(slot.key);
       }
     }
     return { ok: true, result: value };
-  }
-  remember(key3, entry) {
-    const previous = this.entries.get(key3);
-    if (previous) {
-      this.chars -= previous.text.length;
-      this.entries.delete(key3);
-    }
-    if (entry.text.length > MAX_CACHE_CHARS) return;
-    this.entries.set(key3, entry);
-    this.chars += entry.text.length;
-    while (this.entries.size > MAX_CACHE_ENTRIES || this.chars > MAX_CACHE_CHARS) {
-      const [oldestKey, oldest] = this.entries.entries().next().value;
-      this.chars -= oldest.text.length;
-      this.entries.delete(oldestKey);
-    }
   }
 };
 function ghostComposerTransferKey(args) {
@@ -3510,13 +3638,13 @@ function invokeRequestKey(payload) {
   } catch {
     return null;
   }
-  const key3 = `${payload.channel}\0${args}`;
-  return key3.length <= MAX_CACHE_KEY_CHARS ? key3 : null;
+  const key2 = `${payload.channel}\0${args}`;
+  return key2.length <= MAX_CACHE_KEY_CHARS ? key2 : null;
 }
 function cacheKey(dst, payload) {
   const request = invokeRequestKey(payload);
-  const key3 = request ? `${dst}\0${request}` : null;
-  return key3 && key3.length <= MAX_CACHE_KEY_CHARS ? key3 : null;
+  const key2 = request ? `${dst}\0${request}` : null;
+  return key2 && key2.length <= MAX_CACHE_KEY_CHARS ? key2 : null;
 }
 
 // packages/device-link/src/pushTransferDictionary.ts
@@ -3713,22 +3841,22 @@ function mapModelSpeed(value, decode, depth = 0) {
   }
   if (!record3(value)) return value;
   let next = value;
-  const write = (key3, field) => {
+  const write = (key2, field) => {
     if (next === value) next = { ...value };
-    next[key3] = field;
+    next[key2] = field;
   };
-  for (const key3 of ["fastMode", "fast"]) {
-    const tier = `${key3}Tier`;
-    if (decode ? value[key3] === true && value[tier] === "ultrafast" : value[key3] === "ultrafast") {
-      write(key3, decode ? "ultrafast" : true);
+  for (const key2 of ["fastMode", "fast"]) {
+    const tier = `${key2}Tier`;
+    if (decode ? value[key2] === true && value[tier] === "ultrafast" : value[key2] === "ultrafast") {
+      write(key2, decode ? "ultrafast" : true);
       if (decode) delete next[tier];
       else write(tier, "ultrafast");
     }
   }
-  for (const key3 of ["fastModeByModel", "fastByModel"]) {
-    const values = value[key3];
+  for (const key2 of ["fastModeByModel", "fastByModel"]) {
+    const values = value[key2];
     if (!record3(values)) continue;
-    const tierKey = `${key3}Tiers`;
+    const tierKey = `${key2}Tiers`;
     const tiers = record3(value[tierKey]) ? value[tierKey] : {};
     const mapped = { ...values };
     const mappedTiers = { ...tiers };
@@ -3742,22 +3870,22 @@ function mapModelSpeed(value, decode, depth = 0) {
       }
     }
     if (changed) {
-      write(key3, mapped);
+      write(key2, mapped);
       if (Object.keys(mappedTiers).length) write(tierKey, mappedTiers);
       else delete next[tierKey];
     }
   }
   const memory = value.providerModelMemory;
   if (record3(memory)) {
-    const slots = Object.fromEntries(Object.entries(memory).map(([key3, slot]) => [key3, mapModelSpeed(slot, decode, depth + 1)]));
-    if (Object.keys(slots).some((key3) => slots[key3] !== memory[key3])) {
+    const slots = Object.fromEntries(Object.entries(memory).map(([key2, slot]) => [key2, mapModelSpeed(slot, decode, depth + 1)]));
+    if (Object.keys(slots).some((key2) => slots[key2] !== memory[key2])) {
       write("providerModelMemory", slots);
     }
   }
-  for (const key3 of speedContainers) {
-    if (!Object.prototype.hasOwnProperty.call(value, key3)) continue;
-    const child = mapModelSpeed(value[key3], decode, depth + 1);
-    if (child !== value[key3]) write(key3, child);
+  for (const key2 of speedContainers) {
+    if (!Object.prototype.hasOwnProperty.call(value, key2)) continue;
+    const child = mapModelSpeed(value[key2], decode, depth + 1);
+    if (child !== value[key2]) write(key2, child);
   }
   return next;
 }
@@ -3867,6 +3995,9 @@ var RELIABLE_RETRY_BYTES_PER_INTERVAL = 16 * 1024;
 var MAX_LEGACY_INBOUND_BYTES = 16 * 1024 * 1024;
 var LINK_OPEN_LOST = "LINK_OPEN_LOST";
 var PEER_UNREACHABLE = "PEER_UNREACHABLE";
+var PEER_NOT_REACHED_MESSAGE = "peer is listed online but could not be reached yet";
+var PEER_NOT_REACHED_UNSENT_MESSAGE = `${PEER_NOT_REACHED_MESSAGE} (request not sent)`;
+var PEER_OFFLINE_UNCONFIRMED_MESSAGE = "peer went offline before confirming the request";
 var DEFAULT_TIMING = {
   reconnectBaseMs: 1e3,
   reconnectMaxMs: 3e4,
@@ -3989,7 +4120,13 @@ function isStrictBase64Chars(text) {
 function base64Codec(platform) {
   const { Buffer: NodeBuffer, atob: atobFn, btoa: btoaFn } = platform;
   const canonicalBase64Bytes2 = (text) => {
-    if (text.length % 4 !== 0 || !isStrictBase64Chars(text)) return null;
+    if (text.length % 4 !== 0) return null;
+    if (NodeBuffer && text.length >= BINARY_MIN_CHARS && text.length <= 512 * 1024) {
+      const bytes = NodeBuffer.from(text, "base64");
+      if (bytes.toString("base64") !== text) return null;
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    if (!isStrictBase64Chars(text)) return null;
     const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
     if (padding) {
       const last = INDEX[text.charCodeAt(text.length - padding - 1)];
@@ -4141,8 +4278,8 @@ var SessionLanes = class {
     const index = LANE_INDEX[lane];
     if (bodyBytes > MAX_SESSION_MESSAGE_BYTES) throw new Error("PAYLOAD_TOO_LARGE");
     if (bodyBytes >= BODY_STREAM_BYTES && json !== void 0 && this.options.openBody) {
-      const key3 = this.nextBodyKey;
-      const writer = this.options.openBody(lane, key3);
+      const key2 = this.nextBodyKey;
+      const writer = this.options.openBody(lane, key2);
       if (writer) {
         this.nextBodyKey = this.nextBodyKey >= 2147483647 ? 1 : this.nextBodyKey + 1;
         const { json: text, segments } = extractSegments(message, json);
@@ -4151,7 +4288,7 @@ var SessionLanes = class {
         const { m: _message, ...stamps } = frame;
         const stub = {
           ...stamps,
-          z: [key3, total],
+          z: [key2, total],
           ...kind === "result" && options.id ? { i: options.id } : {},
           ...segments.length ? { y: [content.length, ...segments.map((segment) => segment.length)] } : {}
         };
@@ -4161,7 +4298,7 @@ var SessionLanes = class {
         writer.finish();
         if (kind === "result" && options.id) {
           if (this.outgoingBodies.size >= MAX_ABANDONABLE_BODIES) this.outgoingBodies.delete(this.outgoingBodies.keys().next().value);
-          this.outgoingBodies.set(options.id, { writer, key: key3 });
+          this.outgoingBodies.set(options.id, { writer, key: key2 });
         }
         this.counted(kind, lane, index, moved, options);
         return lane;
@@ -4212,9 +4349,9 @@ var SessionLanes = class {
     if (!this.closed) this.writeFrame("control", encoder.encode(JSON.stringify({ c: "control", x: body.key })));
     return true;
   }
-  receiveBody(key3, bytes) {
-    if (this.closed || this.abandonedKeys.has(key3)) return;
-    let body = this.inboundBodies.get(key3);
+  receiveBody(key2, bytes) {
+    if (this.closed || this.abandonedKeys.has(key2)) return;
+    let body = this.inboundBodies.get(key2);
     if (!body) {
       if (bytes === null) return;
       if (this.inboundBodies.size >= MAX_OPEN_BODIES) {
@@ -4222,7 +4359,7 @@ var SessionLanes = class {
         return;
       }
       body = { chunks: [], length: 0, ended: false };
-      this.inboundBodies.set(key3, body);
+      this.inboundBodies.set(key2, body);
     }
     if (bytes === null) {
       body.ended = true;
@@ -4324,10 +4461,10 @@ var SessionLanes = class {
     this.abandonedKeys.clear();
     this.heldBytes = 0;
   }
-  bodyAbandoned(key3) {
+  bodyAbandoned(key2) {
     if (this.abandonedKeys.size >= MAX_ABANDONED_KEYS) this.abandonedKeys.delete(this.abandonedKeys.values().next().value);
-    this.abandonedKeys.add(key3);
-    const body = this.inboundBodies.get(key3);
+    this.abandonedKeys.add(key2);
+    const body = this.inboundBodies.get(key2);
     if (!body) return;
     this.heldBytes -= body.length;
     body.chunks = [];
@@ -4335,22 +4472,22 @@ var SessionLanes = class {
     body.ended = true;
   }
   expectBody(frame) {
-    const [key3, total] = frame.z;
-    let body = this.inboundBodies.get(key3);
+    const [key2, total] = frame.z;
+    let body = this.inboundBodies.get(key2);
     if (!body) {
       if (this.inboundBodies.size >= MAX_OPEN_BODIES) {
         this.fail(new Error("AGENT_NET_SESSION_BACKLOG"));
         return false;
       }
       body = { chunks: [], length: 0, ended: false };
-      this.inboundBodies.set(key3, body);
+      this.inboundBodies.set(key2, body);
     }
     if (body.total !== void 0 || body.length > total) {
       this.fail(new Error("AGENT_NET_SESSION_FRAME_INVALID"));
       return false;
     }
     body.total = total;
-    if (this.abandonedKeys.has(key3)) {
+    if (this.abandonedKeys.has(key2)) {
       body.ended = true;
       return true;
     }
@@ -4397,9 +4534,9 @@ var SessionLanes = class {
             this.heldBytes -= head.bytes;
             let message = head.frame.m;
             if (head.frame.z) {
-              const [key3, total] = head.frame.z;
-              const body = this.inboundBodies.get(key3);
-              this.inboundBodies.delete(key3);
+              const [key2, total] = head.frame.z;
+              const body = this.inboundBodies.get(key2);
+              this.inboundBodies.delete(key2);
               this.heldBytes -= body.length;
               if (body.length < total) {
                 this.delivered(lane, head.frame);
@@ -4516,6 +4653,7 @@ var newSessionRequestId = newId;
 var SessionPeer = class {
   constructor(options) {
     this.options = options;
+    this.canStartRequest = options.canStartRequest;
     const openBody = options.bodies ? options.wire.openBody?.bind(options.wire) : void 0;
     this.lanes = new SessionLanes({
       write: (lane, bytes) => options.wire.write(lane, bytes),
@@ -4532,9 +4670,9 @@ var SessionPeer = class {
       this.receivedAt = performance.now();
       this.lanes.receive(lane, bytes);
     });
-    options.wire.onBody?.((key3, bytes) => {
+    options.wire.onBody?.((key2, bytes) => {
       this.receivedAt = performance.now();
-      this.lanes.receiveBody(key3, bytes);
+      this.lanes.receiveBody(key2, bytes);
     });
     options.wire.onDrain?.(() => options.onDrain?.());
   }
@@ -4548,6 +4686,7 @@ var SessionPeer = class {
   cancelledInFlight = /* @__PURE__ */ new Set();
   lagFloor = null;
   peerClockLowerBound;
+  canStartRequest;
   get bufferedAmount() {
     return this.options.wire.bufferedAmount;
   }
@@ -4653,6 +4792,7 @@ var SessionPeer = class {
   respond(id, result) {
     if (this.cancelledInFlight.delete(id)) {
       this.inboundLane.delete(id);
+      this.options.onResultDropped?.(id);
       return;
     }
     const lane = this.inboundLane.get(id) ?? "normal";
@@ -4872,6 +5012,114 @@ var SessionError = class extends Error {
 var failure = (code, message) => ({ ok: false, error: { code, message } });
 var forbidden = (type) => new SessionError("FORBIDDEN", `this side of a one-way session does not send ${type}`);
 
+// packages/agent-net/src/session/returnTraffic.ts
+var WINDOW_MS = 3e4;
+var TOP_CHANNELS = 8;
+var MAX_ROUTES = 4;
+var MAX_REVERSIBLE_REPLIES = 4096;
+var DIRECT_PUSH_CHANNELS = /* @__PURE__ */ new Set([DL_VOICE_CALL_EVENT_CHANNEL, FILE_BROWSER_EVENT_CHANNEL, MAKER_EVENT_BATCH_CHANNEL]);
+function returnTrafficKind(payload) {
+  if (!payload.ok) return "failed";
+  if (payload.transfer?.notModified) return "notModified";
+  return payload.transfer?.delta ? "delta" : "full";
+}
+function channelLabel(channel2) {
+  if (!channel2) return "unknown";
+  return PUSH_FORWARD_ALLOWLIST.has(channel2) || DIRECT_PUSH_CHANNELS.has(channel2) ? channel2 : diagnosticChannel(channel2);
+}
+function add(into, from) {
+  for (const key2 of Object.keys(from)) into[key2] = (into[key2] ?? 0) + (from[key2] ?? 0);
+}
+var ReturnTrafficSummary = class {
+  constructor(emit) {
+    this.emit = emit;
+  }
+  routes = /* @__PURE__ */ new Map();
+  replies = /* @__PURE__ */ new Map();
+  droppedBeforeRecord;
+  timer;
+  startedAt = 0;
+  record(sample) {
+    const route = this.route(diagnosticRef(sample.dst), sample.path ?? "unknown");
+    route.maxWaitingBytes = Math.max(route.maxWaitingBytes, sample.waitingBytes);
+    route.maxBufferedBytes = Math.max(route.maxBufferedBytes, sample.bufferedBytes);
+    const channel2 = channelLabel(sample.channel);
+    let counts = route.channels.get(channel2);
+    if (!counts) route.channels.set(channel2, counts = { approxBytes: 0 });
+    counts.approxBytes += sample.approxBytes;
+    counts[sample.kind] = (counts[sample.kind] ?? 0) + 1;
+    if (sample.sizeTruncated) counts.undersized = (counts.undersized ?? 0) + 1;
+    if (sample.requestId !== void 0) {
+      const key2 = `${sample.dst}\0${sample.requestId}`;
+      this.remember(key2, counts, sample);
+      if (this.droppedBeforeRecord === key2) this.unsent(sample.dst, sample.requestId);
+      this.droppedBeforeRecord = void 0;
+    }
+    if (this.timer) return;
+    this.startedAt = performance.now();
+    this.timer = setTimeout(() => this.flush(), WINDOW_MS);
+    this.timer.unref?.();
+  }
+  unsent(dst, requestId) {
+    try {
+      const key2 = `${dst}\0${requestId}`;
+      const undo = this.replies.get(key2);
+      this.droppedBeforeRecord = undo ? void 0 : key2;
+      undo?.();
+      this.replies.delete(key2);
+    } catch {
+    }
+  }
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = void 0;
+    const elapsedMs = Math.round(performance.now() - this.startedAt);
+    const routes = [...this.routes.values()];
+    this.routes.clear();
+    this.replies.clear();
+    this.droppedBeforeRecord = void 0;
+    for (const { dst, path, maxWaitingBytes, maxBufferedBytes, channels } of routes) {
+      const ranked = [...channels].sort((a, b) => b[1].approxBytes - a[1].approxBytes);
+      const total = { approxBytes: 0 };
+      for (const [, counts] of ranked) add(total, counts);
+      const rest = ranked.slice(TOP_CHANNELS);
+      const omitted = { approxBytes: 0 };
+      for (const [, counts] of rest) add(omitted, counts);
+      try {
+        this.emit(`agent-net return traffic ${JSON.stringify({
+          dst,
+          path,
+          elapsedMs,
+          maxWaitingBytes,
+          maxBufferedBytes,
+          total,
+          channels: Object.fromEntries(ranked.slice(0, TOP_CHANNELS)),
+          ...rest.length ? { omitted: { channels: rest.length, ...omitted } } : {}
+        })}`);
+      } catch {
+      }
+    }
+  }
+  remember(key2, counts, { kind, approxBytes, sizeTruncated }) {
+    if (this.replies.size >= MAX_REVERSIBLE_REPLIES) this.replies.delete(this.replies.keys().next().value);
+    this.replies.set(key2, () => {
+      counts.approxBytes -= approxBytes;
+      counts[kind] -= 1;
+      if (sizeTruncated) counts.undersized -= 1;
+      counts.unsent = (counts.unsent ?? 0) + 1;
+    });
+  }
+  route(ref, path) {
+    const known = this.routes.get(`${ref}:${path}`);
+    if (known) return known;
+    const dst = this.routes.size < MAX_ROUTES ? ref : "other";
+    const key2 = `${dst}:${path}`;
+    let route = this.routes.get(key2);
+    if (!route) this.routes.set(key2, route = { dst, path, maxWaitingBytes: 0, maxBufferedBytes: 0, channels: /* @__PURE__ */ new Map() });
+    return route;
+  }
+};
+
 // packages/agent-net/src/session/peerLinks.ts
 var SESSION_INVOKE_REPLAY = Symbol("session invoke replay");
 var PEER_LINK_CONNECTION_METHODS = [
@@ -4879,6 +5127,7 @@ var PEER_LINK_CONNECTION_METHODS = [
   "restartConnection",
   "restartConnections",
   "suspendConnectionsForSystemSleep",
+  "endSystemSleepHold",
   "connectAllNow",
   "notifyNetworkChanged",
   "waitUntilOnline",
@@ -4977,6 +5226,11 @@ var transportFailure = {
 function expiredBeforeDelivery(outcome) {
   return !outcome.ok && outcome.error.code === "INVOKE_TIMEOUT" && outcome.error.message === EXPIRED_BEFORE_DELIVERY;
 }
+function linkNotOpenError(message, inFlight = false) {
+  const error = new DeviceLinkError("LINK_NOT_OPEN", message);
+  error.inFlight = inFlight;
+  return error;
+}
 function toDeviceLinkError(code, message) {
   return new DeviceLinkError(transportFailure[code] ?? code, message);
 }
@@ -4988,7 +5242,8 @@ function mergeCapabilities(current, additions) {
   for (const addition of additions) if (!result.includes(addition)) result.push(addition);
   return result;
 }
-function roughBytes(value, budget = { nodes: 2e4 }) {
+var roughBudget = () => ({ nodes: 2e4 });
+function roughBytes(value, budget = roughBudget()) {
   if (typeof value === "string") return value.length + 2;
   if (value === null || typeof value !== "object") return 8;
   if (--budget.nodes < 0) return 0;
@@ -4997,13 +5252,14 @@ function roughBytes(value, budget = { nodes: 2e4 }) {
     for (const item of value) total += roughBytes(item, budget) + 1;
     return total;
   }
-  for (const key3 in value) total += key3.length + 3 + roughBytes(value[key3], budget);
+  for (const key2 in value) total += key2.length + 3 + roughBytes(value[key2], budget);
   return total;
 }
 var AgentNetSessionLinks = class {
   constructor(options) {
     this.options = options;
     this.stallDiagnostics = new StallDiagnostics((message) => options.log.info(message));
+    this.returnTraffic = options.onReturnTraffic && new ReturnTrafficSummary((line) => options.onReturnTraffic?.(line));
     this.scheduler = new InvokeScheduler(
       (peer) => (this.live(peer)?.bufferedAmount ?? 0) > SEND_BACKLOG_LIMIT_BYTES / 4,
       (dst, reason, snapshot) => {
@@ -5033,6 +5289,7 @@ var AgentNetSessionLinks = class {
   remoteControlDisabled = /* @__PURE__ */ new Set();
   pushDeflateRejected = /* @__PURE__ */ new Set();
   stallDiagnostics;
+  returnTraffic;
   scheduler;
   listingReadCoalescer = new RemoteListingReadCoalescer(() => performance.now());
   retiredReadInvokes = new RetiredInvokeTracker();
@@ -5050,6 +5307,9 @@ var AgentNetSessionLinks = class {
   stopped = false;
   available(deviceId) {
     return !this.stopped && !!this.live(deviceId);
+  }
+  peerRttMs(deviceId) {
+    return this.options.rttMs?.(deviceId) ?? null;
   }
   sessionStreamId(deviceId) {
     const session = this.stopped ? null : this.live(deviceId);
@@ -5275,6 +5535,7 @@ var AgentNetSessionLinks = class {
       onPush: (channel2, payload) => this.receivePush(deviceId, channel2, payload),
       onClose: (reason) => this.receiveClose(deviceId, reason),
       onDrain: () => this.emitPeerSendProgress(deviceId),
+      onResultDropped: (id) => this.returnTraffic?.unsent(deviceId, id),
       onBroken: (code) => this.broken(deviceId, code)
     };
   }
@@ -5284,16 +5545,17 @@ var AgentNetSessionLinks = class {
     this.requireSession(dst);
     const peer = this.peer(dst);
     const offer = this.withLocalCapabilities(dst, payload);
-    const key3 = JSON.stringify(offer);
+    const key2 = JSON.stringify(offer);
     const timeout = timeoutMs ?? this.requestTimeout();
     const deadline = performance.now() + timeout;
     for (; ; ) {
       options?.preSend?.();
+      options?.beforeDispatch?.();
       const remaining = Math.round(deadline - performance.now());
       if (remaining <= 0) throw new DeviceLinkError("INVOKE_TIMEOUT", "no answer to session open");
       const session = this.requireSession(dst);
       const current = peer.opening;
-      if (peer.outbound === "opening" && current?.session === session && current.offer === key3) {
+      if (peer.outbound === "opening" && current?.session === session && current.offer === key2) {
         let timer;
         try {
           const accepted = await Promise.race([
@@ -5318,7 +5580,7 @@ var AgentNetSessionLinks = class {
       peer.refuseOpen?.(new DeviceLinkError("LINK_NOT_OPEN", "control handshake superseded"));
       const result = this.openOnSession(dst, peer, session, offer, remaining);
       void result.catch(() => void 0);
-      peer.opening = { session, offer: key3, timeout: remaining, result };
+      peer.opening = { session, offer: key2, timeout: remaining, result };
       try {
         return await result;
       } finally {
@@ -5414,7 +5676,7 @@ var AgentNetSessionLinks = class {
   }
   async invoke(dst, payload, timeoutMs, options) {
     if (this.remoteControlDisabled.has(dst)) throw new DeviceLinkError("REMOTE_DISABLED", "remote control is disabled by the target");
-    if (!this.live(dst)) throw new DeviceLinkError("LINK_NOT_OPEN", "no Agent-Net session with the target");
+    if (!this.live(dst)) throw linkNotOpenError("no Agent-Net session with the target");
     const queuedAt = performance.now();
     const priority = resolveInvokePriority(payload.channel, options?.background, payload.args);
     const effectiveTimeoutMs = timeoutMs ?? this.requestTimeout();
@@ -5456,6 +5718,11 @@ var AgentNetSessionLinks = class {
         }
         const playbackDemand = !scoped && options?.diagnosticSource === "mobile" && isMediaPlaybackRead(tagged) && (options.background === false || options.background === void 0 && options.playbackDemand?.());
         const backgroundLane = fileBlock && !playbackDemand || isRemoteAgentUploadChunk(tagged);
+        if (options?.requireConnected && this.live(dst)?.canStartRequest?.() === false) {
+          const error = new DeviceLinkError("NOT_CONNECTED", "session relay disconnected before dispatch");
+          error.inFlight = false;
+          throw error;
+        }
         const raw = await this.request(
           dst,
           outboundPayload,
@@ -5466,7 +5733,9 @@ var AgentNetSessionLinks = class {
           setUnderlyingControls,
           noteRequestWritten,
           isMediaPlaybackRead(tagged) ? !!playbackDemand : options?.background !== true,
-          admissionMs
+          admissionMs,
+          options?.singleHistoryRead,
+          options?.onResultProgress
         );
         admissionMs = 0;
         const result = transfer ? await transfer.decode(raw) : raw;
@@ -5481,8 +5750,8 @@ var AgentNetSessionLinks = class {
           return { retry: "full-timeout", error };
         }
       };
-      let outcome = await attempt(false, wireTimeoutMs);
-      if (outcome.retry) {
+      let outcome = await attempt(options?.singleHistoryRead === true, wireTimeoutMs);
+      if (outcome.retry && !options?.singleHistoryRead) {
         const remainingMs = effectiveSlotBudgetMs - Math.round(performance.now() - sentAt);
         if (outcome.retry === "full-timeout" || remainingMs >= 100) {
           checkBeforeRetry();
@@ -5601,10 +5870,21 @@ var AgentNetSessionLinks = class {
     const session = this.requireSession(dst);
     const transfer = this.options.transferCodec ? this.inboundTransfer.get(dst, requestId) : void 0;
     if (transfer) payload = encodeInvokeResultTransfer(transfer, payload, this.options.transferCodec, { src: dst, bases: this.deltaBases });
-    if (roughBytes(payload) > MAX_MESSAGE_BYTES) throw new DeviceLinkError("PAYLOAD_TOO_LARGE", "invoke result too large for an Agent-Net session message");
-    if (session.bufferedAmount > SEND_BACKLOG_LIMIT_BYTES) throw new DeviceLinkError("BACKPRESSURE", "Agent-Net session send backlog is full");
+    const budget = roughBudget();
+    const approxBytes = roughBytes(payload, budget);
+    if (approxBytes > MAX_MESSAGE_BYTES) throw new DeviceLinkError("PAYLOAD_TOO_LARGE", "invoke result too large for an Agent-Net session message");
+    const peer = this.peers.get(dst), channel2 = peer?.requests.get(requestId);
+    const waitingBytes = this.admitReturn(session, dst, channel2);
     session.respond(requestId, { ok: true, result: payload });
-    const peer = this.peers.get(dst);
+    this.countReturn(dst, () => ({
+      channel: channel2,
+      kind: returnTrafficKind(payload),
+      approxBytes,
+      sizeTruncated: budget.nodes < 0,
+      waitingBytes,
+      bufferedBytes: session.bufferedAmount,
+      requestId
+    }));
     peer?.requests.delete(requestId);
     if (peer) peer.sentAt = performance.now();
   }
@@ -5617,10 +5897,35 @@ var AgentNetSessionLinks = class {
     const peer = this.peers.get(dst);
     const codec = this.options.transferCodec;
     if (codec?.deflateRawBase64 && peer?.pushDictionary !== void 0) push = encodePushTransfer(push, codec, peer.pushDictionary);
-    if (roughBytes(push) > MAX_MESSAGE_BYTES) throw new DeviceLinkError("PAYLOAD_TOO_LARGE", "push too large for an Agent-Net session message");
-    if (session.bufferedAmount > SEND_BACKLOG_LIMIT_BYTES) throw new DeviceLinkError("BACKPRESSURE", "Agent-Net session send backlog is full");
+    const budget = roughBudget();
+    const approxBytes = roughBytes(push, budget);
+    if (approxBytes > MAX_MESSAGE_BYTES) throw new DeviceLinkError("PAYLOAD_TOO_LARGE", "push too large for an Agent-Net session message");
+    const waitingBytes = this.admitReturn(session, dst, channel2);
     session.push(channel2, push);
+    this.countReturn(dst, () => ({
+      channel: channel2,
+      kind: "push",
+      approxBytes,
+      sizeTruncated: budget.nodes < 0,
+      waitingBytes,
+      bufferedBytes: session.bufferedAmount
+    }));
     if (peer) peer.sentAt = performance.now();
+  }
+  admitReturn(session, dst, channel2) {
+    const waitingBytes = session.bufferedAmount;
+    if (waitingBytes > SEND_BACKLOG_LIMIT_BYTES) {
+      this.countReturn(dst, () => ({ channel: channel2, kind: "refused", approxBytes: 0, sizeTruncated: false, waitingBytes, bufferedBytes: waitingBytes }));
+      throw new DeviceLinkError("BACKPRESSURE", "Agent-Net session send backlog is full");
+    }
+    return waitingBytes;
+  }
+  countReturn(dst, sample) {
+    if (!this.returnTraffic || this.stopped) return;
+    try {
+      this.returnTraffic.record({ ...sample(), dst, path: this.options.path?.(dst) });
+    } catch {
+    }
   }
   onFrame(cb) {
     this.frameHandlers.add(cb);
@@ -5687,6 +5992,7 @@ var AgentNetSessionLinks = class {
   stop(options) {
     this.stopped = true;
     this.stallDiagnostics.flush();
+    this.returnTraffic?.flush();
     for (const waits of this.sessionWaits.values()) for (const wait of waits) wait.release();
     const stoppedError = new DeviceLinkError("NOT_CONNECTED", "Agent-Net sessions stopped");
     this.listingReadCoalescer.clear(stoppedError);
@@ -5739,8 +6045,8 @@ var AgentNetSessionLinks = class {
       return;
     }
     const peer = this.peer(src);
-    peer.requests.add(request.id);
-    if (peer.requests.size > MAX_TRACKED_REQUESTS) peer.requests.delete(peer.requests.values().next().value);
+    peer.requests.set(request.id, request.channel);
+    if (peer.requests.size > MAX_TRACKED_REQUESTS) peer.requests.delete(peer.requests.keys().next().value);
     peer.receivedAt = performance.now();
     const { agentNetResumeOnly: resumeOnly, ...extra } = request.extra ?? {};
     const payload = { ...extra, channel: request.channel, args: request.args };
@@ -5874,9 +6180,9 @@ var AgentNetSessionLinks = class {
     }
     emitOffline(effectiveGeneration, effectiveEpoch);
   }
-  async request(dst, payload, timeoutMs, checkBeforeResend, background, onDispatched, setUnderlyingControls, onWritten, foregroundRead = false, admissionMs = 0) {
+  async request(dst, payload, timeoutMs, checkBeforeResend, background, onDispatched, setUnderlyingControls, onWritten, foregroundRead = false, admissionMs = 0, singleHistoryRead = false, onResultProgress) {
     let session = this.live(dst);
-    if (!session) throw new DeviceLinkError("LINK_NOT_OPEN", "no Agent-Net session with the target");
+    if (!session) throw linkNotOpenError("no Agent-Net session with the target");
     const peer = this.peer(dst);
     const { channel: channel2, args, ...extra } = payload;
     const subscriptionChange = channel2 === DL_SUBSCRIBE_CHANNEL || channel2 === DL_UNSUBSCRIBE_CHANNEL;
@@ -5904,6 +6210,7 @@ var AgentNetSessionLinks = class {
     let sentPath = this.options.path?.(dst);
     this.maybeWatchDirectNullRtt(dst, peer, DIRECT_NULL_RTT_STALL_MS, sentPath);
     let attempts = 0;
+    let everSent = false;
     let cancelledByCaller = false;
     let outcome = { ok: false, error: { code: "NOT_SENT", message: "not sent" } };
     try {
@@ -5924,7 +6231,7 @@ var AgentNetSessionLinks = class {
             requestArgs = [{ ...subscription, topics: current }, ...requestArgs.slice(1)];
           }
         }
-        if (peer.outboundClosed && !unlinkedSessions) throw new DeviceLinkError("LINK_NOT_OPEN", "control link closed locally");
+        if (peer.outboundClosed && !unlinkedSessions) throw linkNotOpenError("control link closed locally", everSent);
         const fileRead = isFilePeerStreamRead(payload);
         const fileWatch = fileRead ? this.watchFileRead(dst, peer, activeSession, foregroundRead) : void 0;
         const finishRead = fileRead ? fileWatch?.finish : this.watchRead(dst, peer, activeSession, channel2);
@@ -5934,7 +6241,8 @@ var AgentNetSessionLinks = class {
             timeoutMs: Math.max(1, Math.round(deadline - performance.now())),
             background,
             unordered: idempotentRead,
-            ...fileWatch ? { onResultProgress: fileWatch.progress } : finishRead ? { onResultStarted: finishRead } : {},
+            ...!fileWatch && finishRead ? { onResultStarted: finishRead } : {},
+            ...fileWatch ? { onResultProgress: fileWatch.progress } : onResultProgress ? { onResultProgress } : {},
             ...lane ? { lane } : {},
             ...resumeOnlyReplay ? { extra: { ...extra, agentNetResumeOnly: true } } : Object.keys(extra).length ? { extra } : {}
           });
@@ -5955,14 +6263,17 @@ var AgentNetSessionLinks = class {
         } finally {
           finishRead?.();
         }
-        if (outcome.ok || outcome.error.code !== "NOT_SENT") onWritten?.();
+        if (outcome.ok || outcome.error.code !== "NOT_SENT") {
+          everSent = true;
+          onWritten?.();
+        }
         if (resumeOnlyReplay && outcome.ok) {
           const result = outcome.result;
           if (result?.ok === false && result.error?.code === "INVOKE_TIMEOUT") {
             outcome = { ok: false, error: { code: "INVOKE_TIMEOUT", message: result.error.message } };
           }
         }
-        if (outcome.ok || cancelledByCaller) break;
+        if (outcome.ok || cancelledByCaller || singleHistoryRead) break;
         if (expiredBeforeDelivery(outcome) && attempt === 0 && !isScopedPeer(dst) && isPeerResetRetryableReadChannel(channel2) && !this.stopped && !peer.outboundClosed && this.live(dst) === activeSession && peer.generation === generation && performance.now() - startedAt < effectiveTimeoutMs / 2) {
           this.options.log.debug(`agent-net session read expired before delivery, retrying dst=${shortDeviceRef(dst)} channel=${diagnosticChannel(channel2)}`);
           id = newSessionRequestId();
@@ -6037,8 +6348,8 @@ var AgentNetSessionLinks = class {
       if (code !== "NOT_SENT" && (code === "INVOKE_TIMEOUT" || lost) && !isScopedPeer(dst) && isPeerResetRetryableReadChannel(channel2)) {
         this.retiredReadInvokes.note(dst, id);
       }
-      const error = lost && idempotentRead ? new DeviceLinkError("PEER_RESET", `Agent-Net session lost: ${outcome.error.message}`) : toDeviceLinkError(code, outcome.error.message);
-      if (code !== "NOT_SENT") error.inFlight = true;
+      const error = lost && idempotentRead ? new DeviceLinkError("PEER_RESET", `Agent-Net session lost: ${outcome.error.message}`) : lost && isSharedTaskPeer(dst) ? new DeviceLinkError("NOT_CONNECTED", PEER_OFFLINE_UNCONFIRMED_MESSAGE) : toDeviceLinkError(code, outcome.error.message);
+      error.inFlight = everSent || code !== "NOT_SENT";
       if (expiredBeforeDelivery(outcome)) error.expiredBeforeDelivery = true;
       throw error;
     }
@@ -6392,7 +6703,7 @@ var AgentNetSessionLinks = class {
         pushDictionary: void 0,
         githubRead: false,
         pendingInvokes: 0,
-        requests: /* @__PURE__ */ new Set(),
+        requests: /* @__PURE__ */ new Map(),
         pendingSubscriptions: /* @__PURE__ */ new Map(),
         sentAt: null,
         receivedAt: null,
@@ -6409,6 +6720,459 @@ var AgentNetSessionLinks = class {
   }
 };
 
+// packages/agent-net/src/session/focusedHistoryRead.ts
+var SESSION_REPLACEMENT_GRACE_MS = 1500;
+var retryable = /* @__PURE__ */ new Set(["LINK_NOT_OPEN", "NOT_CONNECTED", "DEVICE_OFFLINE", "BACKPRESSURE", "INVOKE_TIMEOUT", "PEER_RESET"]);
+function readWithSessionRecovery({
+  dst,
+  payload,
+  options,
+  timeoutMs = 3e4,
+  links,
+  original,
+  current,
+  ackStalled,
+  originalLink,
+  connectionEpoch,
+  checkAfterMs,
+  silent,
+  claim,
+  releaseUnsent,
+  free,
+  sessionFirst
+}) {
+  const initial = links.sessionStreamId(dst);
+  const start = performance.now();
+  const deadline = start + timeoutMs;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let reported = false;
+    let written = false;
+    let writtenAt = start;
+    let writtenEpoch;
+    let replacedAt;
+    let attempted = false;
+    let pending;
+    let retryQueued = false;
+    let yieldedEpoch;
+    let originalFailure;
+    let timer;
+    let expiry;
+    let off;
+    const stopWatching = () => {
+      clearTimeout(timer);
+      off?.();
+      off = void 0;
+    };
+    const finish = (result, error) => {
+      if (done) return;
+      done = true;
+      stopWatching();
+      clearTimeout(expiry);
+      options?.cancelWhileQueued?.removeEventListener("abort", cancel);
+      if (pending && !pending.admitted) {
+        releaseUnsent();
+        pending.controller.abort();
+      }
+      if (result) resolve(result);
+      else reject(error);
+    };
+    const cancel = () => finish(void 0, options?.cancelWhileQueued?.reason);
+    const valid = () => !done && !options?.cancelWhileQueued?.aborted && current() && performance.now() < deadline;
+    const report = () => {
+      if (reported || done) return;
+      reported = true;
+      options?.onRequestWritten?.();
+    };
+    const available = () => {
+      const stream = links.sessionStreamId(dst);
+      return stream && silent.get(dst) !== stream && originalLink() && valid() ? stream : null;
+    };
+    const expire = () => {
+      if (pending?.admitted && links.sessionStreamId(dst) === pending.stream) silent.set(dst, pending.stream);
+      finish(originalFailure?.result, originalFailure?.error ?? new DeviceLinkError("INVOKE_TIMEOUT", "history read expired"));
+    };
+    const schedule = (delay) => {
+      clearTimeout(timer);
+      timer = delay < deadline - performance.now() ? setTimeout(check, Math.ceil(delay)) : void 0;
+    };
+    const trySession = () => {
+      if (done || attempted) return;
+      const stream = available();
+      if (!stream) return;
+      const changed = written && stream !== initial;
+      const reconnected = changed && connectionEpoch() !== writtenEpoch;
+      if (!retryQueued && !reconnected && !ackStalled(written && !initial)) {
+        if (!changed || !initial) return;
+        replacedAt ??= performance.now();
+        const delay = Math.max(SESSION_REPLACEMENT_GRACE_MS, checkAfterMs()) - (performance.now() - replacedAt);
+        if (delay > 0) {
+          schedule(delay);
+          return;
+        }
+      }
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) {
+        expire();
+        return;
+      }
+      if (!claim()) {
+        stopWatching();
+        return;
+      }
+      const epoch = connectionEpoch();
+      const job = { stream, controller: new AbortController(), admitted: false };
+      pending = job;
+      attempted = true;
+      clearTimeout(timer);
+      expiry ??= setTimeout(expire, remaining);
+      const guard = () => {
+        if (!valid() || pending !== job || !originalLink() || epoch !== connectionEpoch() || links.sessionStreamId(dst) !== stream) {
+          throw new DeviceLinkError("LINK_NOT_OPEN", "history recovery superseded");
+        }
+      };
+      const fail = (error) => {
+        if (done || pending !== job) return;
+        pending = void 0;
+        const unsent = !job.admitted && error instanceof DeviceLinkError && !error.inFlight;
+        if (unsent) releaseUnsent();
+        if (error instanceof DeviceLinkError && (error.code === "ACCESS_REVOKED" || error.code === "REMOTE_DISABLED")) {
+          finish(void 0, error);
+          return;
+        }
+        if (unsent && retryable.has(error.code) && !originalFailure && valid() && originalLink() && epoch === connectionEpoch() && links.sessionStreamId(dst) !== stream) {
+          attempted = false;
+          retryQueued = true;
+          trySession();
+          return;
+        }
+        stopWatching();
+        if (error instanceof DeviceLinkError && error.code === "INVOKE_TIMEOUT" && links.sessionStreamId(dst) === stream) {
+          silent.set(dst, stream);
+        }
+        if (originalFailure) finish(originalFailure.result, originalFailure.error);
+      };
+      const admitted = () => {
+        job.admitted = true;
+        stopWatching();
+      };
+      void links.invoke(dst, payload, remaining, {
+        ...options,
+        singleHistoryRead: true,
+        noResultCache: true,
+        cancelWhileQueued: job.controller.signal,
+        onRequestWritten: () => {
+          admitted();
+          report();
+        },
+        preSend: () => {
+          options?.preSend?.();
+          guard();
+        },
+        beforeDispatch: () => {
+          options?.beforeDispatch?.();
+          guard();
+          admitted();
+        }
+      }).then((result) => {
+        if (done || pending !== job) return;
+        admitted();
+        if (!valid() || epoch !== connectionEpoch() || links.sessionStreamId(dst) !== stream) {
+          fail(new DeviceLinkError("LINK_NOT_OPEN", "history response superseded"));
+        } else if (result.ok || !written && !retryable.has(result.error.code) || result.error.code === "ACCESS_REVOKED" || result.error.code === "REMOTE_DISABLED") {
+          finish(result);
+        } else fail(result.error);
+      }, fail);
+    };
+    const check = () => {
+      timer = void 0;
+      if (done || attempted || !available()) return;
+      const delay = checkAfterMs() - (performance.now() - writtenAt);
+      if (delay <= 0) trySession();
+      else schedule(delay);
+    };
+    const onProgress = () => {
+      if (pending && !pending.admitted && links.sessionStreamId(dst) !== pending.stream) {
+        pending.controller.abort(new DeviceLinkError("LINK_NOT_OPEN", "queued history session replaced"));
+        return;
+      }
+      trySession();
+      if (!attempted && !timer) check();
+    };
+    if (options?.cancelWhileQueued?.aborted) {
+      cancel();
+      return;
+    }
+    options?.cancelWhileQueued?.addEventListener("abort", cancel, { once: true });
+    off = links.onPeerSendProgress?.((peer) => {
+      if (peer === dst) onProgress();
+    });
+    if (initial) check();
+    void original({
+      ...options,
+      canRerouteBeforeWrite: () => {
+        if (written || attempted || !free() || !available()) return false;
+        yieldedEpoch = connectionEpoch();
+        stopWatching();
+        return true;
+      },
+      preSend: () => {
+        options?.preSend?.();
+        if (done) throw new DeviceLinkError("LINK_NOT_OPEN", "history read already completed");
+      },
+      onRequestWritten: () => {
+        if (written) return;
+        written = true;
+        writtenEpoch = connectionEpoch();
+        writtenAt = performance.now();
+        report();
+        if (!initial) onProgress();
+      }
+    }).then((result) => {
+      if (!result.ok && pending && retryable.has(result.error.code)) originalFailure = { result };
+      else finish(result);
+    }, (error) => {
+      if (done) return;
+      if (error instanceof DeviceLinkUnsentInvokeError && !written && !attempted) {
+        const remaining = Math.ceil(deadline - performance.now());
+        if (yieldedEpoch !== connectionEpoch()) {
+          finish(void 0, new DeviceLinkError("PEER_RESET", "history connection changed"));
+        } else if (remaining <= 0 || !valid() || !originalLink()) {
+          finish(void 0, error);
+        } else {
+          const stream = available();
+          finish(stream && free() ? sessionFirst(stream, remaining) : original({ ...options, canRerouteBeforeWrite: void 0 }, remaining));
+        }
+        return;
+      }
+      originalFailure = { error };
+      if (!pending || !(error instanceof DeviceLinkError) || !retryable.has(error.code)) finish(void 0, error);
+    });
+  });
+}
+function readWithLinkRecovery({
+  dst,
+  payload,
+  options,
+  timeoutMs = 3e4,
+  links,
+  original,
+  current,
+  checkAfterMs,
+  silent,
+  claim,
+  stream,
+  target,
+  recover,
+  releaseUnsent
+}) {
+  const start = performance.now();
+  const deadline = start + timeoutMs;
+  const generation = target.getPeerLinkGeneration(dst);
+  const carrier = () => target.connectionFor?.(dst) ?? target;
+  const connection = carrier();
+  const epoch = connection.getConnectionEpoch?.();
+  const sameConnection = () => carrier() === connection && connection.getConnectionEpoch?.() === epoch;
+  const ready = () => !links.ownsOutbound(dst) && target.isLinkReady(dst) && !target.needsLinkRecovery(dst);
+  return new Promise((resolve, reject) => {
+    let done = false, reported = false;
+    let linkState = "waiting";
+    let progress = 0;
+    let lastResultAt = start;
+    let failedAt = 0;
+    let sessionFailure;
+    let timer;
+    let offProgress;
+    let offRoute;
+    let offSession;
+    const stopWatching = () => {
+      clearTimeout(timer);
+      offProgress?.();
+      offRoute?.();
+      offSession?.();
+      offProgress = offRoute = offSession = void 0;
+    };
+    const finish = (result, error) => {
+      if (done) return;
+      done = true;
+      stopWatching();
+      if (linkState === "queued") releaseUnsent();
+      clearTimeout(expiry);
+      options?.cancelWhileQueued?.removeEventListener("abort", cancel);
+      if (result) resolve(result);
+      else reject(error);
+    };
+    const cancel = () => finish(void 0, options?.cancelWhileQueued?.reason);
+    const expiry = setTimeout(() => {
+      if (!sessionFailure && links.sessionStreamId(dst) === stream) silent.set(dst, stream);
+      finish(sessionFailure?.result, sessionFailure?.error ?? new DeviceLinkError("INVOKE_TIMEOUT", "history read expired"));
+    }, timeoutMs);
+    const live = () => !done && !options?.cancelWhileQueued?.aborted && current() && sameConnection();
+    const valid = () => live() && links.sessionStreamId(dst) === stream;
+    const superseded = () => new DeviceLinkError("LINK_NOT_OPEN", "history recovery superseded");
+    const check = () => {
+      if (!live() || performance.now() >= deadline) throw superseded();
+    };
+    const report = () => {
+      if (reported || done) return;
+      reported = true;
+      options?.onRequestWritten?.();
+    };
+    const guarded = (guard) => ({
+      ...options,
+      singleHistoryRead: true,
+      noResultCache: true,
+      onRequestWritten: report,
+      preSend: () => guard(options?.preSend),
+      beforeDispatch: () => guard(options?.beforeDispatch)
+    });
+    const tryLink = () => {
+      if (done) return;
+      if (!sameConnection()) {
+        finish(void 0, new DeviceLinkError("PEER_RESET", "history connection changed"));
+        return;
+      }
+      if (!live()) {
+        finish(void 0, superseded());
+        return;
+      }
+      if (linkState !== "waiting" && linkState !== "offline") return;
+      const active = links.sessionStreamId(dst);
+      const now = performance.now();
+      let delay = 0;
+      if (sessionFailure) {
+        const noBackup = linkState === "offline" || links.knowsOutbound?.(dst);
+        const waitForRoute = noBackup ? !active : active && active !== stream && !ready();
+        if (waitForRoute) delay = SESSION_REPLACEMENT_GRACE_MS - (now - failedAt);
+        if ((noBackup || waitForRoute) && delay <= 0) {
+          finish(sessionFailure.result, sessionFailure.error);
+          return;
+        }
+      } else if (active === stream) {
+        delay = checkAfterMs() - (now - lastResultAt);
+      }
+      if (delay > 0) {
+        if (!timer && delay < deadline - performance.now()) {
+          timer = setTimeout(() => {
+            timer = void 0;
+            tryLink();
+          }, Math.ceil(delay));
+        }
+        return;
+      }
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0 || !ready()) return;
+      clearTimeout(timer);
+      timer = void 0;
+      if (!claim()) {
+        linkState = "failed";
+        if (sessionFailure) finish(sessionFailure.result, sessionFailure.error);
+        return;
+      }
+      linkState = "queued";
+      const linkGeneration = target.getPeerLinkGeneration(dst);
+      const admission = progress;
+      const stable = () => target.getPeerLinkGeneration(dst) === linkGeneration && ready();
+      const fail = (error, result) => {
+        if (done) return;
+        const code = result && !result.ok ? result.error.code : error instanceof DeviceLinkError ? error.code : void 0;
+        if (linkState === "queued" && error instanceof DeviceLinkError && !error.inFlight) {
+          releaseUnsent();
+          if (sessionFailure && error.code === "DEVICE_OFFLINE" && !links.sessionStreamId(dst)) {
+            linkState = "offline";
+            tryLink();
+            return;
+          }
+          if (retryable.has(error.code) && live() && !stable()) {
+            linkState = "waiting";
+            if (sessionFailure && !ready() || admission !== progress && ready()) tryLink();
+            return;
+          }
+        }
+        linkState = "failed";
+        if (code === "ACCESS_REVOKED" || code === "REMOTE_DISABLED" || !live()) finish(result, error);
+        else if (sessionFailure) finish(sessionFailure.result, sessionFailure.error);
+      };
+      const linkOptions = guarded((before) => {
+        before?.();
+        check();
+        if (!stable()) throw superseded();
+      });
+      void original({ ...linkOptions, onRequestWritten: () => {
+        linkState = "written";
+        report();
+      } }, remaining).then((result) => {
+        if (done) return;
+        linkState = "written";
+        if (!result.ok) fail(result.error, result);
+        else if (!live()) finish(void 0, superseded());
+        else finish(result);
+      }, fail);
+    };
+    const failed = (error, result) => {
+      if (done) return;
+      const code = result && !result.ok ? result.error.code : error instanceof DeviceLinkError ? error.code : void 0;
+      if (code === "INVOKE_TIMEOUT" && links.sessionStreamId(dst) === stream) silent.set(dst, stream);
+      if (!code || !retryable.has(code) || !live() || linkState === "failed" || performance.now() >= deadline) {
+        finish(result, error);
+        return;
+      }
+      sessionFailure = { error, result };
+      failedAt = performance.now();
+      clearTimeout(timer);
+      timer = void 0;
+      tryLink();
+    };
+    if (options?.cancelWhileQueued?.aborted) {
+      cancel();
+      return;
+    }
+    options?.cancelWhileQueued?.addEventListener("abort", cancel, { once: true });
+    const onProgress = (peer) => {
+      if (peer !== dst) return;
+      progress++;
+      tryLink();
+    };
+    offProgress = target.onPeerSendProgress?.(onProgress);
+    offRoute = target.onPeerRouteStateChanged?.((change) => onProgress(change.deviceId));
+    offSession = links.onPeerSendProgress?.((peer) => {
+      if (sessionFailure) onProgress(peer);
+    });
+    const sessionGuard = (before) => {
+      try {
+        before?.();
+        check();
+      } catch (error) {
+        finish(void 0, error);
+        throw error;
+      }
+      if (links.sessionStreamId(dst) !== stream || generation !== target.getPeerLinkGeneration(dst)) {
+        const error = superseded();
+        if (linkState !== "queued" && linkState !== "written") finish(void 0, error);
+        throw error;
+      }
+    };
+    void links.invoke(dst, payload, timeoutMs, {
+      ...guarded(sessionGuard),
+      onResultProgress: () => {
+        lastResultAt = performance.now();
+      }
+    }).then((result) => {
+      if (!result.ok) failed(result.error, result);
+      else if (!valid()) failed(superseded());
+      else finish(result);
+    }, failed);
+    tryLink();
+    if (recover && !done && target.needsLinkRecovery(dst)) {
+      void recover(dst, check).then(tryLink, (error) => {
+        if (error instanceof DeviceLinkError && (error.code === "ACCESS_REVOKED" || error.code === "REMOTE_DISABLED")) {
+          finish(void 0, error);
+        }
+      });
+    }
+  });
+}
+
 // packages/agent-net/src/session/sessionRouting.ts
 function delegate(connection, names) {
   const methods = {};
@@ -6417,6 +7181,8 @@ function delegate(connection, names) {
   return methods;
 }
 var OWNED_BY_CONNECTION = [...PEER_LINK_CONNECTION_METHODS, ...PEER_LINK_DEVICE_LINK_TRANSPORT_METHODS];
+var MOBILE_OPEN_ACCEPT_MIN_MS = 250;
+var MOBILE_OPEN_ACCEPT_MAX_MS = 500;
 var VIEW_PACKAGE_LOCAL_ONLY = "MCP_APP_PACKAGE_ASSETS_LOCAL_ONLY";
 function sessionInvokePayload(payload) {
   const operation = payload.args?.[1];
@@ -6463,7 +7229,11 @@ function routeSessionPeers(target, links, log, routeOptions) {
   const targetOutboundPeers = /* @__PURE__ */ new Map();
   const targetCloseDecisions = /* @__PURE__ */ new WeakMap();
   const targetReturnStalled = /* @__PURE__ */ new Map();
+  const silentHistoryStreams = /* @__PURE__ */ new Map();
   const pruneStalledPeers = () => {
+    for (const [peer, stream] of silentHistoryStreams) {
+      if (links.sessionStreamId(peer) !== stream) silentHistoryStreams.delete(peer);
+    }
     for (const [peer, entry] of targetReturnStalled) {
       if (links.sessionStreamId(peer) !== entry.session || target.getPeerLinkGeneration(peer) !== entry.generation) {
         targetReturnStalled.delete(peer);
@@ -6493,6 +7263,16 @@ function routeSessionPeers(target, links, log, routeOptions) {
   const invokeThroughSession = async (dst, payload, timeoutMs, options) => {
     const request = sessionInvokePayload(payload);
     return request ? links.invoke(dst, request, timeoutMs, options) : { ok: false, error: { code: "IPC_ERROR", message: VIEW_PACKAGE_LOCAL_ONLY } };
+  };
+  const focusedHistoryAllowed = (dst, id) => !isScopedPeer(dst) && routeOptions?.isFocusedHistory?.(dst, id) === true && routeOptions.canRecoverPendingOpen?.(dst) === true && !routeOptions.isHandoffBlocked?.(dst) && !target.isOutboundExplicitlyClosed(dst) && !links.isOutboundExplicitlyClosed(dst);
+  const supplemented = /* @__PURE__ */ new WeakSet();
+  const sessionReads = /* @__PURE__ */ new WeakSet();
+  const ackWindow = (dst) => Math.max(1e3, 4 * (links.peerRttMs?.(dst) ?? target.getRelayRttMs?.() ?? 0));
+  const historyAckStalled = (dst, checkSingleWrite = false) => target.getReliableSendQueueDepth(dst) >= (checkSingleWrite ? 1 : 2) && target.hasPendingRequestsTo(dst) && (target.getReliableAckWaitMs?.(dst) ?? 0) >= ackWindow(dst);
+  const canReadFocusedHistory = (dst, id) => {
+    const stream = links.sessionStreamId(dst);
+    const focus = routeOptions?.historyFocusToken?.();
+    return !!stream && !(focus && (supplemented.has(focus) || sessionReads.has(focus))) && silentHistoryStreams.get(dst) !== stream && focusedHistoryAllowed(dst, id) && (target.needsLinkRecovery(dst) || !target.isLinkReady(dst) || historyAckStalled(dst));
   };
   const invoke = async (dst, payload, timeoutMs, options) => {
     if (options?.cancelBeforeWrite) {
@@ -6539,12 +7319,12 @@ function routeSessionPeers(target, links, log, routeOptions) {
       const bootstrap = desktop?.op === "capabilities" || desktop?.op === "screens" || desktop?.op === "start" || desktop?.op === "permissions" && desktop.action === "check" || desktop?.op === "credential" && (desktop.kind === "open" || desktop.kind === "exchange" || desktop.kind === "prepare" || desktop.kind === "status");
       const eligible = read || bootstrap || payload.channel === REMOTE_RESOURCE_MANIFEST_CHANNEL || payload.channel === REMOTE_RESOURCE_LIST_CHANNEL || payload.channel === REMOTE_RESOURCE_GET_CHANNEL;
       pruneStalledPeers();
-      const invokeOnTarget = async (callOptions) => {
+      const invokeOnTarget = async (callOptions, budgetMs = timeoutMs) => {
         const targetWasReady = target.isLinkReady(dst);
         const targetGeneration = targetWasReady && session ? target.getPeerLinkGeneration(dst) : 0;
         const invokeStartedAt = performance.now();
         try {
-          const result = await target.invoke(dst, payload, timeoutMs, callOptions);
+          const result = await target.invoke(dst, payload, budgetMs, callOptions);
           const activeStalled = targetReturnStalled.get(dst);
           if (activeStalled && invokeStartedAt >= activeStalled.since) {
             targetReturnStalled.delete(dst);
@@ -6562,6 +7342,62 @@ function routeSessionPeers(target, links, log, routeOptions) {
           tryRetireSupersededTarget(dst);
         }
       };
+      const historyId = routeOptions?.isFocusedHistory && !options?.cancelWait && isLatestHistoryRead(payload) && !options?.background && !options?.preSendAsync && !isScopedPeer(dst) && typeof payload.args?.[0] === "string" ? payload.args[0] : void 0;
+      const focus = historyId && routeOptions?.historyFocusToken?.();
+      const focusedHistory = () => !!historyId && focus === routeOptions?.historyFocusToken?.() && focusedHistoryAllowed(dst, historyId);
+      const free = () => !focus || !supplemented.has(focus) && !sessionReads.has(focus);
+      if (focusedHistory() && free()) {
+        const claim = () => {
+          if (!focus) return true;
+          if (supplemented.has(focus)) return false;
+          supplemented.add(focus);
+          return true;
+        };
+        const params = {
+          dst,
+          payload,
+          options,
+          timeoutMs,
+          links,
+          original: invokeOnTarget,
+          silent: silentHistoryStreams,
+          checkAfterMs: () => ackWindow(dst),
+          claim,
+          current: focusedHistory,
+          releaseUnsent: () => {
+            if (focus) supplemented.delete(focus);
+          }
+        };
+        const sessionFirst = async (stream, budgetMs) => {
+          if (focus) sessionReads.add(focus);
+          try {
+            return await readWithLinkRecovery({
+              ...params,
+              stream,
+              target,
+              timeoutMs: budgetMs,
+              recover: routeOptions?.recoverHistoryLink
+            });
+          } finally {
+            if (focus) sessionReads.delete(focus);
+          }
+        };
+        const recovering = target.needsLinkRecovery(dst) || !target.isLinkReady(dst);
+        if (session && silentHistoryStreams.get(dst) !== session && (recovering || targetReturnStalled.has(dst) || historyAckStalled(dst))) {
+          return sessionFirst(session, timeoutMs);
+        }
+        if (target.isLinkReady(dst)) {
+          const originalGeneration = target.getPeerLinkGeneration(dst);
+          return readWithSessionRecovery({
+            ...params,
+            free,
+            sessionFirst,
+            originalLink: () => target.getPeerLinkGeneration(dst) === originalGeneration,
+            connectionEpoch: () => target.getConnectionEpoch?.(),
+            ackStalled: (single) => historyAckStalled(dst, single)
+          });
+        }
+      }
       if (!session || !pinned && (!eligible || !target.isLinkReady(dst))) return invokeOnTarget(options);
       const control = useSession ? links : target;
       const generation = control.getPeerLinkGeneration(dst);
@@ -6614,6 +7450,7 @@ function routeSessionPeers(target, links, log, routeOptions) {
         }
       }
       options?.preSend?.();
+      options?.beforeDispatch?.();
       const useSession = outboundBySession(dst);
       pruneStalledPeers();
       if (useSession || links.involves(dst)) log?.debug(`agent-net session route openLink peer=${dst.slice(0, 24)} session=${useSession} owned=${links.ownsOutbound(dst)} available=${links.available(dst)} deviceLinkReady=${target.isLinkReady(dst)} deviceLinkRecovery=${target.needsLinkRecovery(dst)} deviceLinkQueue=${target.getReliableSendQueueDepth(dst)}`);
@@ -6656,11 +7493,36 @@ function routeSessionPeers(target, links, log, routeOptions) {
         const accepted = await target.openLink(dst, payload, timeoutMs, watch ? {
           ...options,
           watchRecovery: (resume) => {
+            const deadline = performance.now() + (timeoutMs ?? Infinity);
+            let timer;
+            let waited = false;
             const check = (peer) => {
-              if (peer !== dst || targetOutboundPeers.get(dst) !== outbound || !links.available(dst) || links.ownsOutbound(dst) || target.connectionFor(dst) !== target || target.isLinkReady(dst) || target.isOutboundExplicitlyClosed(dst) || !canHandoffOpenLink(dst) || routeOptions?.canRecoverPendingOpen?.(dst) === false) return;
+              if (peer !== dst || timer !== void 0 || targetOutboundPeers.get(dst) !== outbound || !links.available(dst) || links.ownsOutbound(dst) || target.connectionFor(dst) !== target || target.isLinkReady(dst) || target.isOutboundExplicitlyClosed(dst) || !canHandoffOpenLink(dst) || routeOptions?.canRecoverPendingOpen?.(dst) === false) return;
+              if (!waited && routeOptions?.canRecoverPendingOpen) {
+                const rtt = links.peerRttMs?.(dst) ?? 0;
+                const grace = Math.min(
+                  Math.max(MOBILE_OPEN_ACCEPT_MIN_MS, 4 * rtt),
+                  MOBILE_OPEN_ACCEPT_MAX_MS,
+                  Math.floor((deadline - performance.now()) / 4)
+                );
+                if (grace > 0) {
+                  waited = true;
+                  timer = setTimeout(() => {
+                    timer = void 0;
+                    check(dst);
+                  }, grace);
+                  return;
+                }
+              }
               resume((remainingMs) => openOnSession(true, remainingMs));
             };
-            return both(() => links.onPeerSendProgress(check), () => target.onPeerSendProgress(check));
+            const off = both(() => links.onPeerSendProgress(check), () => target.onPeerSendProgress(check));
+            const offForeground = routeOptions?.onForeground?.(() => check(dst));
+            return () => {
+              clearTimeout(timer);
+              off();
+              offForeground?.();
+            };
           }
         } : options);
         outbound.accepted = target.isLinkReady(dst) || target.needsLinkRecovery(dst);
@@ -6676,6 +7538,7 @@ function routeSessionPeers(target, links, log, routeOptions) {
       if (direction !== "inbound") {
         targetOutboundPeers.delete(dst);
         targetReturnStalled.delete(dst);
+        silentHistoryStreams.delete(dst);
         pendingRetire.delete(dst);
       }
       const session = direction === "inbound" ? links.ownsInbound(dst) : links.ownsOutbound(dst) || links.needsLinkRecovery(dst);
@@ -6772,6 +7635,7 @@ function routeSessionPeers(target, links, log, routeOptions) {
     noteRemoteControlDisabled: (deviceId) => {
       targetOutboundPeers.delete(deviceId);
       targetReturnStalled.delete(deviceId);
+      silentHistoryStreams.delete(deviceId);
       links.noteRemoteControlDisabled(deviceId);
       target.noteRemoteControlDisabled(deviceId);
     },
@@ -6792,6 +7656,7 @@ function routeSessionPeers(target, links, log, routeOptions) {
       desktopLeases.clear();
       targetOutboundPeers.clear();
       targetReturnStalled.clear();
+      silentHistoryStreams.clear();
       links.stop(options);
       return target.stop(options);
     }
@@ -6808,12 +7673,17 @@ function routeSessionPeers(target, links, log, routeOptions) {
   const own = (connection) => connection === target ? router : connection;
   const router = {
     ...delegate(target, OWNED_BY_CONNECTION),
+    hasOfflineDirectPath: (dst) => target.connectionFor(dst).hasOfflineDirectPath(dst),
+    onPeerPathChanged: (cb) => target.onPeerPathChanged((change) => {
+      cb(targetIsSuperseded(change.deviceId) ? { ...change, superseded: true } : change);
+    }),
     onPeerTransportReset: (cb) => target.onPeerTransportReset((change) => {
       if (targetIsSuperseded(change.deviceId)) return;
       cb(change);
     }),
     ...perPeer,
     ...merged,
+    canReadFocusedHistory,
     connectionFor: (dst) => {
       const connection = target.connectionFor(dst);
       if (connection === target) return router;
@@ -6829,6 +7699,9 @@ function routeSessionPeers(target, links, log, routeOptions) {
     if (!view) {
       view = {
         ...delegate(connection, OWNED_BY_CONNECTION),
+        onPeerPathChanged: (cb) => connection.onPeerPathChanged((change) => {
+          cb(targetIsSuperseded(change.deviceId) ? { ...change, superseded: true } : change);
+        }),
         onPeerTransportReset: (cb) => connection.onPeerTransportReset((change) => {
           if (targetIsSuperseded(change.deviceId)) return;
           cb(change);
@@ -7028,11 +7901,11 @@ var AgentNetClockOffsetStore = class {
     return this.offsets.size;
   }
   offsetMs(base) {
-    const key3 = normalizeAgentNetClockOffsetKey(base);
-    const existing = this.offsets.get(key3);
+    const key2 = normalizeAgentNetClockOffsetKey(base);
+    const existing = this.offsets.get(key2);
     if (existing === void 0) return 0;
-    this.offsets.delete(key3);
-    this.offsets.set(key3, existing);
+    this.offsets.delete(key2);
+    this.offsets.set(key2, existing);
     return existing;
   }
   proofNow(base, now = this.now()) {
@@ -7043,13 +7916,13 @@ var AgentNetClockOffsetStore = class {
   }
   seed(base, offsetMs) {
     if (!Number.isFinite(offsetMs)) return;
-    const key3 = normalizeAgentNetClockOffsetKey(base);
+    const key2 = normalizeAgentNetClockOffsetKey(base);
     const normalized = Math.trunc(offsetMs);
     if (normalized === 0) {
-      this.offsets.delete(key3);
+      this.offsets.delete(key2);
       return;
     }
-    this.write(key3, normalized);
+    this.write(key2, normalized);
   }
   syncFromDateHeader(base, rawDate, signedOffsetMs, now = this.now()) {
     const current = this.offsetMs(base);
@@ -7069,25 +7942,25 @@ var AgentNetClockOffsetStore = class {
     } else {
       nextOffset = Math.abs(delta - current) > AGENT_NET_CLOCK_OFFSET_CLEAR_MS ? 0 : current;
     }
-    const key3 = normalizeAgentNetClockOffsetKey(base);
+    const key2 = normalizeAgentNetClockOffsetKey(base);
     if (nextOffset === 0) {
-      this.offsets.delete(key3);
+      this.offsets.delete(key2);
     } else {
-      this.write(key3, nextOffset);
+      this.write(key2, nextOffset);
     }
     return Math.abs(nextOffset - baseline) > AGENT_NET_CLOCK_OFFSET_CLEAR_MS;
   }
   clear() {
     this.offsets.clear();
   }
-  write(key3, offsetMs) {
-    if (this.offsets.has(key3)) {
-      this.offsets.delete(key3);
+  write(key2, offsetMs) {
+    if (this.offsets.has(key2)) {
+      this.offsets.delete(key2);
     } else if (this.offsets.size >= MAX_CLOCK_OFFSET_ENTRIES) {
       const oldest = this.offsets.keys().next().value;
       if (oldest !== void 0) this.offsets.delete(oldest);
     }
-    this.offsets.set(key3, offsetMs);
+    this.offsets.set(key2, offsetMs);
   }
 };
 var sharedAgentNetClockOffsets = new AgentNetClockOffsetStore();
@@ -7104,6 +7977,8 @@ var PRIVATE_MEMBERSHIP_EXPIRES_AT = Number.MAX_SAFE_INTEGER;
 var MAX_GRANT_LIFETIME_MS = 30 * 60 * 1e3;
 var ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 var KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+var INSTANCE_HEADER = "x-agent-net-instance";
+var RECONNECT_NOTICE = "reconnect";
 function delegationPrincipalMatches(a, b) {
   return a.id === b.id && a.kind === b.kind && a.networkId === b.networkId && a.resourceId === b.resourceId && a.hostDeviceId === b.hostDeviceId && a.guestDeviceId === b.guestDeviceId && a.guestSigningKey === b.guestSigningKey && a.guestTransportKey === b.guestTransportKey && a.issuerCertificate.signingKey === b.issuerCertificate.signingKey && a.issuerCertificate.transportKey === b.issuerCertificate.transportKey && a.scope?.memberId === b.scope?.memberId && a.scope?.guestSubject === b.scope?.guestSubject && a.scope?.memberVersion === b.scope?.memberVersion;
 }
@@ -7120,8 +7995,8 @@ function delegationRequestPolicyValid(value, host, now = Date.now()) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value;
   const id = (v) => typeof v === "string" && ID_PATTERN.test(v);
-  const key3 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
-  return Object.keys(r).length === 11 && id(r.id) && (r.kind === "shared-task" || r.kind === "provider-share") && r.hostDeviceId === host.deviceId && r.networkId === host.networkId && id(r.resourceId) && id(r.guestDeviceId) && key3(r.guestSigningKey) && key3(r.guestTransportKey) && delegationScopeValid(r.scope) && Number.isSafeInteger(r.requestedAt) && r.requestedAt >= 0 && r.requestedAt <= now + 3e4 && Number.isSafeInteger(r.expiresAt) && r.expiresAt > now && r.expiresAt > r.requestedAt && r.expiresAt - r.requestedAt <= MAX_GRANT_LIFETIME_MS;
+  const key2 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
+  return Object.keys(r).length === 11 && id(r.id) && (r.kind === "shared-task" || r.kind === "provider-share" || r.kind === "device-share") && r.hostDeviceId === host.deviceId && r.networkId === host.networkId && id(r.resourceId) && id(r.guestDeviceId) && key2(r.guestSigningKey) && key2(r.guestTransportKey) && delegationScopeValid(r.scope) && Number.isSafeInteger(r.requestedAt) && r.requestedAt >= 0 && r.requestedAt <= now + 3e4 && Number.isSafeInteger(r.expiresAt) && r.expiresAt > now && r.expiresAt > r.requestedAt && r.expiresAt - r.requestedAt <= MAX_GRANT_LIFETIME_MS;
 }
 function delegationScopeValid(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -7166,9 +8041,9 @@ function certificatePolicyValid(value, now = Date.now()) {
   if (!value || typeof value !== "object") return false;
   const c = value;
   const id = (v) => typeof v === "string" && ID_PATTERN.test(v);
-  const key3 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
+  const key2 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
   const time = (v) => Number.isSafeInteger(v) && Number(v) >= 0;
-  return Object.keys(c).length === 11 && c.v === 2 && id(c.networkId) && id(c.subject) && id(c.deviceId) && id(c.serial) && key3(c.signingKey) && key3(c.transportKey) && ["owner", "member"].includes(c.role) && time(c.issuedAt) && time(c.expiresAt) && c.issuedAt <= now + 3e4 && c.expiresAt > now && c.expiresAt > c.issuedAt && (c.networkId.startsWith("private:") || c.expiresAt - c.issuedAt <= CERT_LIFETIME_MS) && typeof c.signature === "string";
+  return Object.keys(c).length === 11 && c.v === 2 && id(c.networkId) && id(c.subject) && id(c.deviceId) && id(c.serial) && key2(c.signingKey) && key2(c.transportKey) && ["owner", "member"].includes(c.role) && time(c.issuedAt) && time(c.expiresAt) && c.issuedAt <= now + 3e4 && c.expiresAt > now && c.expiresAt > c.issuedAt && (c.networkId.startsWith("private:") || c.expiresAt - c.issuedAt <= CERT_LIFETIME_MS) && typeof c.signature === "string";
 }
 function delegationPayload(d) {
   return JSON.stringify([
@@ -7192,6 +8067,22 @@ function delegationPayload(d) {
 function sharingIdentityPayload(networkId, rootPublicKey, deviceId, signingKey) {
   return JSON.stringify(["cindy-agent-net/sharing-identity/2", networkId, rootPublicKey, deviceId, signingKey]);
 }
+var SHARING_ACCOUNT_SCHEME = "AgentNetAccount";
+var PROVIDER_SHARE_MEMBERSHIPS_FEATURE = "provider-share-memberships-v1";
+var MAX_PROVIDER_SHARE_MEMBERSHIPS = 512;
+function sharingAccountPayload(deviceId, signingKey) {
+  return JSON.stringify(["cindy-agent-net/sharing-account/1", deviceId, signingKey]);
+}
+function providerShareMembershipsValid(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const memberships = value.memberships;
+  const valid = (item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const m = item;
+    return typeof m.shareId === "string" && ID_PATTERN.test(m.shareId) && typeof m.networkId === "string" && ID_PATTERN.test(m.networkId) && typeof m.rootPublicKey === "string" && KEY_PATTERN.test(m.rootPublicKey) && /[AEIMQUYcgkosw048]$/.test(m.rootPublicKey);
+  };
+  return Array.isArray(memberships) && memberships.length <= MAX_PROVIDER_SHARE_MEMBERSHIPS && memberships.every(valid) && new Set(memberships.map((m) => m.shareId)).size === memberships.length;
+}
 function guestRequestPath(path, networkId, delegationId) {
   return JSON.stringify(["cindy-agent-net/guest-request/2", path, networkId, delegationId]);
 }
@@ -7199,8 +8090,8 @@ function delegationPolicyValid(value, now = Date.now()) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const d = value;
   const id = (v) => typeof v === "string" && ID_PATTERN.test(v);
-  const key3 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
-  return d.v === 2 && id(d.id) && (d.kind === "provider-share" || d.kind === "shared-task") && id(d.resourceId) && id(d.guestDeviceId) && key3(d.guestSigningKey) && key3(d.guestTransportKey) && (d.scope === void 0 || delegationScopeValid(d.scope)) && (d.executors === void 0 || d.kind === "provider-share" && !!d.scope && Array.isArray(d.executors) && d.executors.length <= 32 && new Set(d.executors.map((e) => e?.certificate?.deviceId)).size === d.executors.length && d.executors.every((e) => e && id(e.generation) && certificatePolicyValid(e.certificate, d.issuedAt) && e.certificate.networkId === d.networkId && e.certificate.subject === d.issuerCertificate?.subject && e.certificate.deviceId !== d.hostDeviceId && Number.isSafeInteger(e.expiresAt) && e.expiresAt > d.issuedAt && e.expiresAt <= d.expiresAt && e.expiresAt <= e.certificate.expiresAt)) && Number.isSafeInteger(d.issuedAt) && d.issuedAt >= 0 && Number.isSafeInteger(d.expiresAt) && d.issuedAt <= now + 3e4 && d.expiresAt > now && d.expiresAt > d.issuedAt && d.expiresAt - d.issuedAt <= MAX_GRANT_LIFETIME_MS && certificatePolicyValid(d.issuerCertificate, now) && d.issuerCertificate.networkId === d.networkId && d.issuerCertificate.deviceId === d.hostDeviceId && typeof d.signature === "string";
+  const key2 = (v) => typeof v === "string" && KEY_PATTERN.test(v) && /[AEIMQUYcgkosw048]$/.test(v);
+  return d.v === 2 && id(d.id) && (d.kind === "provider-share" || d.kind === "shared-task" || d.kind === "device-share" && !!d.scope) && id(d.resourceId) && id(d.guestDeviceId) && key2(d.guestSigningKey) && key2(d.guestTransportKey) && (d.scope === void 0 || delegationScopeValid(d.scope)) && (d.executors === void 0 || d.kind === "provider-share" && !!d.scope && Array.isArray(d.executors) && d.executors.length <= 32 && new Set(d.executors.map((e) => e?.certificate?.deviceId)).size === d.executors.length && d.executors.every((e) => e && id(e.generation) && certificatePolicyValid(e.certificate, d.issuedAt) && e.certificate.networkId === d.networkId && e.certificate.subject === d.issuerCertificate?.subject && e.certificate.deviceId !== d.hostDeviceId && Number.isSafeInteger(e.expiresAt) && e.expiresAt > d.issuedAt && e.expiresAt <= d.expiresAt && e.expiresAt <= e.certificate.expiresAt)) && Number.isSafeInteger(d.issuedAt) && d.issuedAt >= 0 && Number.isSafeInteger(d.expiresAt) && d.issuedAt <= now + 3e4 && d.expiresAt > now && d.expiresAt > d.issuedAt && d.expiresAt - d.issuedAt <= MAX_GRANT_LIFETIME_MS && certificatePolicyValid(d.issuerCertificate, now) && d.issuerCertificate.networkId === d.networkId && d.issuerCertificate.deviceId === d.hostDeviceId && typeof d.signature === "string";
 }
 function requestPayload(method, path, bodyHash, p) {
   return JSON.stringify(["cindy-agent-net/request/2", method.toUpperCase(), path, bodyHash, p.at, p.nonce]);
@@ -7332,17 +8223,21 @@ var AgentNetSharingError = class extends Error {
     this.retryAt = retryAt;
   }
 };
-async function readBoundedSharingText(response, afterChunk = () => {
+async function readBoundedSharingText(response, kind, afterChunk = () => {
 }) {
   const length = response.headers.get("content-length");
   if (length && /^\d+$/.test(length) && Number(length) > MAX_CONTROL_BYTES) throw new Error("SHARING_RESPONSE_TOO_LARGE");
+  const readFailed = (cause) => {
+    if (kind === "directory" && response.status === 200) throw new Error("INVALID_SHARING_RESPONSE", { cause });
+    throw cause;
+  };
   let text;
   if (response.body?.getReader) {
     const reader = response.body.getReader(), parts = [];
     let size = 0;
     try {
       for (; ; ) {
-        const next = await reader.read();
+        const next = await reader.read().catch(readFailed);
         afterChunk();
         if (next.done) break;
         size += next.value.length;
@@ -7356,9 +8251,29 @@ async function readBoundedSharingText(response, afterChunk = () => {
     } finally {
       reader.releaseLock();
     }
-  } else text = await response.text();
+  } else text = await response.text().catch(readFailed);
   if (utf8(text).length > MAX_CONTROL_BYTES) throw new Error("SHARING_RESPONSE_TOO_LARGE");
   return text;
+}
+function withResponseContext(error, response) {
+  if (!(error instanceof Error) || response.ok) return error;
+  const responseRetryAt = response.status >= 500 ? sharingRetryDeadline(response.headers) : void 0;
+  return Object.assign(error, { responseStatus: response.status, ...responseRetryAt !== void 0 ? { responseRetryAt } : {} });
+}
+async function readSharingJson(response, kind, afterChunk) {
+  let text;
+  try {
+    text = await readBoundedSharingText(response, kind, afterChunk);
+  } catch (error) {
+    if (kind === "directory" && (response.status === 401 || response.status === 403)) return void 0;
+    throw withResponseContext(error, response);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (response.ok || kind === "request" && response.status !== 429) throw withResponseContext(new Error("INVALID_SHARING_RESPONSE"), response);
+    return void 0;
+  }
 }
 function sharingCardLifetimeMs(card) {
   const parts = card.split(".");
@@ -7424,7 +8339,7 @@ var AgentNetSharingClient = class {
   }
   async requestWithClockRetry(resource, options, retriedClockSkew, deadlineAt) {
     this.current(options.isCurrent);
-    const resourcePath = /^\/api\/device-link\/(shared-tasks|provider-shares)(\/|$)/.test(resource) ? resource.replace("/api/device-link/", "/api/agent-net/sharing/") : /^\/api\/agent-net\/sharing\/transport(?:\/status)?$/.test(resource) ? resource : "";
+    const resourcePath = /^\/api\/device-link\/(shared-tasks|provider-shares|device-shares)(\/|$)/.test(resource) ? resource.replace("/api/device-link/", "/api/agent-net/sharing/") : /^\/api\/agent-net\/sharing\/transport(?:\/status)?$/.test(resource) ? resource : "";
     const path = this.options.privateSharing ? resourcePath.replace("/api/agent-net/sharing/", "/api/agent-net/private-sharing/") : resourcePath;
     if (!path || path.includes("?") || path.includes("#") || new URL(this.base + path).pathname !== path || !["GET", "POST"].includes(options.method)) throw new Error("INVALID_AGENT_NET_SHARING_RESOURCE");
     const body = options.body === void 0 ? "" : JSON.stringify(options.body);
@@ -7485,28 +8400,24 @@ var AgentNetSharingClient = class {
       });
       if (!options.observeResponse) this.current(options.isCurrent);
       const clockAdjusted = response.redirected ? this.clockOffsets.hasDiverged(this.base, signedOffset) : this.clockOffsets.syncFromDateHeader(this.base, extractDateHeader(response.headers), signedOffset);
-      const text = await readBoundedSharingText(response, () => {
+      const providerList = options.method === "GET" && (resource === "/api/device-link/provider-shares" || resource === "/api/device-link/provider-shares/received");
+      const value = await readSharingJson(response, providerList ? "directory" : "request", () => {
         if (!options.observeResponse) this.current(options.isCurrent);
       });
-      let value;
-      try {
-        value = JSON.parse(text);
-      } catch {
-        if (response.status !== 429) throw new Error("INVALID_SHARING_RESPONSE");
-      }
       if (!response.ok) {
         this.current(options.isCurrent);
-        const errorCode = typeof value?.error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(value.error.code) ? value.error.code : "AGENT_NET_SHARING_FAILED";
+        const code = value?.error?.code;
+        const errorCode = typeof code === "string" && /^[A-Z0-9_]{1,80}$/.test(code) ? code : "AGENT_NET_SHARING_FAILED";
         const retryableAuthCode = response.status === 401 && (errorCode === "ACCOUNT_AUTH_INVALID" || errorCode === "PRIVATE_IDENTITY_INVALID" || errorCode === "PROOF_INVALID") || response.status === 403 && Boolean(options.applicant) && (errorCode === "PERMISSION_DENIED" || errorCode === "FORBIDDEN");
         if (!retriedClockSkew && clockAdjusted && activeDeadline - performance.now() > 0 && retryableAuthCode) {
           shouldRetryClockSkew = true;
         } else {
           if (response.status === 401) this.cached = null;
-          throw new AgentNetSharingError(
+          throw withResponseContext(new AgentNetSharingError(
             response.status,
             errorCode,
             response.status === 429 ? sharingRetryDeadline(response.headers) : void 0
-          );
+          ), response);
         }
       } else {
         options.observeResponse?.(value);
@@ -7532,6 +8443,116 @@ var AgentNetSharingClient = class {
     for (const request of this.requests) if (!this.receipts.has(request)) request.abort();
   }
 };
+
+// packages/agent-net/src/sharingMemberships.ts
+var PROVIDER_SHARE_MEMBERSHIPS_PATH = "/api/agent-net/sharing/provider-shares/memberships";
+var PROVIDER_SHARE_MEMBERSHIPS_SUPPORTED_RECHECK_MS = 6 * 60 * 6e4;
+var PROVIDER_SHARE_MEMBERSHIPS_UNSUPPORTED_RECHECK_MS = 30 * 6e4;
+function secureBase(server) {
+  const url = new URL(server);
+  if (url.username || url.password || url.search || url.hash || url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) throw new Error("SECURE_AGENT_NET_URL_REQUIRED");
+  return stripTrailingSlashes(server);
+}
+function abortable(work, signal) {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(new Error("AGENT_NET_SHARING_ABORTED"));
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error("AGENT_NET_SHARING_ABORTED"));
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+function createProviderShareMembershipReader(options) {
+  const fetcher = options.fetch ?? fetch;
+  const clockOffsets = options.clockOffsets ?? sharedAgentNetClockOffsets;
+  const support = /* @__PURE__ */ new Map();
+  let cached = null;
+  let cardRequest = null;
+  const card = () => {
+    if (cached && cached.expiresAt - Date.now() > 3e4) return Promise.resolve(cached.card);
+    if (cardRequest) return cardRequest;
+    const { deviceId, signingKey } = options.signer.identity;
+    const nonce = Array.from(options.hash(utf8(sharingAccountPayload(deviceId, signingKey))), (n) => n.toString(16).padStart(2, "0")).join("");
+    const requestedAt = Date.now();
+    cardRequest = options.getIdentityCard(nonce).then((value) => {
+      options.assertCurrent();
+      const lifetime = typeof value?.card === "string" && value.card.length <= 8192 ? sharingCardLifetimeMs(value.card) : void 0;
+      if (lifetime === void 0) throw new Error("INVALID_AGENT_NET_IDENTITY_CARD");
+      cached = { card: value.card, expiresAt: requestedAt + lifetime };
+      return value.card;
+    }).finally(() => {
+      cardRequest = null;
+    });
+    return cardRequest;
+  };
+  const remember = (base, supported) => support.set(base, {
+    supported,
+    until: Date.now() + (supported ? PROVIDER_SHARE_MEMBERSHIPS_SUPPORTED_RECHECK_MS : PROVIDER_SHARE_MEMBERSHIPS_UNSUPPORTED_RECHECK_MS)
+  });
+  async function supports(base, signal) {
+    const known = support.get(base);
+    if (known && known.until > Date.now()) return known.supported;
+    const response = await fetcher(base + "/api/agent-net/info", { method: "GET", redirect: "error", signal });
+    options.assertCurrent();
+    if (!response.redirected) clockOffsets.syncFromDateHeader(base, extractDateHeader(response.headers));
+    const info = await readSharingJson(response, "directory");
+    options.assertCurrent();
+    if (!response.ok) throw new AgentNetSharingError(
+      response.status,
+      "AGENT_NET_INFO_UNAVAILABLE",
+      response.status === 429 ? sharingRetryDeadline(response.headers) : void 0
+    );
+    const features = info?.features;
+    const supported = Array.isArray(features) && features.includes(PROVIDER_SHARE_MEMBERSHIPS_FEATURE);
+    remember(base, supported);
+    return supported;
+  }
+  return {
+    async read(server, signal) {
+      options.assertCurrent();
+      const base = secureBase(server);
+      if (!await supports(base, signal)) return null;
+      const identityCard = await abortable(card(), signal);
+      options.assertCurrent();
+      const { signer } = options;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const entropy = await signer.random();
+        options.assertCurrent();
+        const signedOffset = clockOffsets.offsetMs(base);
+        const proof = { at: Date.now() + signedOffset, nonce: entropy.slice(0, 24) };
+        if (!/^[A-Za-z0-9_-]{24}$/.test(proof.nonce)) throw new Error("INVALID_NATIVE_RANDOM");
+        const signature2 = await signer.sign(requestPayload("GET", PROVIDER_SHARE_MEMBERSHIPS_PATH, toBase64Url(options.hash(utf8(""))), proof));
+        options.assertCurrent();
+        const authorization2 = SHARING_ACCOUNT_SCHEME + " " + toBase64Url(utf8(JSON.stringify({
+          deviceId: signer.identity.deviceId,
+          signingKey: signer.identity.signingKey,
+          card: identityCard,
+          proof: { ...proof, signature: signature2 }
+        })));
+        const response = await fetcher(base + PROVIDER_SHARE_MEMBERSHIPS_PATH, { method: "GET", headers: { authorization: authorization2 }, redirect: "error", signal });
+        options.assertCurrent();
+        const clockAdjusted = response.redirected ? clockOffsets.hasDiverged(base, signedOffset) : clockOffsets.syncFromDateHeader(base, extractDateHeader(response.headers), signedOffset);
+        const value = await readSharingJson(response, "directory");
+        options.assertCurrent();
+        if (!response.ok) {
+          const code = value?.error?.code;
+          const errorCode = typeof code === "string" && /^[A-Z0-9_]{1,80}$/.test(code) ? code : "AGENT_NET_SHARING_FAILED";
+          if (attempt === 0 && response.status === 401 && errorCode === "ACCOUNT_AUTH_INVALID" && clockAdjusted) continue;
+          if (response.status === 401) cached = null;
+          if (response.status === 404) remember(base, false);
+          throw new AgentNetSharingError(
+            response.status,
+            errorCode,
+            response.status === 429 ? sharingRetryDeadline(response.headers) : void 0
+          );
+        }
+        if (!providerShareMembershipsValid(value)) throw new Error("INVALID_PROVIDER_SHARE_MEMBERSHIPS");
+        return value.memberships;
+      }
+      throw new AgentNetSharingError(401, "AGENT_NET_SHARING_FAILED");
+    }
+  };
+}
 
 // packages/agent-net/src/sharingTransport.ts
 function isAgentNetGuestAuthRejection(error) {
@@ -7708,6 +8729,10 @@ var SocketEvents = class {
 // packages/agent-net/src/scopedRoutes.ts
 function delegatedPeerKey(d, remote, deviceId) {
   try {
+    if (d.kind === "device-share") {
+      if (!d.scope || d.executors !== void 0 || remote === "host" && deviceId !== d.hostDeviceId) return null;
+      return remote === "host" ? deviceShareHostPeer(d.resourceId, deviceId) : deviceShareGuestPeer(d.resourceId, d.scope.memberId, d.guestDeviceId);
+    }
     if (remote === "host") return d.kind === "shared-task" ? sharedTaskHostPeer(d.resourceId, deviceId) : providerShareHostPeer(d.resourceId, deviceId);
     if (!d.scope) return null;
     return d.kind === "shared-task" ? sharedTaskGuestPeer(d.resourceId, d.scope.memberId, d.guestDeviceId) : providerShareGuestPeer(d.resourceId, d.scope.memberId, d.guestDeviceId);
@@ -7716,7 +8741,8 @@ function delegatedPeerKey(d, remote, deviceId) {
   }
 }
 function delegatedPeerTarget(d, peer, localRole) {
-  const p = d.kind === "shared-task" ? parseSharedTaskPeer(peer) : parseProviderSharePeer(peer);
+  if (d.kind === "device-share" && d.executors !== void 0) return null;
+  const p = d.kind === "device-share" ? parseDeviceSharePeer(peer) : d.kind === "shared-task" ? parseSharedTaskPeer(peer) : parseProviderSharePeer(peer);
   const resourceId = p && ("sharedTaskId" in p ? p.sharedTaskId : p.shareId);
   if (!p || !d.scope || resourceId !== d.resourceId || p.role === localRole) return null;
   if (localRole === "guest") {
@@ -7733,26 +8759,36 @@ function guestAck(value) {
   const ack = frame.payload;
   return !!ack && typeof ack === "object" && !Array.isArray(ack) && typeof ack.streamId === "string" && Number.isSafeInteger(ack.ackSeq) && Number(ack.ackSeq) >= 0 && (ack.linkRequestId === void 0 || typeof ack.linkRequestId === "string" && ack.linkRequestId.length >= 1 && ack.linkRequestId.length <= 256);
 }
+function delegatedScope(delegation, frame) {
+  const { sharedTask, providerShare, deviceShare } = frame;
+  if ([sharedTask, providerShare, deviceShare].filter((s) => s !== void 0).length !== 1) return null;
+  if (delegation.kind === "shared-task") {
+    const scope2 = parseSharedTaskScope(sharedTask);
+    return scope2?.sharedTaskId === delegation.resourceId ? scope2 : null;
+  }
+  if (delegation.kind === "device-share" && delegation.executors !== void 0) return null;
+  const scope = parseProviderShareScope(delegation.kind === "provider-share" ? providerShare : deviceShare);
+  return scope?.shareId === delegation.resourceId ? scope : null;
+}
 function scopedFrame(delegation, frame, sender, endpoint3 = delegation.hostDeviceId) {
   const member = delegation.scope;
+  const device = delegation.kind === "device-share";
   if (!member || !delegationEndpointCertificate(delegation, endpoint3) || !(sender === "guest" ? guestKinds : hostKinds).has(frame.kind)) return null;
-  const provider = delegation.kind === "provider-share";
-  if (provider ? frame.sharedTask !== void 0 : frame.providerShare !== void 0) return null;
-  const scope = provider ? parseProviderShareScope(frame.providerShare) : parseSharedTaskScope(frame.sharedTask);
-  if (!scope || (provider ? scope.shareId : scope.sharedTaskId) !== delegation.resourceId) return null;
+  const scope = delegatedScope(delegation, frame);
+  if (!scope) return null;
   const toGuest = sender === "host";
-  if (scope.target.role !== (toGuest ? "guest" : "host") || scope.target.role === "guest" && scope.target.memberId !== member.memberId || frame.dst !== (toGuest ? delegation.guestDeviceId : endpoint3) || sender === "guest" && frame.kind === "push" && !guestAck(frame.payload)) return null;
+  if (scope.target.role !== (toGuest ? "guest" : "host") || scope.target.role === "guest" && scope.target.memberId !== member.memberId || frame.dst !== (toGuest ? delegation.guestDeviceId : endpoint3) || (device || sender === "guest") && frame.kind === "push" && !guestAck(frame.payload)) return null;
   const guest = { role: "guest", memberId: member.memberId }, host = { role: "host" };
   const roles = { source: toGuest ? host : guest, target: toGuest ? guest : host };
   return {
     ...frame,
     src: toGuest ? endpoint3 : delegation.guestDeviceId,
-    ...provider ? { providerShare: { shareId: delegation.resourceId, ...roles } } : { sharedTask: { sharedTaskId: delegation.resourceId, ...roles } }
+    ...delegation.kind === "shared-task" ? { sharedTask: { sharedTaskId: delegation.resourceId, ...roles } } : { [device ? "deviceShare" : "providerShare"]: { shareId: delegation.resourceId, ...roles } }
   };
 }
 function frameMatchesDelegation(delegation, frame) {
-  const scope = delegation.kind === "provider-share" ? parseProviderShareScope(frame.providerShare) : parseSharedTaskScope(frame.sharedTask);
-  return !!delegation.scope && !!scope && (delegation.kind === "provider-share" ? scope.shareId : scope.sharedTaskId) === delegation.resourceId && scope.target.role === "guest" && scope.target.memberId === delegation.scope.memberId && frame.dst === delegation.guestDeviceId;
+  const scope = delegatedScope(delegation, frame);
+  return !!delegation.scope && !!scope && scope.target.role === "guest" && scope.target.memberId === delegation.scope.memberId && frame.dst === delegation.guestDeviceId;
 }
 
 // packages/agent-net/src/types.ts
@@ -7923,8 +8959,14 @@ var REDIAL_TAKEOVER_MS = 1e4;
 var REDIAL_FIRST_MS = 1e3;
 var REDIAL_MAX_MS = 3e4;
 var RELAY_STABLE_MS = 1e4;
+var RELAY_SWITCH_SPACING_MS = 1e3;
+var RELAY_SWITCH_RETRY_MS = 1e3;
+var RELAY_SWITCH_GRACE_MS = 1e3;
+var MAX_WRITTEN_REQUESTS = 1e4;
+var RESTART_JITTER_MS = 250;
 var LATE_DIAL_MS = 1e3;
 var EARLY_DATAGRAMS = 32;
+var EXECUTOR_TRANSIT_MS = 1500;
 var REMEMBERED_CANDIDATE_DIAL_MS = 350;
 var INITIAL_ONLINE_DIAL_RETRY_FAILURES = 2;
 var SLOW_DIAL_MS = 5e3;
@@ -8038,7 +9080,11 @@ var AgentNetSocket = class extends SocketEvents {
   lastRelayConnectMs = null;
   pending = /* @__PURE__ */ new Map();
   pendingBytes = 0;
+  writtenRequests = /* @__PURE__ */ new Set();
   sentRequests = /* @__PURE__ */ new Map();
+  controllerRedial;
+  lastControllerProbe = -Infinity;
+  openCheck;
   lastLinkOpens = /* @__PURE__ */ new Map();
   connections = 0;
   closed = false;
@@ -8061,7 +9107,14 @@ var AgentNetSocket = class extends SocketEvents {
   peerPathPreferences = /* @__PURE__ */ new Map();
   openingRelay = null;
   connectingRelay = null;
+  uplinkOptions = {
+    instance: toBase64Url(Uint8Array.from({ length: 16 }, () => Math.floor(Math.random() * 256)))
+  };
+  switching = null;
+  switchTimer;
+  retiredUplinks = /* @__PURE__ */ new Map();
   directoryRevision = 0;
+  executorExpiry;
   directoryRefresh;
   refreshingDirectory = false;
   notificationAbort = new AbortController();
@@ -8119,19 +9172,25 @@ var AgentNetSocket = class extends SocketEvents {
     }
     try {
       socket.transport = await options.bindings.createTransport({
-        relay: { deviceId: options.client.identity.deviceId, uplink: {
-          kind: "agent-net",
-          send: (id, data) => {
-            if (socket.authorized(id)) socket.uplink?.send(id, data);
+        relay: {
+          deviceId: options.client.identity.deviceId,
+          isAvailable: (id) => socket.uplink !== null && socket.listedOnline(id),
+          uplink: {
+            kind: "agent-net",
+            send: (id, data) => {
+              if (socket.canSendDatagram(id)) socket.uplink?.send(id, data);
+            },
+            onDatagram: (receive) => {
+              socket.receiveDatagram = receive;
+            },
+            close: () => void 0
           },
-          onDatagram: (receive) => {
-            socket.receiveDatagram = receive;
-          },
-          close: () => void 0
-        }, udpCredentials: () => socket.uplink?.udp ?? null },
-        admit: (key3) => socket.deviceForKey(key3) !== void 0,
+          udpCredentials: () => socket.uplink?.udp ?? null,
+          guest: options.client.delegation?.kind === "provider-share" ? { hostDeviceId: options.client.delegation.hostDeviceId, canSend: (id) => socket.canSendDatagram(id) } : void 0
+        },
+        admit: (key2) => socket.deviceForKey(key2) !== void 0,
         admissionVersion: () => socket.directoryRevision,
-        relayIdOf: (key3) => socket.deviceForKey(key3),
+        relayIdOf: (key2) => socket.deviceForKey(key2),
         admittedPeers: () => socket.peerIds().filter((id) => socket.authorized(id)).map((id) => ({ id: socket.transportKeyHex(id), relayId: id })),
         onLocalPortChanged: (port, reason) => {
           const currentDial = socket.transport?.dial;
@@ -8204,26 +9263,26 @@ var AgentNetSocket = class extends SocketEvents {
     this.sessionConfig = config;
     for (const [deviceId, peer] of this.peers) this.attachSession(deviceId, peer);
   }
-  session(key3) {
-    return this.sessions.get(key3)?.session ?? null;
+  session(key2) {
+    return this.sessions.get(key2)?.session ?? null;
   }
-  sessionDevice(key3) {
-    return this.sessions.get(key3)?.deviceId ?? null;
+  sessionDevice(key2) {
+    return this.sessions.get(key2)?.deviceId ?? null;
   }
   onSession(listener) {
     this.on("session", listener);
   }
-  async connectSession(key3) {
+  async connectSession(key2) {
     if (this.closed || !this.sessionConfig) return false;
-    if (!this.options.client.delegation && this.roster.has(key3) && this.sessionScope(key3) && !this.peers.has(key3) && !this.dialing.has(key3) && !this.lanCandidates.has(key3)) {
+    if (!this.options.client.delegation && this.roster.has(key2) && this.sessionScope(key2) && !this.peers.has(key2) && !this.dialing.has(key2) && !this.lanCandidates.has(key2)) {
       if (!this.uplink && this.reconnect) this.reconnectRelayNow(false);
       const pendingRelay = this.openingRelay ?? this.connectingRelay;
-      if (pendingRelay && (!this.uplink || this.roster.get(key3).online !== true)) {
+      if (pendingRelay && (!this.uplink || this.roster.get(key2).online !== true)) {
         await pendingRelay;
         if (this.closed || !this.sessionConfig) return false;
       }
     }
-    const deviceId = this.sessions.get(key3)?.deviceId ?? (this.options.client.delegation ? this.scopedPeerTarget(key3)?.relayId : this.roster.has(key3) && this.sessionScope(key3) && (this.peers.has(key3) || this.dialing.has(key3) || this.lanCandidates.has(key3) || this.roster.get(key3).online === true) ? key3 : void 0);
+    const deviceId = this.sessions.get(key2)?.deviceId ?? (this.options.client.delegation ? this.scopedPeerTarget(key2)?.relayId : this.roster.has(key2) && this.sessionScope(key2) && (this.peers.has(key2) || this.dialing.has(key2) || this.lanCandidates.has(key2) || this.roster.get(key2).online === true) ? key2 : void 0);
     if (!deviceId) return false;
     if (!this.peers.has(deviceId)) {
       try {
@@ -8237,13 +9296,13 @@ var AgentNetSocket = class extends SocketEvents {
   sessionScope(deviceId) {
     if (this.options.client.delegation) {
       const own = this.ownDelegation;
-      const key3 = own?.scope && delegationEndpointCertificate(own, deviceId) ? delegatedPeerKey(own, "host", deviceId) : null;
-      return key3 ? { key: key3, role: "call" } : null;
+      const key2 = own?.scope && delegationEndpointCertificate(own, deviceId) ? delegatedPeerKey(own, "host", deviceId) : null;
+      return key2 ? { key: key2, role: "call" } : null;
     }
     const delegation = this.delegations.get(deviceId);
     if (delegation) {
-      const key3 = delegatedPeerKey(delegation, "guest", delegation.guestDeviceId);
-      return key3 ? { key: key3, role: "serve" } : null;
+      const key2 = delegatedPeerKey(delegation, "guest", delegation.guestDeviceId);
+      return key2 ? { key: key2, role: "serve" } : null;
     }
     if (deviceId.startsWith("guest:") || this.sessionConfig?.delegatedOnly) return null;
     return { key: deviceId, role: "both" };
@@ -8277,11 +9336,14 @@ var AgentNetSocket = class extends SocketEvents {
         get bufferedAmount() {
           return wire.bufferedAmount;
         },
-        onData: (handler) => wire.onData(handler),
+        onData: (handler) => wire.onData((lane, bytes) => {
+          if (bytes.length) this.notePeerReceived(peer);
+          handler(lane, bytes);
+        }),
         ...wire.openBody ? {
-          openBody: (lane, key3) => {
+          openBody: (lane, key2) => {
             if (!current()) throw unauthorized();
-            const body = wire.openBody(lane, key3);
+            const body = wire.openBody(lane, key2);
             return body && {
               write: (bytes) => {
                 if (!current()) throw unauthorized();
@@ -8292,7 +9354,10 @@ var AgentNetSocket = class extends SocketEvents {
             };
           }
         } : {},
-        ...wire.onBody ? { onBody: (handler) => wire.onBody(handler) } : {},
+        ...wire.onBody ? { onBody: (handler) => wire.onBody((key2, bytes) => {
+          if (bytes?.length) this.notePeerReceived(peer);
+          handler(key2, bytes);
+        }) } : {},
         ...wire.onDrain ? { onDrain: (handler) => wire.onDrain(handler) } : {}
       };
       const bodies = !!wire.openBody && peer.channel.sessionBodies === true && peer.channel.sessionFeatures?.().includes(AGENT_NET_SESSION_V2) === true;
@@ -8301,11 +9366,13 @@ var AgentNetSocket = class extends SocketEvents {
         role: scope.role,
         laneFor: config.laneFor,
         bodies,
+        canStartRequest: () => !!this.uplink || scope.role !== "both" || !this.options.shouldProbeControllerOpen || peer.channel.path?.() !== "relay" || peer.channel.usesSharedRelay?.() !== true || this.transport?.relayRoute?.()?.via === "udp",
         onOpen: guard(handlers.onOpen),
         onClose: guard(handlers.onClose),
         onRequest: guard(handlers.onRequest),
         onPush: guard(handlers.onPush),
         onDrain: guard(handlers.onDrain),
+        onResultDropped: handlers.onResultDropped,
         onPresence: scope.role === "both" ? guard((payload) => this.peerPresence(peer, payload)) : guard(handlers.onPresence),
         onBroken: (code) => {
           if (this.sessions.get(scope.key)?.session === session) this.sessions.delete(scope.key);
@@ -8349,6 +9416,7 @@ var AgentNetSocket = class extends SocketEvents {
     const previous = this.options.client;
     if (this.closed || next.base !== previous.base || next.rootPublicKey !== previous.rootPublicKey || next.certificate.networkId !== previous.certificate.networkId || next.certificate.subject !== previous.certificate.subject || next.identity.deviceId !== previous.identity.deviceId || next.identity.signingKey !== previous.identity.signingKey || next.identity.transportKey !== previous.identity.transportKey) throw new Error("AGENT_NET_IDENTITY_CHANGED");
     this.options.client = next;
+    this.closeRetiredUplinks();
     const old = this.uplink;
     this.uplink = null;
     this.lastRelayConnectMs = null;
@@ -8392,6 +9460,9 @@ var AgentNetSocket = class extends SocketEvents {
       if (target && this.authorized(id)) return target;
     }
     return null;
+  }
+  setControllerRedialHandler(prepare) {
+    this.controllerRedial = prepare;
   }
   pathTo(deviceId) {
     return this.peers.get(this.sessionDevice(deviceId) ?? deviceId)?.channel.path?.() ?? null;
@@ -8449,7 +9520,7 @@ var AgentNetSocket = class extends SocketEvents {
     return this.roster.get(deviceId)?.online === true && this.authorized(deviceId);
   }
   offlineConfirmed(deviceId) {
-    if (this.options.client.delegation || this.delegations.has(deviceId) || deviceId.startsWith("guest:")) return true;
+    if (this.options.client.delegation?.kind === "provider-share" || this.delegations.has(deviceId) || deviceId.startsWith("guest:")) return true;
     return !this.authorized(deviceId) || this.uplink !== null && this.roster.get(deviceId)?.online !== true;
   }
   unavailableCode(deviceId) {
@@ -8468,12 +9539,37 @@ var AgentNetSocket = class extends SocketEvents {
       relayConnected: this.uplink !== null
     });
   }
+  onlyUnsentLinkOpens() {
+    let queued = 0;
+    for (const items of this.pending.values()) {
+      for (const { frame, resend } of items) {
+        if (resend || frame.kind !== "link-open" || !frame.id || !this.sentRequests.has(frame.id)) return false;
+        queued += 1;
+      }
+    }
+    return this.sentRequests.size === queued;
+  }
+  probeTimedOutDial(deviceId, uplink, startedAt) {
+    const generation = this.generation;
+    const current = () => !this.closed && this.generation === generation && this.uplink === uplink && this.peers.size === 0 && this.listedOnline(deviceId) && this.roster.get(deviceId)?.remoteControlEnabled !== false && this.options.shouldProbeControllerOpen?.(deviceId) === true && this.transport?.relayRoute?.()?.via !== "udp";
+    if (!current() || performance.now() - this.lastControllerProbe < 3e4) {
+      uplink.probeRelay?.();
+      return;
+    }
+    uplink.probeRelay?.({
+      allowRecovery: () => current() && !this.sessionKeys.size && !this.drainingChannels.size && this.onlyUnsentLinkOpens(),
+      onResult: (result) => {
+        if (result === "started") this.lastControllerProbe = performance.now();
+        this.options.onControllerProbe?.(result, Math.round(performance.now() - startedAt));
+      }
+    });
+  }
   async dial(deviceId) {
     if (this.closed || this.peers.has(deviceId)) return;
     const existing = this.dialing.get(deviceId);
     if (existing) return existing;
-    const key3 = this.transportKey(deviceId);
-    if (!key3 || !this.authorized(deviceId)) {
+    const key2 = this.transportKey(deviceId);
+    if (!key2 || !this.authorized(deviceId)) {
       if (this.pending.has(deviceId)) this.failPending(deviceId);
       throw new Error("UNAUTHORIZED_PEER");
     }
@@ -8485,7 +9581,7 @@ var AgentNetSocket = class extends SocketEvents {
     let route = lan ? "lan" : "relay";
     let lanTried = lan !== void 0;
     let lanTimeoutMs = remembered ? REMEMBERED_CANDIDATE_DIAL_MS : DEFAULT_DIAL_TIMEOUT_MS;
-    const entry = { id: keyHex(key3), dial: {
+    const entry = { id: keyHex(key2), dial: {
       relayId: deviceId,
       ...lan ? { udp: lan, preferUdp: true, ...remembered ? { timeoutMs: REMEMBERED_CANDIDATE_DIAL_MS } : {} } : relayTimeout
     } };
@@ -8530,7 +9626,9 @@ var AgentNetSocket = class extends SocketEvents {
       (error) => {
         if (!this.closed && uplink === this.uplink && this.roster.get(deviceId)?.online && !this.peers.has(deviceId)) {
           if (this.transport?.relayRoute?.()?.via === "udp") this.transport.relayStalled?.(deviceId);
-          else uplink?.probeRelay?.();
+          else if (uplink && route === "relay" && !lanTried && dialFailureReason(error) === "NATIVE_CONNECT_TIMEOUT") {
+            this.probeTimedOutDial(deviceId, uplink, startedAt);
+          } else uplink?.probeRelay?.();
         }
         throw error;
       }
@@ -8612,9 +9710,10 @@ var AgentNetSocket = class extends SocketEvents {
     const queue = this.pending.get(deviceId);
     if (!queue) return;
     this.pending.delete(deviceId);
+    const neverWritten = this.neverWrittenFrames(queue);
     for (const item of queue) {
       this.pendingBytes -= item.bytes;
-      if (!item.resend) this.reject(item.frame, code);
+      if (!item.resend) this.reject(item.frame, code, neverWritten);
     }
   }
   onPendingDialFailure(deviceId) {
@@ -8669,6 +9768,30 @@ var AgentNetSocket = class extends SocketEvents {
     }
     return peers;
   }
+  canSendDatagram(deviceId) {
+    if (!this.authorized(deviceId)) return false;
+    const grant = this.ownDelegation;
+    if (!grant || deviceId === grant.hostDeviceId) return true;
+    const now = Math.max(Date.now(), this.options.client.proofNow?.() ?? 0);
+    return !!delegationEndpointCertificate(grant, deviceId, now + EXECUTOR_TRANSIT_MS);
+  }
+  scheduleExecutorExpiry() {
+    clearTimeout(this.executorExpiry);
+    const now = Date.now();
+    let next = Infinity;
+    for (const executor of this.ownDelegation?.executors ?? []) {
+      if (executor.expiresAt > now) next = Math.min(next, executor.expiresAt);
+    }
+    if (!Number.isFinite(next)) return;
+    this.executorExpiry = setTimeout(() => {
+      if (this.closed) return;
+      this.directoryRevision++;
+      this.transport?.admissionChanged?.();
+      this.dropUnauthorizedPeers();
+      this.scheduleExecutorExpiry();
+    }, next - now);
+    unrefTimer(this.executorExpiry);
+  }
   authorized(deviceId) {
     const delegate2 = this.delegations.get(deviceId);
     if (delegate2) return !this.closed && Date.now() < this.rosterValidUntil && delegationVisibleTo(delegate2, this.options.client.identity) && this.delegationValid(delegate2);
@@ -8708,9 +9831,9 @@ var AgentNetSocket = class extends SocketEvents {
     if (cached && cached.roster === this.roster && cached.delegations === this.delegations.size) return cached;
     const byKey = /* @__PURE__ */ new Map(), byId = /* @__PURE__ */ new Map();
     for (const id of this.peerIds()) {
-      const key3 = this.transportKey(id);
-      if (!key3) continue;
-      const hex2 = keyHex(key3);
+      const key2 = this.transportKey(id);
+      if (!key2) continue;
+      const hex2 = keyHex(key2);
       byId.set(id, hex2);
       const ids = byKey.get(hex2);
       if (ids) ids.push(id);
@@ -8751,6 +9874,9 @@ var AgentNetSocket = class extends SocketEvents {
       const c = view.certificate;
       if (holders.get(c.transportKey) !== view || c.transportKey === ownKey && id !== this.deviceId) next.delete(id);
     }
+    if (live && this.ready && this.options.shouldProbeControllerOpen) for (const [id, peer] of this.peers) {
+      if (this.roster.get(id)?.online && next.get(id)?.online === false && peer.channel.path?.() === "relay" && (peer.lastControllerDataAt !== void 0 || this.options.shouldProbeControllerOpen(id))) peer.relayOffline = true;
+    }
     this.roster = next;
     this.keyIndex = null;
     if (grants) {
@@ -8766,6 +9892,7 @@ var AgentNetSocket = class extends SocketEvents {
       }
       for (const ids of keys.values()) if (ids.length > 1) for (const id of ids) this.delegations.delete(id);
       this.keyIndex = null;
+      this.scheduleExecutorExpiry();
       this.options.onDelegations?.(this.options.client.delegation ? this.ownDelegation ? [this.ownDelegation] : [] : [...this.delegations.values()]);
     }
     for (const [id, peer] of this.peers) if (peer.info && next.has(id)) {
@@ -8813,9 +9940,10 @@ var AgentNetSocket = class extends SocketEvents {
       this.pendingRedialAttempts.delete(id);
       this.pendingRecoveryPeers.delete(id);
       this.pendingInitialRetryPeers.delete(id);
+      const neverWritten = this.neverWrittenFrames(queue);
       for (const item of queue) {
         this.pendingBytes -= item.bytes;
-        this.reject(item.frame, "DEVICE_OFFLINE");
+        this.reject(item.frame, "DEVICE_OFFLINE", neverWritten);
       }
     }
     for (const id of [...this.initialDialFailures.keys()]) if (!this.authorized(id)) {
@@ -8958,8 +10086,8 @@ var AgentNetSocket = class extends SocketEvents {
   resetSessionsAfterSuspend(options) {
     if (this.closed) return;
     for (const [id, peer] of [...this.peers]) {
-      const key3 = this.sessionKeys.get(id);
-      const attached = key3 === void 0 ? void 0 : this.sessions.get(key3);
+      const key2 = this.sessionKeys.get(id);
+      const attached = key2 === void 0 ? void 0 : this.sessions.get(key2);
       if (attached?.peer === peer) attached.session.dispose("DEVICE_OFFLINE");
       this.peers.delete(id);
       this.redialSteps.delete(id);
@@ -9035,8 +10163,8 @@ var AgentNetSocket = class extends SocketEvents {
     if (/^[A-Z][A-Z0-9_]{2,80}$/.test(message)) return message;
     return "RELAY_CONNECT_FAILED";
   }
-  connectUplink(client) {
-    return client.connect();
+  connectUplink(client, options) {
+    return client.connect(options);
   }
   observeShutdown(_transport, _dials) {
   }
@@ -9058,7 +10186,7 @@ var AgentNetSocket = class extends SocketEvents {
         throw new Error("AGENT_NET_DELEGATION_EXPIRED");
       }
       try {
-        uplink = await this.connectUplink(this.options.client);
+        uplink = await this.connectUplink(this.options.client, this.uplinkOptions);
       } catch (error) {
         if (this.closed || generation !== this.generation) return;
         const message = error instanceof Error ? error.message : "";
@@ -9076,11 +10204,7 @@ var AgentNetSocket = class extends SocketEvents {
             const refusal = this.confirmRevocation();
             this.closeWithCode(refusal.then((code) => {
               if (code === "DEVICE_REVOKED") return this.identityRefusalCode("AGENT_NET_CLOSED_4410");
-              if (code !== null) {
-                this.options.onIdentityRefused?.(message);
-                return 1006;
-              }
-              return 1006;
+              return code === null ? 1006 : this.identityRefusalCode(message);
             }));
             const confirmedCode = await refusal;
             if (confirmedCode === "DEVICE_REVOKED") throw Object.assign(new Error("DEVICE_REVOKED"), { code: "DEVICE_REVOKED" });
@@ -9089,7 +10213,9 @@ var AgentNetSocket = class extends SocketEvents {
           }
           this.closeOnIdentityRefusal(message);
         } else {
-          const nextRetryMs = this.roster.size > 0 ? Math.max(this.retryMs, this.replacedReconnectUntil - Date.now()) : 0;
+          const restarting = message === "AGENT_NET_CLOSED_1012";
+          const nextRetryMs = this.roster.size > 0 || restarting && this.transport ? this.reconnectDelay(restarting) : 0;
+          if (restarting && nextRetryMs) this.scheduleReconnect(nextRetryMs);
           this.options.onRelayConnectFailed?.(this.sanitizeRelayError(error), attempt, nextRetryMs);
         }
         throw error;
@@ -9099,75 +10225,143 @@ var AgentNetSocket = class extends SocketEvents {
         return;
       }
       this.openingRelay = null;
-      this.uplink = uplink;
-      this.clearRecoveryCheck();
-      this.lastRelayConnectMs = Math.max(0, Math.round(performance.now() - connectStartedAt));
+      this.useUplink(uplink, delegation, connectStartedAt, attempt);
+    } finally {
+      if (this.connectingRelay === pending) this.connectingRelay = null;
+      finishConnecting();
+    }
+  }
+  useUplink(uplink, delegation, startedAt, reconnectAttempt) {
+    this.uplink = uplink;
+    if (delegation) uplink.setDatagramGuard?.((id) => this.uplink === uplink && this.canSendDatagram(id));
+    this.clearRecoveryCheck();
+    this.lastRelayConnectMs = Math.max(0, Math.round(performance.now() - startedAt));
+    if (reconnectAttempt !== null) {
       this.abandonLongDials();
       this.initialDialFailures.clear();
       this.pendingInitialRetryPeers.clear();
-      this.relayConnectAttempts = 0;
-      this.replacedReconnectUntil = 0;
-      const connectedAt = Date.now();
-      this.options.onRelayConnected?.(attempt);
-      if (this.resendWhenRelayBack) {
-        this.resendWhenRelayBack = false;
-        this.transport?.networkChanged?.({ resetWebRtcBackoff: false });
-      }
+    }
+    this.relayConnectAttempts = 0;
+    this.replacedReconnectUntil = 0;
+    const connectedAt = Date.now();
+    if (reconnectAttempt !== null) this.options.onRelayConnected?.(reconnectAttempt);
+    if (this.resendWhenRelayBack) {
+      this.resendWhenRelayBack = false;
+      this.transport?.networkChanged?.({ resetWebRtcBackoff: false });
+    }
+    this.updateDirectory(uplink.devices, true, uplink.delegations ?? []);
+    this.options.onDelegationRequests?.(uplink.delegationRequests ?? []);
+    this.recoverPeerPaths();
+    uplink.onDatagram((id, data) => {
+      if (this.uplink === uplink || this.retiredUplinks.has(uplink)) this.receive(id, data);
+    });
+    uplink.on("directory", () => {
+      if (this.closed || this.uplink !== uplink) return;
       this.updateDirectory(uplink.devices, true, uplink.delegations ?? []);
       this.options.onDelegationRequests?.(uplink.delegationRequests ?? []);
-      this.recoverPeerPaths();
-      uplink.onDatagram((id, data) => {
-        if (this.uplink === uplink) this.receive(id, data);
-      });
-      uplink.on("directory", () => {
-        if (this.closed || this.uplink !== uplink) return;
-        this.updateDirectory(uplink.devices, true, uplink.delegations ?? []);
-        this.options.onDelegationRequests?.(uplink.delegationRequests ?? []);
-      });
-      uplink.once("close", (code, serverReason, localReason) => {
-        if (this.uplink !== uplink || this.closed) return;
+    });
+    uplink.on("reconnect", () => this.switchUplinkAfter(uplink, connectedAt + RELAY_SWITCH_SPACING_MS - Date.now()));
+    uplink.once("close", (code, serverReason, localReason) => {
+      const refused = [4410, 4401, 4403].includes(code) || !!delegation && code === 4408;
+      if (this.closed || this.uplink !== uplink && !(refused && this.retiredUplinks.has(uplink))) return;
+      if (this.uplink === uplink) {
         this.uplink = null;
         this.lastRelayConnectMs = null;
         this.clearRecoveryCheck();
         if (Date.now() - connectedAt >= RELAY_STABLE_MS) this.retryMs = 500;
-        const closedGrant = delegation ? { id: delegation.id, expiresAt: delegation.expiresAt } : void 0;
-        this.options.onRelayClosed?.(code, serverReason, localReason, closedGrant);
-        if (delegation && (code === 4401 || code === 4403 || code === 4408)) {
-          this.close(1006);
-          return;
+      }
+      const closedGrant = delegation ? { id: delegation.id, expiresAt: delegation.expiresAt } : void 0;
+      this.options.onRelayClosed?.(code, serverReason, localReason, closedGrant);
+      if (delegation && (code === 4401 || code === 4403 || code === 4408)) {
+        this.close(1006);
+        return;
+      }
+      if ([4410, 4401, 4403].includes(code)) {
+        this.closeOnIdentityRefusal("AGENT_NET_CLOSED_" + code);
+        return;
+      }
+      const switching = this.switching?.from === uplink ? this.switching : null;
+      if (switching) this.connectingRelay = switching.settled;
+      if (code === 4409 && !switching) {
+        this.options.onRelayReplaced?.();
+        if (this.duplicateIdentityCooldown) {
+          if (Date.now() - connectedAt >= 5 * 6e4) this.replacementStreak = 0;
+          const floor = computeDuplicateIdentityCooldownMs({ streak: ++this.replacementStreak, baseMs: 5e3, maxMs: 6e4 });
+          this.replacedReconnectUntil = Date.now() + Math.round(floor * (0.7 + Math.random() * 0.3));
         }
-        if ([4410, 4401, 4403].includes(code)) {
-          this.closeOnIdentityRefusal("AGENT_NET_CLOSED_" + code);
-          return;
-        }
-        if (code === 4409) {
-          this.options.onRelayReplaced?.();
-          if (this.duplicateIdentityCooldown) {
-            if (Date.now() - connectedAt >= 5 * 6e4) this.replacementStreak = 0;
-            const floor = computeDuplicateIdentityCooldownMs({ streak: ++this.replacementStreak, baseMs: 5e3, maxMs: 6e4 });
-            this.replacedReconnectUntil = Date.now() + Math.round(floor * (0.7 + Math.random() * 0.3));
-          }
-        }
-        if (code === 1006 && !localReason) this.resendWhenRelayBack = true;
-        if (this.ready) this.acknowledgeHello(false);
-        this.scheduleReconnect();
-      });
-      if (this.localHello && !this.options.client.delegation) uplink.presence(this.localHello.remoteControlEnabled, this.localHello.capabilities ?? [], this.localHello);
+      }
+      if (code === 1006 && !localReason) this.resendWhenRelayBack = true;
       if (this.ready) this.acknowledgeHello(false);
+      if (!switching) this.scheduleReconnect(this.reconnectDelay(code === 1012));
+    });
+    if (this.localHello && !this.options.client.delegation) uplink.presence(this.localHello.remoteControlEnabled, this.localHello.capabilities ?? [], this.localHello);
+    if (this.ready) this.acknowledgeHello(false);
+    if (uplink.reconnectRequested) this.switchUplinkAfter(uplink, RELAY_SWITCH_SPACING_MS);
+  }
+  switchUplinkAfter(current, delayMs) {
+    if (this.closed || this.uplink !== current || this.switching?.from === current) return;
+    clearTimeout(this.switchTimer);
+    this.switchTimer = setTimeout(() => {
+      void this.switchUplink(current);
+    }, Math.max(0, delayMs));
+    unrefTimer(this.switchTimer);
+  }
+  async switchUplink(current) {
+    if (this.closed || this.uplink !== current || this.switching?.from === current) return;
+    const generation = ++this.generation, { delegation } = this.options.client, startedAt = performance.now();
+    let settle;
+    const switching = { from: current, settled: new Promise((resolve) => {
+      settle = resolve;
+    }) };
+    this.switching = switching;
+    try {
+      let next = null;
+      try {
+        next = await this.connectUplink(this.options.client, this.uplinkOptions);
+      } catch {
+        next = null;
+      }
+      if (this.switching === switching) this.switching = null;
+      if (this.closed || generation !== this.generation) {
+        next?.close();
+        return;
+      }
+      const uninterrupted = this.uplink === current;
+      if (next) {
+        if (uninterrupted) this.retireUplink(current);
+        this.useUplink(next, delegation, startedAt, uninterrupted ? null : ++this.relayConnectAttempts);
+      } else if (uninterrupted) this.switchUplinkAfter(current, RELAY_SWITCH_RETRY_MS);
+      else this.scheduleReconnect(this.reconnectDelay(true));
     } finally {
-      if (this.connectingRelay === pending) this.connectingRelay = null;
-      finishConnecting();
+      if (this.connectingRelay === switching.settled) this.connectingRelay = null;
+      settle();
+    }
+  }
+  retireUplink(uplink) {
+    const timer = setTimeout(() => {
+      this.retiredUplinks.delete(uplink);
+      uplink.close();
+    }, RELAY_SWITCH_GRACE_MS);
+    unrefTimer(timer);
+    this.retiredUplinks.set(uplink, timer);
+  }
+  closeRetiredUplinks() {
+    const retired = [...this.retiredUplinks];
+    this.retiredUplinks.clear();
+    for (const [uplink, timer] of retired) {
+      clearTimeout(timer);
+      uplink.close();
     }
   }
   lastAckCapabilitiesKey = null;
   acknowledgeHello(force = true) {
     const capabilities = [
       ...this.uplink?.notifications && this.options.bindings.notify ? [SERVER_CAPABILITY_NOTIFY] : [],
-      ...this.options.scoped || this.options.client.delegation?.scope ? [SHARED_TASK_RELAY_CAPABILITY, PROVIDER_SHARE_RELAY_CAPABILITY] : []
+      ...this.options.scoped || this.options.client.delegation?.scope ? [SHARED_TASK_RELAY_CAPABILITY, PROVIDER_SHARE_RELAY_CAPABILITY, DEVICE_SHARE_RELAY_CAPABILITY] : []
     ];
-    const key3 = capabilities.join(",");
-    if (!force && this.lastAckCapabilitiesKey === key3) return;
-    this.lastAckCapabilitiesKey = key3;
+    const key2 = capabilities.join(",");
+    if (!force && this.lastAckCapabilitiesKey === key2) return;
+    this.lastAckCapabilitiesKey = key2;
     this.deliver({ v: PROTOCOL_VERSION, kind: "hello-ack", payload: {
       serverProtocolVersion: PROTOCOL_VERSION,
       deviceId: this.deviceId,
@@ -9175,13 +10369,17 @@ var AgentNetSocket = class extends SocketEvents {
       capabilities
     } });
   }
-  scheduleReconnect() {
+  reconnectDelay(restarting = false) {
+    const jitter = restarting ? Math.floor(Math.random() * (RESTART_JITTER_MS + 1)) : 0;
+    return Math.max(this.retryMs - jitter, this.replacedReconnectUntil - Date.now());
+  }
+  scheduleReconnect(delay = this.reconnectDelay()) {
     if (this.closed || this.reconnect || this.uplink) return;
     this.reconnect = setTimeout(() => {
       this.reconnect = null;
       if (this.uplink) return;
       void this.connectRelay().catch(() => this.scheduleReconnect());
-    }, Math.max(this.retryMs, this.replacedReconnectUntil - Date.now()));
+    }, delay);
     unrefTimer(this.reconnect);
     this.retryMs = Math.min(15e3, this.retryMs * 2);
   }
@@ -9319,7 +10517,7 @@ var AgentNetSocket = class extends SocketEvents {
       wireGuard = void 0;
       handoffOnClose = true;
     }
-    const unscoped = !this.options.client.delegation && frame.sharedTask === void 0 && frame.providerShare === void 0;
+    const unscoped = !this.options.client.delegation && frame.sharedTask === void 0 && frame.providerShare === void 0 && frame.deviceShare === void 0;
     let id = frame.dst;
     const own = this.ownDelegation;
     if (this.options.client.delegation) {
@@ -9330,7 +10528,7 @@ var AgentNetSocket = class extends SocketEvents {
       }
       frame = projected;
       id = projected.dst;
-    } else if (frame.sharedTask !== void 0 || frame.providerShare !== void 0) {
+    } else if (frame.sharedTask !== void 0 || frame.providerShare !== void 0 || frame.deviceShare !== void 0) {
       const match = [...this.delegations].find(([, d]) => this.authorized("guest:" + d.id) && frameMatchesDelegation(d, frame));
       const projected = match && scopedFrame(match[1], frame, "host", this.deviceId);
       if (!match || !projected) {
@@ -9363,14 +10561,14 @@ var AgentNetSocket = class extends SocketEvents {
           at: now,
           ...frame.dst !== void 0 ? { dst: frame.dst } : {},
           ...frame.sharedTask !== void 0 ? { sharedTask: frame.sharedTask } : {},
-          ...frame.providerShare !== void 0 ? { providerShare: frame.providerShare } : {}
+          ...frame.providerShare !== void 0 ? { providerShare: frame.providerShare } : {},
+          ...frame.deviceShare !== void 0 ? { deviceShare: frame.deviceShare } : {}
         });
       }
-      if (frame.kind === "link-open" && unscoped) this.lastLinkOpens.set(id, { id: frame.id });
+      if (frame.kind === "link-open" && unscoped && this.lastLinkOpens.get(id)?.id !== frame.id) this.lastLinkOpens.set(id, { id: frame.id });
     }
     const peer = this.peers.get(id);
     if (peer) {
-      this.noteLinkOpenWrite(frame, peer);
       this.write(peer, frame, resend, wireGuard, handoffOnClose);
       return;
     }
@@ -9386,7 +10584,7 @@ var AgentNetSocket = class extends SocketEvents {
     if (this.dialing.has(id) || (this.pendingRecoveryPeers.has(id) || this.pendingInitialRetryPeers.has(id)) && this.redials.has(id)) return;
     void this.dial(id).catch(() => void 0);
   }
-  reject(frame, code) {
+  reject(frame, code, neverWritten = this.neverWrittenFrames([{ frame }])) {
     if (frame.id && ["invoke", "link-open"].includes(frame.kind)) this.sentRequests.delete(frame.id);
     this.deliver({
       v: PROTOCOL_VERSION,
@@ -9394,8 +10592,29 @@ var AgentNetSocket = class extends SocketEvents {
       ...frame.id ? { id: frame.id } : {},
       ...frame.sharedTask ? { sharedTask: frame.sharedTask } : {},
       ...frame.providerShare ? { providerShare: frame.providerShare } : {},
-      payload: { code, message: code, ...frame.dst ? { dst: frame.dst } : {} }
+      ...frame.deviceShare ? { deviceShare: frame.deviceShare } : {},
+      payload: {
+        code,
+        message: code,
+        ...frame.dst ? { dst: frame.dst } : {},
+        ...neverWritten ? { neverWritten } : {}
+      }
     });
+  }
+  tracksWrites() {
+    return this.options.client.delegation?.kind === "shared-task";
+  }
+  noteWritten(id) {
+    if (this.tracksWrites() && this.writtenRequests.size < MAX_WRITTEN_REQUESTS) this.writtenRequests.add(id);
+  }
+  neverWrittenFrames(queue) {
+    if (!this.tracksWrites()) return void 0;
+    const frames = {};
+    if (this.writtenRequests.size >= MAX_WRITTEN_REQUESTS) return frames;
+    for (const { frame } of queue) {
+      if (frame.kind === "invoke" && frame.id && !this.writtenRequests.has(frame.id)) frames[frame.id] = (frames[frame.id] ?? 0) + 1;
+    }
+    return frames;
   }
   trackDrainingChannel(channel2) {
     if (this.closed || (channel2.bufferedAmount ?? 0) === 0 || this.drainingChannels.has(channel2)) return;
@@ -9414,8 +10633,18 @@ var AgentNetSocket = class extends SocketEvents {
     const previous = this.peers.get(deviceId);
     const preferredOutbound = this.deviceId < deviceId;
     const now = performance.now();
-    const peerRedialed = previous && !outbound && now - previous.since >= REDIAL_TAKEOVER_MS;
-    const retired = previous && previous.outbound !== outbound && outbound !== preferredOutbound && !peerRedialed;
+    const takeover = previous && !outbound && now - previous.since >= REDIAL_TAKEOVER_MS;
+    const crossed = previous && previous.outbound !== outbound && outbound !== preferredOutbound && !takeover;
+    const incoming = previous && !outbound && !this.options.client.delegation && !this.delegations.has(deviceId) && previous.channel.path?.() === "relay" && previous.info?.remoteControlEnabled !== false && this.roster.get(deviceId)?.remoteControlEnabled !== false && !!this.options.shouldProbeControllerOpen;
+    const confirmed = previous?.lastControllerDataAt !== void 0;
+    const established = incoming && !crossed && (confirmed || now - previous.since >= 2 * REDIAL_FIRST_MS);
+    const trackRedial = incoming && (confirmed || this.options.shouldProbeControllerOpen?.(deviceId));
+    const repeated = previous?.declinedRedialAt !== void 0 && now - previous.declinedRedialAt >= 2 * REDIAL_FIRST_MS;
+    const redial = trackRedial && (previous.relayOffline || repeated || crossed && this.controllerQuiet(previous, now));
+    const recover = established || redial ? this.controllerRedial?.(deviceId) : void 0;
+    const crossedRetry = crossed && !outbound && !recover && this.canReplaceSilentRelay(previous, channel2, now);
+    const peerRedialed = takeover || !!recover || crossedRetry;
+    const retired = crossed && !peerRedialed;
     const peer = { deviceId, key: channel2.remoteId, channel: channel2, outbound, since: now, connection: ++this.connections };
     let closed = false;
     channel2.onStreamReset?.((surviving) => {
@@ -9512,8 +10741,9 @@ var AgentNetSocket = class extends SocketEvents {
     });
     channel2.onClose(() => {
       closed = true;
+      this.clearOpenCheck(peer);
       this.trackDrainingChannel(channel2);
-      const key3 = this.sessionKeys.get(deviceId), attached = key3 === void 0 ? void 0 : this.sessions.get(key3);
+      const key2 = this.sessionKeys.get(deviceId), attached = key2 === void 0 ? void 0 : this.sessions.get(key2);
       const replaced = this.peers.get(deviceId) !== void 0 && this.peers.get(deviceId) !== peer;
       if (attached?.peer === peer) attached.session.dispose(replaced ? "SESSION_REPLACED" : "DEVICE_OFFLINE");
       if (this.peers.get(deviceId) !== peer) return;
@@ -9546,6 +10776,7 @@ var AgentNetSocket = class extends SocketEvents {
         channel2.close();
         return;
       }
+      if (bytes.length) this.notePeerReceived(peer);
       let frames = framesByStream.get(streamId);
       if (!frames) {
         if (framesByStream.size >= 16) {
@@ -9569,6 +10800,7 @@ var AgentNetSocket = class extends SocketEvents {
       return;
     }
     if (retired) {
+      if (!outbound && (trackRedial || this.servingController(previous))) previous.declinedRedialAt ??= now;
       channel2.close();
       return;
     }
@@ -9583,14 +10815,16 @@ var AgentNetSocket = class extends SocketEvents {
     this.pendingInitialRetryPeers.delete(deviceId);
     this.dialFailures.delete(deviceId);
     this.attachSession(deviceId, peer);
+    if (recover) queueMicrotask(() => {
+      if (!this.closed && this.peers.get(deviceId) === peer && this.authorized(deviceId) && this.roster.get(deviceId)?.remoteControlEnabled !== false && peer.info?.remoteControlEnabled !== false && (established || confirmed || this.options.shouldProbeControllerOpen?.(deviceId))) recover();
+    });
     this.sendPresence(peer);
     for (const item of this.pending.get(deviceId) ?? []) {
       this.pendingBytes -= item.bytes;
-      this.noteLinkOpenWrite(item.frame, peer);
       this.write(peer, item.frame, item.resend, item.wireGuard, item.handoffOnClose);
     }
     this.pending.delete(deviceId);
-    if (previous && !outbound && (peerRedialed || !previous.outbound)) {
+    if (previous && !outbound && (peerRedialed || !previous.outbound || previous.info)) {
       this.reportLostLinkOpen(deviceId, (connection) => connection === previous.connection);
     } else if (!previous) {
       this.reportLostLinkOpen(deviceId, (connection) => connection !== peer.connection);
@@ -9609,7 +10843,7 @@ var AgentNetSocket = class extends SocketEvents {
   }
   presenceRoute(peer) {
     if (peer.presenceFrames || !this.sessionConfig || !peer.channel.declareSessions || this.sessionScope(peer.deviceId)?.role !== "both") return "frame";
-    const key3 = this.sessionKeys.get(peer.deviceId), attached = key3 === void 0 ? void 0 : this.sessions.get(key3);
+    const key2 = this.sessionKeys.get(peer.deviceId), attached = key2 === void 0 ? void 0 : this.sessions.get(key2);
     if (attached?.peer === peer) return peer.channel.sessionFeatures?.().includes(SESSION_PRESENCE_FEATURE) ? "session" : "frame";
     return "wait";
   }
@@ -9703,9 +10937,11 @@ var AgentNetSocket = class extends SocketEvents {
       }
       channelGuard = createChannelSendGuard(wireGuard, replacementBytes);
     }
+    if (frame.kind === "invoke" && frame.id) this.noteWritten(frame.id);
     try {
       if (channelGuard || resend || handoffOnClose) peer.channel.send(concatBytes([prefix, body]), channelGuard, resend, handoffOnClose);
       else peer.channel.send(concatBytes([prefix, body]));
+      if (frame.kind === "link-open") this.noteLinkOpenWrite(frame, peer);
       if (this.bufferedAmount > DRAIN_LOW_WATER_BYTES) this.drainArmed = true;
     } catch (error) {
       if (!(error instanceof Error) || !error.message.includes("BACKPRESSURE")) throw error;
@@ -9725,9 +10961,82 @@ var AgentNetSocket = class extends SocketEvents {
       payload: { code: LINK_OPEN_LOST, message: "link-open written to a replaced connection", dst: deviceId }
     });
   }
+  servingController(peer) {
+    return this.localHello?.remoteControlEnabled === true && peer.info?.remoteControlEnabled === false;
+  }
+  canReplaceSilentRelay(peer, channel2, now) {
+    const id = peer.deviceId;
+    if (peer.declinedRedialAt === void 0 || this.options.client.delegation || this.delegations.has(id) || peer.channel.path?.() !== "relay" || channel2.path?.() !== "relay" || !this.authorized(id) || peer.channel.usesSharedRelay?.() === false || channel2.usesSharedRelay?.() === false) return false;
+    const last = this.lastLinkOpens.get(id);
+    const waiting = last?.via === peer.connection && this.sentRequests.get(last.id)?.peer === id;
+    const opening = (waiting || peer.openAnsweredElsewhere) && peer.lastControllerDataAt === void 0 && this.options.shouldProbeControllerOpen?.(id) && peer.info?.remoteControlEnabled !== false && this.roster.get(id)?.remoteControlEnabled !== false;
+    if (!opening && !this.servingController(peer)) return false;
+    const rtt = this.peerSnapshot(id, "passive")?.rttMs;
+    const quietMs = rtt != null && rtt > 0 ? Math.max(REDIAL_FIRST_MS, 4 * rtt) : 2 * REDIAL_FIRST_MS;
+    return now - peer.declinedRedialAt >= quietMs;
+  }
+  controllerQuiet(peer, now) {
+    if (peer.lastControllerDataAt === void 0) return false;
+    const rtt = this.peerSnapshot(peer.deviceId, "passive")?.rttMs;
+    return rtt != null && rtt > 0 && now - peer.lastControllerDataAt >= Math.max(REDIAL_FIRST_MS, 4 * rtt);
+  }
+  notePeerReceived(peer) {
+    if (peer.lastControllerDataAt !== void 0) peer.lastControllerDataAt = performance.now();
+    if (peer.openAnsweredElsewhere) peer.openAnsweredElsewhere = false;
+    if (peer.relayOffline) peer.relayOffline = false;
+    if (peer.declinedRedialAt !== void 0) peer.declinedRedialAt = void 0;
+    if (!peer.controllerWait) return;
+    peer.controllerWait = void 0;
+    this.clearOpenCheck(peer);
+  }
+  clearOpenCheck(peer) {
+    if (!this.openCheck || peer && this.openCheck.peer !== peer) return;
+    clearTimeout(this.openCheck.timer);
+    this.openCheck = void 0;
+  }
   noteLinkOpenWrite(frame, peer) {
-    const last = this.lastLinkOpens.get(peer.deviceId);
-    if (last && frame.kind === "link-open" && frame.id === last.id) last.via = peer.connection;
+    const id = peer.deviceId, last = this.lastLinkOpens.get(id);
+    if (!last || last.id !== frame.id || last.via === peer.connection) return;
+    last.via = peer.connection;
+    peer.openAnsweredElsewhere = false;
+    if (!this.options.shouldProbeControllerOpen || !this.uplink || peer.channel.path?.() !== "relay" || peer.channel.usesSharedRelay?.() === false) return;
+    peer.controllerWait = { start: performance.now(), generation: this.generation };
+    this.checkControllerOpen(id);
+  }
+  checkControllerOpen(id) {
+    const peer = this.peers.get(id), last = this.lastLinkOpens.get(id), uplink = this.uplink;
+    const wait = peer?.controllerWait;
+    if (!peer || !last || !uplink || !wait || wait.generation !== this.generation || last.via !== peer.connection || !this.options.shouldProbeControllerOpen?.(id) || performance.now() - this.lastControllerProbe < 3e4) return;
+    const { start } = wait;
+    this.clearOpenCheck();
+    const rtt = () => Math.max(this.peerSnapshot(id, "passive")?.rttMs ?? 0, uplink.relayRttMs ?? 0);
+    const current = () => peer.controllerWait === wait && !this.closed && this.uplink === uplink && this.peers.get(id) === peer && this.lastLinkOpens.get(id) === last && this.sentRequests.has(last.id) && this.authorized(id) && peer.channel.path?.() === "relay" && peer.channel.usesSharedRelay?.() !== false && this.options.shouldProbeControllerOpen?.(id) === true && performance.now() - start < 15e3;
+    const check = () => {
+      if (this.openCheck?.peer !== peer) return;
+      this.clearOpenCheck();
+      if (!current() || performance.now() - this.lastControllerProbe < 3e4) return;
+      const remaining = Math.max(4e3, 4 * rtt()) - (performance.now() - start);
+      if (remaining > 0) {
+        arm(remaining);
+        return;
+      }
+      if (this.transport?.relayRoute?.()?.via === "udp") return;
+      uplink.probeRelay?.({
+        rttMs: rtt(),
+        allowRecovery: () => current() && performance.now() - start >= 4 * rtt() && this.peers.size === 1 && this.sentRequests.size === 1 && !this.pending.size && !this.dialing.size && !this.bufferedAmount && !this.sessionKeys.has(id) && this.transport?.relayRoute?.()?.via !== "udp",
+        onResult: (result) => {
+          if (result === "started") this.lastControllerProbe = performance.now();
+          this.options.onControllerProbe?.(result, Math.round(performance.now() - start));
+        }
+      });
+    };
+    const arm = (ms) => {
+      if (ms + performance.now() - start >= 15e3) return;
+      const timer = setTimeout(check, Math.ceil(ms));
+      this.openCheck = { peer, timer };
+      unrefTimer(timer);
+    };
+    arm(Math.max(0, Math.max(4e3, 4 * rtt()) - (performance.now() - start)));
   }
   info() {
     return {
@@ -9786,6 +11095,7 @@ var AgentNetSocket = class extends SocketEvents {
         ...frame,
         sharedTask: request.sharedTask,
         providerShare: request.providerShare,
+        deviceShare: request.deviceShare,
         src: peer.deviceId,
         payload: { ...frame.payload, dst: request.dst }
       });
@@ -9798,7 +11108,7 @@ var AgentNetSocket = class extends SocketEvents {
       this.deliver(projected);
       return;
     }
-    if (frame.sharedTask !== void 0 || frame.providerShare !== void 0) return;
+    if (frame.sharedTask !== void 0 || frame.providerShare !== void 0 || frame.deviceShare !== void 0) return;
     if (!ROUTED_KINDS.has(frame.kind) || frame.dst !== this.deviceId) return;
     if (CONTROL_KINDS.has(frame.kind) && !this.localHello?.remoteControlEnabled) {
       this.route({ v: PROTOCOL_VERSION, kind: "relay-error", id: frame.id, dst: peer.deviceId, payload: {
@@ -9807,6 +11117,14 @@ var AgentNetSocket = class extends SocketEvents {
         dst: this.deviceId
       } });
       return;
+    }
+    if (this.options.shouldProbeControllerOpen && frame.kind === "link-accept" && frame.id && this.sentRequests.get(frame.id)?.peer === peer.deviceId) {
+      const last = this.lastLinkOpens.get(peer.deviceId);
+      const current = this.peers.get(peer.deviceId);
+      if (last?.id === frame.id && current && last.via === current.connection) {
+        if (current === peer) peer.lastControllerDataAt = performance.now();
+        else current.openAnsweredElsewhere = true;
+      }
     }
     if (frame.id && ["invoke-result", "link-accept"].includes(frame.kind)) this.sentRequests.delete(frame.id);
     this.deliver({ ...frame, src: peer.deviceId });
@@ -9823,7 +11141,8 @@ var AgentNetSocket = class extends SocketEvents {
     this.close(this.identityRefusalCode(reason));
   }
   identityRefusalCode(reason) {
-    return this.options.onIdentityRefused?.(reason) === true ? 1006 : 4410;
+    const handled = this.options.onIdentityRefused?.(reason) === true;
+    return reason === "AGENT_NET_CLOSED_4410" && !handled ? 4410 : 1006;
   }
   async confirmRevocation() {
     try {
@@ -9846,11 +11165,13 @@ var AgentNetSocket = class extends SocketEvents {
     this.generation++;
     this.clearRecoveryCheck();
     clearTimeout(this.openTimer);
+    clearTimeout(this.executorExpiry);
     for (const timer of this.drainingChannels.values()) clearTimeout(timer);
     this.notificationAbort.abort();
     this.notifyQueue = [];
     for (const timer of this.redials.values()) clearTimeout(timer);
     this.redials.clear();
+    this.clearOpenCheck();
     this.lan?.close();
     this.lan = null;
     this.lanCandidates.clear();
@@ -9865,6 +11186,8 @@ var AgentNetSocket = class extends SocketEvents {
     this.lastRelayConnectMs = null;
     this.uplink?.close();
     this.uplink = null;
+    clearTimeout(this.switchTimer);
+    this.closeRetiredUplinks();
     for (const peer of this.peers.values()) {
       if (peer.presenceWait) clearTimeout(peer.presenceWait);
       peer.channel.close();
@@ -9878,6 +11201,7 @@ var AgentNetSocket = class extends SocketEvents {
     this.pendingInitialRetryPeers.clear();
     this.pendingBytes = 0;
     this.sentRequests.clear();
+    this.writtenRequests.clear();
     const transportClosed = this.transport?.close() ?? Promise.resolve();
     this.observeShutdown(transportClosed, this.dialing.values());
     void Promise.all([transportClosed.catch(() => void 0), code]).then(([, status]) => this.emit("close", status, ""));
@@ -10115,23 +11439,23 @@ function pickNextCandidates(candidates, probed, limit, initial = []) {
   const total = candidates.length;
   if (total === 0 || targets.length >= limit) return targets;
   const selected = new Set(targets.map(candidateKey));
-  for (const key3 of selected) probed.add(key3);
+  for (const key2 of selected) probed.add(key2);
   for (const candidate of candidates) {
     if (targets.length >= limit) break;
-    const key3 = candidateKey(candidate);
-    if (probed.has(key3) || selected.has(key3)) continue;
-    selected.add(key3);
-    probed.add(key3);
+    const key2 = candidateKey(candidate);
+    if (probed.has(key2) || selected.has(key2)) continue;
+    selected.add(key2);
+    probed.add(key2);
     targets.push(candidate);
   }
   if (targets.length < limit && candidates.some((candidate) => !selected.has(candidateKey(candidate)))) {
     probed.clear();
     for (const candidate of candidates) {
       if (targets.length >= limit) break;
-      const key3 = candidateKey(candidate);
-      if (selected.has(key3)) continue;
-      selected.add(key3);
-      probed.add(key3);
+      const key2 = candidateKey(candidate);
+      if (selected.has(key2)) continue;
+      selected.add(key2);
+      probed.add(key2);
       targets.push(candidate);
     }
   }
@@ -10843,9 +12167,9 @@ function normalizeCandidates(found, publicOnly) {
   const seen = /* @__PURE__ */ new Set();
   const rank = (item) => candidatePriorityRank(item.address, item.interfaceName);
   return found.filter((item) => item.address.length <= 128 && (!publicOnly || !isPrivateCandidateAddress(item.address))).sort((a, b) => rank(a) - rank(b)).filter(({ address, port }) => {
-    const key3 = `${address}|${port}`;
-    if (seen.has(key3)) return false;
-    seen.add(key3);
+    const key2 = `${address}|${port}`;
+    if (seen.has(key2)) return false;
+    seen.add(key2);
     return true;
   }).slice(0, BATCH_SIZE * MAX_BATCHES).map(({ address, port }) => ({ address, port }));
 }
@@ -11657,9 +12981,9 @@ var Endpoint = class _Endpoint extends EventEmitter {
       for (; ; ) {
         const id = this.call((core) => core.accept()) >>> 0;
         if (id === 0) break;
-        const key3 = this.call((core, io) => core.conn_remote_static(id) === PUBLIC_KEY_LEN ? io().slice(0, PUBLIC_KEY_LEN) : null);
-        if (!key3) continue;
-        const connection = new Connection(this, id, false, key3);
+        const key2 = this.call((core, io) => core.conn_remote_static(id) === PUBLIC_KEY_LEN ? io().slice(0, PUBLIC_KEY_LEN) : null);
+        if (!key2) continue;
+        const connection = new Connection(this, id, false, key2);
         this.connections.set(id, connection);
         this.emit("connection", connection);
       }
@@ -11850,9 +13174,9 @@ var Endpoint = class _Endpoint extends EventEmitter {
     };
     const handle = () => this.nextHandle++;
     const keyOf = (id) => {
-      const key3 = this.keys.get(id);
-      if (!key3) throw new Error(`unknown key ${id}`);
-      return key3;
+      const key2 = this.keys.get(id);
+      if (!key2) throw new Error(`unknown key ${id}`);
+      return key2;
     };
     return {
       random: (ptr, len) => {
@@ -11880,8 +13204,8 @@ var Endpoint = class _Endpoint extends EventEmitter {
       sha256: (ptr, len, out) => {
         memory().set(createHash("sha256").update(bytes(ptr, len)).digest(), out);
       },
-      hmac_sha256: (key3, ptr, len, out) => {
-        memory().set(createHmac("sha256", bytes(key3, 32)).update(bytes(ptr, len)).digest(), out);
+      hmac_sha256: (key2, ptr, len, out) => {
+        memory().set(createHmac("sha256", bytes(key2, 32)).update(bytes(ptr, len)).digest(), out);
       },
       key_new: (ptr) => {
         const id = handle();
@@ -12866,16 +14190,16 @@ import WebSocket from "ws";
 // packages/agent-net-relay/src/identity.ts
 import { createHash as createHash2, createHmac as createHmac2, createPrivateKey, createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, hkdfSync, randomBytes as randomBytes2, randomUUID, sign, timingSafeEqual, verify } from "node:crypto";
 var sha256 = (bytes) => createHash2("sha256").update(bytes).digest("base64url");
-var publicBytes = (key3) => createPublicKey2(key3).export({ format: "jwk" }).x;
+var publicBytes = (key2) => createPublicKey2(key2).export({ format: "jwk" }).x;
 function identityFromSeed(context, seed, deviceId) {
   const bytes = Buffer.from(seed, "base64url");
   if (bytes.length !== 32 || bytes.toString("base64url") !== seed || !ID_PATTERN.test(deviceId)) throw new Error("INVALID_IDENTITY_SEED");
   const derive = (label, prefix) => {
-    const key3 = Buffer.from(hkdfSync("sha256", bytes, context, label, 32));
+    const key2 = Buffer.from(hkdfSync("sha256", bytes, context, label, 32));
     try {
-      return createPrivateKey({ key: Buffer.concat([Buffer.from(prefix, "hex"), key3]), format: "der", type: "pkcs8" });
+      return createPrivateKey({ key: Buffer.concat([Buffer.from(prefix, "hex"), key2]), format: "der", type: "pkcs8" });
     } finally {
-      key3.fill(0);
+      key2.fill(0);
     }
   };
   try {
@@ -12893,23 +14217,23 @@ var SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{86}$/;
 var publicKeyCache = /* @__PURE__ */ new Map();
 var verifiedCertCache = /* @__PURE__ */ new Map();
 var verifiedDelegationCache = /* @__PURE__ */ new Map();
-function touchLru(cache, key3) {
-  const value = cache.get(key3);
+function touchLru(cache, key2) {
+  const value = cache.get(key2);
   if (value === void 0) return void 0;
-  cache.delete(key3);
-  cache.set(key3, value);
+  cache.delete(key2);
+  cache.set(key2, value);
   return value;
 }
-function setLru(cache, max, key3, value) {
-  if (cache.has(key3)) {
-    cache.delete(key3);
+function setLru(cache, max, key2, value) {
+  if (cache.has(key2)) {
+    cache.delete(key2);
   } else if (cache.size >= max) {
     const oldest = cache.keys().next().value;
     if (oldest !== void 0) cache.delete(oldest);
   }
-  cache.set(key3, value);
+  cache.set(key2, value);
 }
-var signature = (key3, text) => sign(null, Buffer.from(text), key3).toString("base64url");
+var signature = (key2, text) => sign(null, Buffer.from(text), key2).toString("base64url");
 function verifySignature(publicKey, text, value) {
   if (!KEY_PATTERN.test(publicKey) || !SIGNATURE_PATTERN.test(value)) return false;
   try {
@@ -12975,7 +14299,7 @@ function createDelegation(identity, issuerCertificate, input) {
     issuerCertificate,
     ...input.scope ? { scope: input.scope } : {}
   };
-  if (input.scope && !delegationScopeValid(input.scope)) throw new Error("INVALID_DELEGATION_SCOPE");
+  if ((input.kind === "device-share" || input.scope !== void 0) && !delegationScopeValid(input.scope)) throw new Error("INVALID_DELEGATION_SCOPE");
   return { ...unsigned, signature: signature(identity.signingPrivateKey, delegationPayload(unsigned)) };
 }
 function verifyDelegation(root, value, now = Date.now()) {
@@ -13030,16 +14354,16 @@ function isUdpRelayPacket(packet) {
   return packet.length > 0 && packet[0] >= UDP_RELAY_REGISTER && packet[0] <= UDP_RELAY_PROBE_ACK;
 }
 var macKeys = /* @__PURE__ */ new WeakMap();
-function macKey(key3) {
-  let cached = macKeys.get(key3);
+function macKey(key2) {
+  let cached = macKeys.get(key2);
   if (!cached) {
-    cached = createSecretKey2(key3);
-    macKeys.set(key3, cached);
+    cached = createSecretKey2(key2);
+    macKeys.set(key2, cached);
   }
   return cached;
 }
-function mac(key3, ...parts) {
-  const hmac = createHmac3("sha256", macKey(key3));
+function mac(key2, ...parts) {
+  const hmac = createHmac3("sha256", macKey(key2));
   for (const part of parts) hmac.update(part);
   return hmac.digest().subarray(0, MAC_BYTES);
 }
@@ -13075,11 +14399,11 @@ function verifyUdpRegisterAck(packet, credentials) {
   if (!sameMac(mac(credentials.key, packet.subarray(0, end), credentials.session), packet.subarray(end))) return null;
   return { counter: readCounter(packet, 1), proven: packet[counterEnd] === 1, cookie: Buffer.from(packet.subarray(counterEnd + 1, end)) };
 }
-function verifyUdpDown(packet, key3) {
+function verifyUdpDown(packet, key2) {
   const headerEnd = 1 + HASH_BYTES, macEnd = headerEnd + MAC_BYTES;
   if (packet[0] !== UDP_RELAY_DOWN || packet.length <= macEnd || packet.length - macEnd > MAX_DATAGRAM_BYTES) return null;
   const datagram = packet.subarray(macEnd);
-  if (!sameMac(mac(key3, packet.subarray(0, headerEnd), datagram), packet.subarray(headerEnd, macEnd))) return null;
+  if (!sameMac(mac(key2, packet.subarray(0, headerEnd), datagram), packet.subarray(headerEnd, macEnd))) return null;
   return { srcHash: Buffer.from(packet.subarray(1, headerEnd)), datagram: Buffer.from(datagram) };
 }
 function encodeUdpProbe(credentials, counter, totalBytes = UDP_RELAY_PROBE_BYTES) {
@@ -13348,8 +14672,8 @@ var AgentNetClient = class {
     const c = device?.certificate;
     return !!c && c.issuedAt <= Date.now() + 3e4 && verifyCertificate(this.rootPublicKey, c, c.issuedAt) && c.networkId === this.certificate.networkId && c.subject === this.certificate.subject;
   }
-  async connect() {
-    return this.connectWithClockRetry(false);
+  async connect(options = {}) {
+    return this.connectWithClockRetry(options.instance, false);
   }
   async probeClockOffsetFromInfo(signedOffset) {
     const controller = new AbortController();
@@ -13369,7 +14693,7 @@ var AgentNetClient = class {
       clearTimeout(timer);
     }
   }
-  async connectWithClockRetry(retriedClockSkew) {
+  async connectWithClockRetry(instance, retriedClockSkew) {
     const path = this.path("/ws");
     const signedOffset = this.clockOffsetMs();
     let sawDateHeader = false;
@@ -13387,7 +14711,7 @@ var AgentNetClient = class {
       }, (headers) => {
         const date = extractDateHeader(headers);
         if (date) this.syncClockOffsetFromDate(date, signedOffset);
-      });
+      }, instance);
     } catch (error) {
       if (!retriedClockSkew && error instanceof Error && error.message === "AGENT_NET_UPGRADE_401") {
         let clockAdjusted = this.clockOffsets.hasDiverged(this.base, signedOffset);
@@ -13395,7 +14719,7 @@ var AgentNetClient = class {
           clockAdjusted = await this.probeClockOffsetFromInfo(signedOffset);
         }
         if (clockAdjusted) {
-          return this.connectWithClockRetry(true);
+          return this.connectWithClockRetry(instance, true);
         }
       }
       throw error;
@@ -14015,9 +15339,9 @@ var AgentNetClient = class {
 };
 function udpCredentials(value) {
   if (!value || typeof value !== "object") return null;
-  const { session, key: key3, probe } = value;
-  if (typeof session !== "string" || typeof key3 !== "string") return null;
-  const sessionBytes = Buffer.from(session, "base64url"), keyBytes = Buffer.from(key3, "base64url");
+  const { session, key: key2, probe } = value;
+  if (typeof session !== "string" || typeof key2 !== "string") return null;
+  const sessionBytes = Buffer.from(session, "base64url"), keyBytes = Buffer.from(key2, "base64url");
   if (sessionBytes.length !== UDP_RELAY_SESSION_BYTES || keyBytes.length !== UDP_RELAY_KEY_BYTES) return null;
   return probe === true ? { session: sessionBytes, key: keyBytes, probe: true } : { session: sessionBytes, key: keyBytes };
 }
@@ -14045,9 +15369,14 @@ var AgentNetUplink = class _AgentNetUplink extends EventEmitter2 {
   delegations = [];
   delegationRequests = [];
   udp = null;
+  reconnectRequested = false;
   receiver = null;
   pending = [];
   pendingBytes = 0;
+  datagramGuard;
+  setDatagramGuard(guard) {
+    this.datagramGuard = guard;
+  }
   queues = /* @__PURE__ */ new Map();
   queuedBytes = 0;
   scheduled = false;
@@ -14055,10 +15384,14 @@ var AgentNetUplink = class _AgentNetUplink extends EventEmitter2 {
   executorClosed;
   rejectClose = () => {
   };
-  static async open(url, header, verifyDirectory, factory, onUnexpectedResponse, onUpgradeResponse) {
+  static async open(url, header, verifyDirectory, factory, onUnexpectedResponse, onUpgradeResponse, instance) {
     const askUdp = udpCredentialsAllowed(url);
     const socketOptions = {
-      headers: { authorization: header, ...askUdp ? { [UDP_RELAY_HEADER]: UDP_RELAY_VERSION } : {} },
+      headers: {
+        authorization: header,
+        ...askUdp ? { [UDP_RELAY_HEADER]: UDP_RELAY_VERSION } : {},
+        ...instance ? { [INSTANCE_HEADER]: instance } : {}
+      },
       maxPayload: MAX_CONTROL_BYTES
     };
     const ws = factory ? await factory(url, socketOptions) : new WebSocket(url, socketOptions);
@@ -14119,6 +15452,11 @@ var AgentNetUplink = class _AgentNetUplink extends EventEmitter2 {
         }
         try {
           const message = JSON.parse(bytes.toString("utf8"));
+          if (message.type === RECONNECT_NOTICE && established) {
+            uplink.reconnectRequested = true;
+            uplink.emit("reconnect");
+            return;
+          }
           if (!["hello", "directory"].includes(message.type) || !Array.isArray(message.devices)) throw new Error("INVALID_CONTROL");
           if (!Array.isArray(message.delegations)) throw new Error("INVALID_CONTROL");
           const requests = message.delegationRequests ?? [];
@@ -14159,7 +15497,7 @@ var AgentNetUplink = class _AgentNetUplink extends EventEmitter2 {
         let batch = [];
         let size = 2 + Buffer.byteLength(target);
         const flush = () => {
-          if (batch.length && this.ws.readyState === WebSocket.OPEN && this.ws.bufferedAmount <= 1024 * 1024) {
+          if (batch.length && this.ws.readyState === WebSocket.OPEN && this.ws.bufferedAmount <= 1024 * 1024 && this.datagramGuard?.(target) !== false) {
             try {
               this.ws.send(encodeDatagrams(target, batch));
               this.sent += batch.length;
@@ -14255,8 +15593,8 @@ var RelaySendCounters = class {
   }
   sampleDetailed(connections) {
     const peers = /* @__PURE__ */ new Map();
-    for (const { key: key3, relay, retransmitted, sent, acknowledgedBytes } of connections) {
-      const before = this.last.get(key3);
+    for (const { key: key2, relay, retransmitted, sent, acknowledgedBytes } of connections) {
+      const before = this.last.get(key2);
       const id = before?.id ?? this.nextId++;
       let relayRetransmitted = before?.relayRetransmitted ?? 0;
       let relaySent = before?.relaySent ?? 0;
@@ -14272,7 +15610,7 @@ var RelaySendCounters = class {
         relaySent += dSent;
         relayAcknowledgedBytes += dAck;
       }
-      this.last.set(key3, { id, relay, retransmitted, sent, acknowledgedBytes, relayRetransmitted, relaySent, relayAcknowledgedBytes });
+      this.last.set(key2, { id, relay, retransmitted, sent, acknowledgedBytes, relayRetransmitted, relaySent, relayAcknowledgedBytes });
       if (relay) peers.set(id, { retransmitted: relayRetransmitted, sent: relaySent, acknowledgedBytes: relayAcknowledgedBytes });
     }
     return { retransmitted: this.retransmitted, sent: this.sent, acknowledgedBytes: this.acknowledgedBytes, peers };
@@ -15033,6 +16371,14 @@ var RELAY_TLS_MAX_CONSECUTIVE_FAILURES = 2;
 var POST_ANSWER_HIGH_RTT_THRESHOLD_MS = 800;
 var POST_ANSWER_MAX_TIMEOUT_MS = 25e3;
 var POST_ANSWER_RTT_MULTIPLIER = 10;
+var DIRECT_UDP_FALLBACK_GRACE_MS = 2500;
+var DEGRADED_RTT_MARGIN_MS = 50;
+var DEGRADED_RTT_CONSECUTIVE_PONGS = 2;
+var SEND_DROP_LOG_INTERVAL_MS = 5e3;
+var PAIR_TYPE_RE = /^(host|srflx|prflx|relay)-(host|srflx|prflx|relay)$/;
+function sanitizePairType(value) {
+  return typeof value === "string" && PAIR_TYPE_RE.test(value) ? value : null;
+}
 var AgentNetWebRtcOverlay = class {
   constructor(options) {
     this.options = options;
@@ -15048,6 +16394,8 @@ var AgentNetWebRtcOverlay = class {
     this.stableResetMs = typeof options.stableResetMs === "number" && Number.isFinite(options.stableResetMs) ? Math.max(0, options.stableResetMs) : 3e4;
     this.verifySamples = typeof options.verifySamples === "number" && Number.isInteger(options.verifySamples) && options.verifySamples >= 1 ? options.verifySamples : 3;
     this.offerStaggerMs = typeof options.offerStaggerMs === "number" && Number.isFinite(options.offerStaggerMs) ? Math.max(0, options.offerStaggerMs) : 250;
+    this.directUdpFallbackGraceMs = typeof options.directUdpFallbackGraceMs === "number" && Number.isFinite(options.directUdpFallbackGraceMs) ? Math.max(0, options.directUdpFallbackGraceMs) : DIRECT_UDP_FALLBACK_GRACE_MS;
+    this.degradedRttMarginMs = typeof options.degradedRttMarginMs === "number" && Number.isFinite(options.degradedRttMarginMs) ? Math.max(0, options.degradedRttMarginMs) : DEGRADED_RTT_MARGIN_MS;
     this.now = options.now ?? (() => performance.now());
     this.offAvailability = options.runtime.onAvailabilityChanged?.((available) => {
       this.handleAvailabilityChanged(available);
@@ -15066,6 +16414,8 @@ var AgentNetWebRtcOverlay = class {
   stableResetMs;
   verifySamples;
   offerStaggerMs;
+  directUdpFallbackGraceMs;
+  degradedRttMarginMs;
   now;
   offAvailability;
   closed = false;
@@ -15081,17 +16431,19 @@ var AgentNetWebRtcOverlay = class {
   }
   attachPeer(deviceId, port) {
     if (this.closed) return;
+    const nowMs = this.now();
     const existing = this.peers.get(deviceId);
+    const preservedGraceUntil = existing?.directUdpGraceUntil !== null && existing?.directUdpGraceUntil !== void 0 && existing.directUdpGraceUntil > nowMs ? existing.directUdpGraceUntil : null;
     if (existing) {
       this.rememberRetry(existing);
       this.cleanupPeer(existing, true);
     }
     const saved = this.detachedRetries.get(deviceId);
     this.detachedRetries.delete(deviceId);
-    const nowMs = this.now();
     const hasRetry = saved !== void 0 && (saved.failures > 0 || (saved.slowerFailures ?? 0) > 0 || (saved.runtimeFailures ?? 0) > 0) && nowMs - saved.retryAt < RETRY_MEMORY_MS;
     const directPreferred = port.isDirectPreferred?.() === true || hasRetry && saved.directPreferred === true;
     const hasRelayTls = !directPreferred && saved !== void 0 && typeof saved.relayTlsUntil === "number" && saved.relayTlsUntil > nowMs;
+    const retryAt = hasRetry ? saved.retryAt : null;
     const peer = {
       deviceId,
       port,
@@ -15099,6 +16451,8 @@ var AgentNetWebRtcOverlay = class {
       peerResponds: false,
       relayPreferred: port.isRelayPreferred?.() === true,
       directPreferred,
+      directUdpAvailable: port.isDirectUdp?.() === true,
+      directUdpGraceUntil: preservedGraceUntil,
       active: false,
       route: null,
       rttMs: null,
@@ -15106,7 +16460,7 @@ var AgentNetWebRtcOverlay = class {
       slowerFailures: hasRetry ? saved.slowerFailures ?? 0 : 0,
       runtimeFailures: hasRetry ? saved.runtimeFailures ?? 0 : 0,
       negotiationFailures: hasRetry ? saved.negotiationFailures : 0,
-      retryAt: hasRetry ? saved.retryAt : null,
+      retryAt,
       icePolicyMode: hasRelayTls ? "relay-tls" : "all",
       relayTlsUntil: hasRelayTls ? saved.relayTlsUntil : null,
       relayTlsFailures: hasRelayTls ? saved.relayTlsFailures ?? 0 : 0,
@@ -15213,13 +16567,18 @@ var AgentNetWebRtcOverlay = class {
       this.startOffer(peer);
     }
   }
-  setDirectUdp(deviceId, directUdp, port) {
+  setDirectUdp(deviceId, directUdp, port, options) {
     const peer = this.peers.get(deviceId);
     if (!peer || port && peer.port !== port) return;
     if (directUdp) {
+      peer.directUdpAvailable = true;
+      peer.directUdpGraceUntil = null;
       if (peer.retryTimer) {
         clearTimeout(peer.retryTimer);
         peer.retryTimer = null;
+      }
+      if (peer.failures === 0 && peer.slowerFailures === 0) {
+        peer.retryAt = null;
       }
       if (peer.attempt) {
         this.teardownAttempt(peer, peer.attempt, true);
@@ -15228,8 +16587,18 @@ var AgentNetWebRtcOverlay = class {
       }
       return;
     }
-    if (this.options.role === "initiator" && peer.capable && peer.peerResponds && !peer.relayPreferred && !peer.port.isRelayPreferred?.() && !peer.port.isDirectUdp?.() && !peer.attempt && !peer.retryTimer) {
-      this.resumeOffer(peer);
+    const wasDirectUdp = peer.directUdpAvailable;
+    peer.directUdpAvailable = false;
+    if (wasDirectUdp && this.directUdpFallbackGraceMs > 0 && options?.bypassFallbackGrace !== true) {
+      peer.directUdpGraceUntil = this.now() + this.directUdpFallbackGraceMs;
+    }
+    if (this.options.role === "initiator" && peer.capable && peer.peerResponds && !peer.relayPreferred && !peer.port.isRelayPreferred?.() && !peer.port.isDirectUdp?.() && !peer.attempt) {
+      const graceRemaining = peer.directUdpGraceUntil === null ? 0 : Math.max(0, Math.ceil(peer.directUdpGraceUntil - this.now()));
+      if (graceRemaining > 0) {
+        this.resumeOffer(peer, this.waitsOnRuntimeOnly(peer) ? "runtime-recovery" : "control");
+        return;
+      }
+      if (!peer.retryTimer) this.resumeOffer(peer);
     }
   }
   isActive(deviceId) {
@@ -15256,8 +16625,19 @@ var AgentNetWebRtcOverlay = class {
     const attempt = peer.attempt;
     try {
       const sent = attempt.session.send(encodeRtcFrame(RTC_FRAME_DATAGRAM, datagram));
-      if (!sent && (attempt.closed || !attempt.open || !peer.active || peer.attempt !== attempt)) {
-        return false;
+      if (!sent) {
+        if (attempt.closed || !attempt.open || !peer.active || peer.attempt !== attempt) {
+          return false;
+        }
+        attempt.sendDroppedCount += 1;
+        const nowMs = this.now();
+        if (nowMs - attempt.sendDropLastLoggedAt >= SEND_DROP_LOG_INTERVAL_MS) {
+          attempt.sendDropLastLoggedAt = nowMs;
+          this.options.onLog?.(
+            "warn",
+            `agent-net webrtc(${attempt.route}) send dropped peer=${peer.deviceId.slice(0, 8)} dropped=${attempt.sendDroppedCount}`
+          );
+        }
       }
       return true;
     } catch {
@@ -15306,9 +16686,18 @@ var AgentNetWebRtcOverlay = class {
         peer.negotiationFailures = 0;
         this.resetRelayTlsState(peer);
         peer.responderCooldownUntil = 0;
+        peer.directUdpAvailable = peer.port.isDirectUdp?.() === true;
+        peer.directUdpGraceUntil = null;
         if (peer.retryTimer) {
           clearTimeout(peer.retryTimer);
           peer.retryTimer = null;
+        }
+        const attempt = peer.attempt;
+        if (attempt && attempt.open && this.options.role === "initiator") {
+          const replaceProbe = attempt.pingTimeout !== null || attempt.pendingPings.size > 0;
+          this.resetPathProbes(attempt);
+          attempt.baselineRelayRttMs = null;
+          if (replaceProbe) this.sendPing(peer, attempt);
         }
       }
       if (this.options.role === "initiator" && peer.capable && peer.peerResponds && !peer.relayPreferred && !peer.port.isRelayPreferred?.() && !peer.port.isDirectUdp?.() && !peer.attempt && (resetBackoff || peer.failures === 0 && (!peer.retryTimer || this.waitsOnRuntimeOnly(peer)))) {
@@ -15343,18 +16732,24 @@ var AgentNetWebRtcOverlay = class {
     peer.slowerFailures = 0;
     peer.runtimeFailures = 0;
     peer.retryAt = null;
+    peer.directUdpGraceUntil = null;
   }
   waitsOnRuntimeOnly(peer) {
     return peer.runtimeFailures > 0 && peer.failures === 0 && peer.slowerFailures === 0;
   }
   resumeOffer(peer, source = "control") {
     const keepRuntimeDelay = source === "control" && peer.runtimeFailures > 0;
-    if (peer.failures > 0 || peer.retryAt !== null && (peer.slowerFailures > 0 || keepRuntimeDelay)) {
-      const remaining = peer.retryAt !== null ? Math.max(0, Math.ceil(peer.retryAt - this.now())) : this.computeFailureRetryDelayMs(peer.failures, "");
-      if (remaining > 0) {
-        this.scheduleRetry(peer, remaining);
-        return;
+    const preserveRetryBackoff = peer.failures > 0 || peer.slowerFailures > 0 || keepRuntimeDelay;
+    const retryRemaining = preserveRetryBackoff ? peer.retryAt !== null ? Math.max(0, Math.ceil(peer.retryAt - this.now())) : this.computeFailureRetryDelayMs(peer.failures, "") : 0;
+    const graceRemaining = peer.directUdpGraceUntil === null ? 0 : Math.max(0, Math.ceil(peer.directUdpGraceUntil - this.now()));
+    const remaining = Math.max(retryRemaining, graceRemaining);
+    if (remaining > 0) {
+      if (source === "runtime-recovery" && this.waitsOnRuntimeOnly(peer) && peer.retryTimer) {
+        clearTimeout(peer.retryTimer);
+        peer.retryTimer = null;
       }
+      this.scheduleRetry(peer, remaining);
+      return;
     }
     this.startOffer(peer);
   }
@@ -15432,6 +16827,7 @@ var AgentNetWebRtcOverlay = class {
       peer.retryTimer = null;
     }
     peer.retryAt = null;
+    peer.directUdpGraceUntil = null;
     if (!this.isRuntimeAvailable()) {
       if (this.offAvailability === null) this.scheduleRetry(peer, this.retryBaseMs);
       return;
@@ -15565,6 +16961,8 @@ var AgentNetWebRtcOverlay = class {
       closed: false,
       offering: false,
       route: "direct",
+      pairType: null,
+      pairGeneration: null,
       icePolicyMode: "all",
       hasRelayTlsServers: false,
       postAnswerTimerArmed: false,
@@ -15584,7 +16982,10 @@ var AgentNetWebRtcOverlay = class {
       lastPongAt: this.now(),
       probeStallSince: null,
       baselineRelayRttMs: null,
-      recheckRouteMinSeq: null
+      recheckRouteMinSeq: null,
+      consecutiveSlowPongs: 0,
+      sendDroppedCount: 0,
+      sendDropLastLoggedAt: Number.NEGATIVE_INFINITY
     };
     try {
       attempt.session = this.options.runtime.create(id, {
@@ -15593,6 +16994,8 @@ var AgentNetWebRtcOverlay = class {
           attempt.open = true;
           attempt.stage = "verify";
           attempt.route = info?.route === "turn" ? "turn" : "direct";
+          attempt.pairType = sanitizePairType(info?.pairType);
+          attempt.pairGeneration = Number.isSafeInteger(info?.pairGeneration) ? info.pairGeneration : null;
           attempt.lastPongAt = this.now();
           if (this.options.role === "initiator") {
             this.sendPing(peer, attempt);
@@ -15608,24 +17011,28 @@ var AgentNetWebRtcOverlay = class {
           if (attempt.closed || peer.attempt !== attempt) return;
           this.handleDatagram(peer, attempt, frame);
         },
-        routeChanged: (route) => {
+        routeChanged: (route, info) => {
           if (attempt.closed || peer.attempt !== attempt) return;
+          const nextPairType = sanitizePairType(info?.pairType);
+          if (nextPairType !== null) attempt.pairType = nextPairType;
+          const nextPairGeneration = Number.isSafeInteger(info?.pairGeneration) ? info.pairGeneration : null;
           const normalized = route === "turn" ? "turn" : "direct";
-          if (attempt.route === normalized) return;
+          const pairChanged = nextPairGeneration !== null && nextPairGeneration !== attempt.pairGeneration;
+          if (pairChanged) {
+            attempt.pairGeneration = nextPairGeneration;
+            peer.port.onRouteChanged?.(normalized, nextPairGeneration);
+          }
+          if (attempt.route === normalized && !pairChanged) return;
           attempt.route = normalized;
+          this.resetPathProbes(attempt);
           if (!attempt.verified && attempt.open && this.options.role === "initiator") {
-            attempt.pendingPings.clear();
-            attempt.verifySamplesCollected = 0;
-            attempt.verifyBestRttMs = null;
             this.sendPing(peer, attempt);
           }
           if (peer.active) {
             this.setPeerActive(peer, true, peer.rttMs, normalized);
-            if (this.options.role === "initiator" && normalized === "turn") {
-              attempt.recheckRouteMinSeq = this.nextPingSeq + 1;
+            if (this.options.role === "initiator") {
+              attempt.recheckRouteMinSeq = normalized === "turn" ? this.nextPingSeq + 1 : null;
               this.sendPing(peer, attempt);
-            } else if (normalized === "direct") {
-              attempt.recheckRouteMinSeq = null;
             }
           }
         },
@@ -15691,7 +17098,7 @@ var AgentNetWebRtcOverlay = class {
         if (!attempt.closed && peer.attempt === attempt && peer.active) {
           this.options.onLog?.(
             "info",
-            `agent-net webrtc(${attempt.route}) responder active peer=${peer.deviceId.slice(0, 8)}`
+            `agent-net webrtc(${attempt.route}) responder active peer=${peer.deviceId.slice(0, 8)}${attempt.pairType ? ` pair=${attempt.pairType}` : ""}`
           );
         }
       } else if (this.options.role === "responder" && peer.active) {
@@ -15714,22 +17121,16 @@ var AgentNetWebRtcOverlay = class {
     }
     if (kind === RTC_FRAME_PONG) {
       if (frame.byteLength !== 9) return;
-      const key3 = nonceKey(frame.subarray(1));
-      const pending = attempt.pendingPings.get(key3);
+      const key2 = nonceKey(frame.subarray(1));
+      const pending = attempt.pendingPings.get(key2);
       if (pending === void 0) return;
-      attempt.pendingPings.delete(key3);
+      for (const [nonce, probe] of attempt.pendingPings) {
+        if (probe.seq <= pending.seq) attempt.pendingPings.delete(nonce);
+      }
       const nowMs = this.now();
       const previousPongAt = attempt.lastPongAt;
       attempt.lastPongAt = nowMs;
-      attempt.probeStallSince = null;
-      if (attempt.pingRetryTimer) {
-        clearTimeout(attempt.pingRetryTimer);
-        attempt.pingRetryTimer = null;
-      }
-      if (attempt.pingTimeout) {
-        clearTimeout(attempt.pingTimeout);
-        attempt.pingTimeout = null;
-      }
+      this.clearPingTimers(attempt);
       const rttMs = Math.max(1, Math.round(nowMs - pending.sentAt));
       if (!attempt.verified && this.options.role === "initiator") {
         if (peer.relayPreferred || peer.port.isRelayPreferred?.()) {
@@ -15770,7 +17171,7 @@ var AgentNetWebRtcOverlay = class {
           this.startKeepalive(peer, attempt);
           this.options.onLog?.(
             "info",
-            `agent-net webrtc(${attempt.route}) active peer=${peer.deviceId.slice(0, 8)} rtt=${bestRttMs}ms baselineRelay=${baseline === null ? "n/a" : `${Math.round(baseline)}ms`}`
+            `agent-net webrtc(${attempt.route}) active peer=${peer.deviceId.slice(0, 8)} rtt=${bestRttMs}ms baselineRelay=${baseline === null ? "n/a" : `${Math.round(baseline)}ms`}${attempt.pairType ? ` pair=${attempt.pairType}` : ""}`
           );
           return;
         }
@@ -15800,7 +17201,7 @@ var AgentNetWebRtcOverlay = class {
         if (attempt.recheckRouteMinSeq !== null && pending.seq >= attempt.recheckRouteMinSeq && this.options.role === "initiator") {
           attempt.recheckRouteMinSeq = null;
           const baseline = attempt.baselineRelayRttMs;
-          if (baseline !== null && rttMs > baseline + this.rttHysteresisMs) {
+          if (baseline !== null && rttMs > baseline + this.rttHysteresisMs && peer.port.isRelayAvailable?.() !== false) {
             this.options.onLog?.(
               "info",
               `agent-net webrtc(${attempt.route}) downgraded to relay after route change peer=${peer.deviceId.slice(0, 8)} rtcRtt=${rttMs}ms relayBaseline=${Math.round(baseline)}ms`
@@ -15812,6 +17213,28 @@ var AgentNetWebRtcOverlay = class {
             this.teardownAttempt(peer, attempt, true);
             this.scheduleSlowerRetry(peer);
             return;
+          }
+        }
+        if (this.options.role === "initiator" && attempt.route === "direct" && !peer.directPreferred && peer.port.isDirectPreferred?.() !== true) {
+          const baseline = attempt.baselineRelayRttMs;
+          const degradedLimit = baseline === null ? Infinity : baseline + Math.max(this.degradedRttMarginMs, this.rttHysteresisMs);
+          if (baseline !== null && rttMs > degradedLimit && peer.port.isRelayAvailable?.() !== false) {
+            attempt.consecutiveSlowPongs += 1;
+            if (attempt.consecutiveSlowPongs >= DEGRADED_RTT_CONSECUTIVE_PONGS) {
+              this.options.onLog?.(
+                "info",
+                `agent-net webrtc(${attempt.route}) downgraded to relay after rtt degradation peer=${peer.deviceId.slice(0, 8)} rtcRtt=${rttMs}ms relayBaseline=${Math.round(baseline)}ms`
+              );
+              if (peer.icePolicyMode === "relay-tls") {
+                this.resetRelayTlsState(peer, false);
+              }
+              this.sendActiveAdvisory(attempt, false);
+              this.teardownAttempt(peer, attempt, true);
+              this.scheduleSlowerRetry(peer);
+              return;
+            }
+          } else {
+            attempt.consecutiveSlowPongs = 0;
           }
         }
         if (this.options.role === "initiator" && attempt.activatedAt !== null && attempt.recheckRouteMinSeq === null && nowMs - attempt.activatedAt >= this.stableResetMs) {
@@ -15841,7 +17264,7 @@ var AgentNetWebRtcOverlay = class {
           if (!attempt.closed && peer.attempt === attempt && peer.active && (!wasActive || prevRoute !== attempt.route)) {
             this.options.onLog?.(
               "info",
-              `agent-net webrtc(${attempt.route}) responder active peer=${peer.deviceId.slice(0, 8)}`
+              `agent-net webrtc(${attempt.route}) responder active peer=${peer.deviceId.slice(0, 8)}${attempt.pairType ? ` pair=${attempt.pairType}` : ""}`
             );
           }
         } else if (attempt.responderIdleTimer) {
@@ -15868,21 +17291,39 @@ var AgentNetWebRtcOverlay = class {
       unrefTimer3(attempt.activeEchoTimer);
     }
   }
+  clearPingTimers(attempt) {
+    attempt.probeStallSince = null;
+    if (attempt.pingRetryTimer) {
+      clearTimeout(attempt.pingRetryTimer);
+      attempt.pingRetryTimer = null;
+    }
+    if (attempt.pingTimeout) {
+      clearTimeout(attempt.pingTimeout);
+      attempt.pingTimeout = null;
+    }
+  }
+  resetPathProbes(attempt) {
+    this.clearPingTimers(attempt);
+    attempt.pendingPings.clear();
+    attempt.consecutiveSlowPongs = 0;
+    attempt.verifySamplesCollected = 0;
+    attempt.verifyBestRttMs = null;
+  }
   sendPing(peer, attempt) {
     if (attempt.closed || !attempt.open) return;
     const seq = ++this.nextPingSeq;
     const nonce = makePingNonce(seq);
-    const key3 = nonceKey(nonce);
+    const key2 = nonceKey(nonce);
     if (attempt.pendingPings.size >= 8) {
       const oldest = attempt.pendingPings.keys().next().value;
       if (oldest !== void 0) attempt.pendingPings.delete(oldest);
     }
     const sentAt = this.now();
-    attempt.pendingPings.set(key3, { sentAt, seq });
+    attempt.pendingPings.set(key2, { sentAt, seq });
     try {
       const sent = attempt.session.send(encodeRtcPing(nonce));
       if (!sent) {
-        attempt.pendingPings.delete(key3);
+        attempt.pendingPings.delete(key2);
         if (attempt.verified) {
           attempt.probeStallSince ??= sentAt;
           if (sentAt - attempt.lastPongAt >= this.pingIntervalMs + this.pingTimeoutMs || sentAt - attempt.probeStallSince >= this.pingTimeoutMs) {
@@ -15977,19 +17418,12 @@ var AgentNetWebRtcOverlay = class {
       clearInterval(attempt.pingInterval);
       attempt.pingInterval = null;
     }
-    if (attempt.pingRetryTimer) {
-      clearTimeout(attempt.pingRetryTimer);
-      attempt.pingRetryTimer = null;
-    }
-    if (attempt.pingTimeout) {
-      clearTimeout(attempt.pingTimeout);
-      attempt.pingTimeout = null;
-    }
+    this.clearPingTimers(attempt);
+    attempt.pendingPings.clear();
     if (attempt.responderIdleTimer) {
       clearTimeout(attempt.responderIdleTimer);
       attempt.responderIdleTimer = null;
     }
-    attempt.pendingPings.clear();
     if (peer.attempt === attempt) peer.attempt = null;
     this.setPeerActive(peer, false, null, null);
     const closeStartedAt = this.now();
@@ -16127,9 +17561,15 @@ var AgentNetWebRtcOverlay = class {
     this.scheduleFailureRetry(peer, reason);
   }
   scheduleRetry(peer, delayMs, staggered = false) {
-    if (this.closed || peer.retryTimer) return;
+    if (this.closed) return;
+    const retryAt = this.now() + delayMs;
+    if (peer.retryTimer) {
+      if (staggered || peer.retryAt !== null && peer.retryAt >= retryAt) return;
+      clearTimeout(peer.retryTimer);
+      peer.retryTimer = null;
+    }
     if (!staggered) {
-      peer.retryAt = this.now() + delayMs;
+      peer.retryAt = retryAt;
     }
     peer.retryTimer = setTimeout(() => {
       peer.retryTimer = null;
@@ -16199,7 +17639,7 @@ var CONTROL = 67;
 var SESSION_LANE_BY_KIND = new Map(Object.entries(SESSION_LANE_KINDS).map(([lane, kind]) => [kind, lane]));
 var hex = (bytes) => Buffer.from(bytes).toString("hex");
 var CoreChannel = class {
-  constructor(connection, localCandidates, reprobeMs, canSendUdpTo, publicOnly = false, relayAddress = () => null, localRelayVia = () => null, webrtcOverlay = null, webrtcDeviceId = null, deliverWebRtcDatagram, onRelayDiagnostics, onRouteEvent, localNetwork) {
+  constructor(connection, localCandidates, reprobeMs, canSendUdpTo, publicOnly = false, relayAddress = () => null, localRelayVia = () => null, webrtcOverlay = null, webrtcDeviceId = null, deliverWebRtcDatagram, onRelayDiagnostics, onRouteEvent, localNetwork, isRelayAvailable) {
     this.connection = connection;
     this.canSendUdpTo = canSendUdpTo;
     this.publicOnly = publicOnly;
@@ -16207,6 +17647,7 @@ var CoreChannel = class {
     this.webrtcDeviceId = webrtcDeviceId;
     this.deliverWebRtcDatagram = deliverWebRtcDatagram;
     this.localNetwork = localNetwork;
+    this.isRelayAvailable = isRelayAvailable;
     this.remoteId = hex(connection.remotePublicKey);
     this.outbound = this.openDataStream();
     this.control = connection.openStream("interactive");
@@ -16410,6 +17851,7 @@ var CoreChannel = class {
         const srtt = this.stats()?.srttUs;
         return typeof srtt === "number" && srtt > 0 ? srtt / 1e3 : null;
       },
+      isRelayAvailable: () => this.isRelayAvailable?.(deviceId) !== false,
       isDirectUdp: () => {
         const address = this.connection.closed ? null : this.connection.peerAddress();
         return Boolean(address && !isLinkAddress(address));
@@ -16720,10 +18162,10 @@ var CoreChannel = class {
         for (const [lane, bytes] of this.earlySession.splice(0)) handler(lane, bytes);
         this.earlySessionBytes = 0;
       },
-      openBody: (lane, key3) => this.openBody(lane, key3),
+      openBody: (lane, key2) => this.openBody(lane, key2),
       onBody: (handler) => {
         this.bodyHandler = handler;
-        for (const [key3, bytes] of this.earlyBodies.splice(0)) handler(key3, bytes);
+        for (const [key2, bytes] of this.earlyBodies.splice(0)) handler(key2, bytes);
       },
       onDrain: (handler) => this.onDrain(handler)
     };
@@ -16737,7 +18179,7 @@ var CoreChannel = class {
     }
     return total;
   }
-  openBody(lane, key3) {
+  openBody(lane, key2) {
     if (this.events.closed) return null;
     let stream;
     try {
@@ -16747,7 +18189,7 @@ var CoreChannel = class {
     }
     const head = new Uint8Array(5);
     head[0] = SESSION_BODY_KIND;
-    new DataView(head.buffer).setUint32(1, key3, false);
+    new DataView(head.buffer).setUint32(1, key2, false);
     stream.write(head);
     this.bodyStreams.set(stream, lane);
     return {
@@ -16761,9 +18203,9 @@ var CoreChannel = class {
       }
     };
   }
-  sessionBody(key3, bytes) {
+  sessionBody(key2, bytes) {
     if (this.bodyHandler) {
-      this.bodyHandler(key3, bytes);
+      this.bodyHandler(key2, bytes);
       return;
     }
     this.earlySessionBytes += (bytes?.length ?? 0) + EARLY_BODY_EVENT_BYTES;
@@ -16771,7 +18213,7 @@ var CoreChannel = class {
       this.close();
       return;
     }
-    this.earlyBodies.push([key3, bytes && bytes.slice()]);
+    this.earlyBodies.push([key2, bytes && bytes.slice()]);
   }
   sessionData(lane, bytes) {
     if (this.sessionHandler) {
@@ -16897,6 +18339,7 @@ async function createCoreTransport(options) {
     let link = links.get(relayId);
     if (!link) {
       link = endpoint3.createLink((datagram) => {
+        if (relay?.guest?.canSend(relayId) === false) return;
         if (webrtcOverlay?.send(relayId, datagram)) return;
         if (!relayUdp?.send(relayId, datagram)) relay.uplink.send(relayId, datagram);
       }, 1);
@@ -16915,15 +18358,15 @@ async function createCoreTransport(options) {
     }
     const id = hex(publicKey);
     const source = isLinkAddress(from) ? `relay:${relayIdOf.get(from.link)}` : `${from.address}|${from.port}`;
-    const key3 = `${id}|${source}`;
+    const key2 = `${id}|${source}`;
     const now = performance.now();
-    const at = refused.get(key3);
+    const at = refused.get(key2);
     if (at !== void 0 && now - at < REFUSAL_MEMORY_MS) return false;
     const known = options.admit(id);
     const bound = !isLinkAddress(from) || options.relayIdOf?.(id) === relayIdOf.get(from.link);
     if (known && bound) return true;
     if (refused.size >= 1024) refused.clear();
-    refused.set(key3, now);
+    refused.set(key2, now);
     return false;
   };
   let stun = null;
@@ -17051,7 +18494,8 @@ async function createCoreTransport(options) {
         interfaces: fresh && udp ? readInterfaces() : localInterfaces,
         ...options.hasRoute ? { hasRoute: options.hasRoute } : {},
         ...options.routes ? { routes: options.routes } : {}
-      })
+      }),
+      (id) => relay?.isAvailable?.(id) !== false
     );
     channels.add(channel2);
     connection.once("close", () => channels.delete(channel2));
@@ -17488,6 +18932,7 @@ export {
   agentNetStunServer,
   createCoreTransport,
   createDelegation,
+  createProviderShareMembershipReader,
   delegationPayload,
   identityFromSeed,
   isAgentNetDelegationExpired,

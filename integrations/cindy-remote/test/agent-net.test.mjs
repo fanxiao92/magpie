@@ -2,7 +2,7 @@ import { classifyFailure } from "../src/diagnostics.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
-import { randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
@@ -59,7 +59,7 @@ for(const native of [true,false]) test("a signed guest reaches both peers using 
     nodes.set(id,link)
     return link
   }
-  const hello=()=>({deviceName:"fixture",platform:process.platform,appVersion:"0.1.55",remoteControlEnabled:true,
+  const hello=()=>({deviceName:"fixture",platform:process.platform,appVersion:"0.1.56",remoteControlEnabled:true,
     busy:false,capabilities:[PROVIDER_SHARE_RELAY_CAPABILITY]})
   const createTransport=options=>sdk.createCoreTransport({...options,module,udp:false,portMapping:false})
   const received=[], nativeCalls=[]
@@ -159,10 +159,10 @@ for(const native of [true,false]) test("a signed guest reaches both peers using 
   assert.equal(refreshes,1)
 })
 
-function linking({answer={ok:true,result:{route:offered()}},owner=account(),cache=new Map(), clock=()=>Date.now()}={}) {
+function linking({answer={ok:true,result:{route:offered()}},owner=account(),cache=new Map(), clock=()=>Date.now(),inUse}={}) {
   const joins=[], connects=[]
   const routes=createAgentNetRoutes(owner,{
-    now:clock,
+    now:clock, inUse,
     store:async scope=>{
       if(!cache.has(scope))cache.set(scope,{seed:seed()})
       const entry=cache.get(scope)
@@ -305,7 +305,11 @@ test("linked renewal, heartbeat and release remain on the owner socket with the 
   const task=opts()
   const run=await router.prepare(peer("owner"),share.shareId,{...task,ownerTransport:route})
   await run.invoke(REMOTE_AGENT_CHANNEL,[{op:"open",runId:task.runId}])
-  await advance(60000)
+  const phase=createHash("sha256").update(task.sessionId).digest().readUInt32BE(0)%60000
+  const due=60000+Math.ceil(phase/60000*15000)
+  await advance(due-1)
+  assert.equal(calls.filter(c=>c.op==="allocate").length,1)
+  await advance(1)
   await run.finish()
   const allocations=calls.filter(c=>c.op==="allocate")
   assert.equal(allocations.length,2)
@@ -358,4 +362,93 @@ test("a linked executor denial releases on Agent-Net without a legacy open",asyn
   assert.equal(calls[1].generation,grant.generation)
   assert.ok(calls.every(c=>c.target===peer("owner") && c.via===route))
   await router.stop()
+})
+
+test("only a confirmed online host can refresh a stale route, once, using the original device and seed",async()=>{
+  const original=linking()
+  const first=await original.routes.select(share,session)
+  original.routes.close()
+  const replacement=offered()
+  const live={...share,hostOnline:true}
+  let now=0, busy=true
+  const f=linking({owner:original.owner,cache:original.cache,answer:{ok:true,result:{route:replacement}},
+    clock:()=>now,inUse:()=>busy})
+  const old=await f.routes.select(live,session)
+  const fail=()=>Error("AGENT_NET_SHARING_HOST_UNAVAILABLE")
+  for(let i=0;i<2;i++)old.report("acquire",fail())
+  assert.equal(await f.routes.select(live,session),old)
+  old.report("acquire",fail())
+  assert.equal(await f.routes.select(live,session),old)
+  assert.equal(f.joins.length,0)
+  busy=false
+  const offline=await f.routes.select({...live,hostDeviceOnline:false},session)
+  assert.equal(old.closed,true)
+  assert.equal(f.joins.length,0)
+  const recovered=await Promise.all(Array.from({length:10},()=>f.routes.select(live,session)))
+  assert.equal(offline.closed,true)
+  const active=recovered[0]
+  assert.ok(recovered.every(t=>t===active))
+  assert.equal(f.joins.length,1)
+  assert.equal(active.identity.deviceId,first.identity.deviceId)
+  assert.equal(active.identity.signingKey,first.identity.signingKey)
+  assert.equal(active.businessSeed,first.businessSeed)
+  assert.equal(active.route.rootPublicKey,replacement.rootPublicKey)
+  old.report("acquire",{status:403})
+  assert.equal(await f.routes.select(live,session),active)
+  for(let i=0;i<3;i++)active.report("acquire",fail())
+  const same=await f.routes.select(live,session)
+  assert.equal(f.joins.length,1)
+  now=300_001
+  await f.routes.select(live,session)
+  assert.equal(f.joins.length,2)
+  assert.equal(same.closed,true)
+  f.routes.close()
+  const reboot=linking({owner:f.owner,cache:f.cache})
+  const restored=await reboot.routes.select(live,session)
+  assert.equal(restored.route.rootPublicKey,replacement.rootPublicKey)
+  assert.equal(restored.identity.transportKey,first.identity.transportKey)
+  assert.equal(reboot.joins.length,0)
+  reboot.routes.close()
+})
+
+test("a rejected delegation stops the socket without a new pairing or a new identity",async()=>{
+  for(const status of [400,403]) {
+    const f=linking()
+    const row={...share,hostOnline:true}
+    const first=await f.routes.select(row,session)
+    first.report("acquire",{status,code:"PERMISSION_DENIED"})
+    assert.ok(first.denied && first.closed)
+    await assert.rejects(f.routes.select(row,session),{code:"FORBIDDEN"})
+    assert.equal(f.joins.length,1)
+    assert.equal(f.connects.length,1)
+    assert.equal(f.cache.size,2)
+    f.routes.close()
+  }
+})
+
+test("transient outages rebuild in place while rate limits, cancellations and revoked links do not re-pair",async()=>{
+  let now=0
+  const f=linking({clock:()=>now})
+  const row={...share,hostOnline:true}
+  const first=await f.routes.select(row,session)
+  first.report("acquire",{status:429,retryAt:20000})
+  await assert.rejects(f.routes.select(row,session),{code:"NOT_CONNECTED"})
+  now=20_001
+  first.ownerFailure({name:"AbortError"})
+  first.ownerFailure({code:"NOT_CONNECTED"})
+  assert.equal(await f.routes.select(row,session),first)
+  first.ownerReady()
+  first.ownerFailure({code:"NOT_CONNECTED"})
+  assert.equal(await f.routes.select(row,session),first)
+  first.ownerFailure({code:"LINK_NOT_OPEN"})
+  const next=await f.routes.select(row,session)
+  assert.equal(first.closed,true)
+  assert.equal(first.identity.signingKey,next.identity.signingKey)
+  assert.equal(f.joins.length,1)
+  next.report("acquire",{status:404})
+  assert.equal(await f.routes.select(row,session),next)
+  next.report("acquire",{status:404})
+  await f.routes.select(row,session)
+  assert.equal(f.joins.length,2)
+  f.routes.close()
 })

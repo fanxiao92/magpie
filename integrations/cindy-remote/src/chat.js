@@ -73,6 +73,20 @@ function errorBody(error, started, diagnostics) {
   const record = diagnostics?.fail(error)
   // Pi also classifies the serialized error text. Keep timing details
   // in diagnostics and use an unambiguous terminal reason on the wire.
+  const accessLost = record?.source_code === "ACCESS_REVOKED" && record.reason === "authorization_revoked"
+  const unavailable = ["catalog_lookup","share_connect"].includes(record?.stage) &&
+    ["connection_lost","authorization_revoked"].includes(record.reason)
+  if (accessLost || unavailable) {
+    const { reason, diagnostic_id, stage } = record
+    const seconds = Math.ceil((record.catalog_backoff_ms || 0) / 1000)
+    const message = reason === "authorization_revoked"
+      ? "分享连接的授权已失效，请核对原任务进度和分享权限。已停止自动重试。"
+      : "分享的 Agent-Net 连接暂不可用，本次未发送模型请求。" +
+        (seconds ? "请在 " + seconds + " 秒后再试。" : "请稍后再试。")
+    const detail = record.open_failure_detail ? " open_detail=" + record.open_failure_detail : ""
+    return { message: message + " [diagnostic_id=" + diagnostic_id + " stage=" + stage + " reason=" + reason + detail + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false, diagnostic_id, stage }
+  }
   if (record?.reason === "agent_net_required") {
     const reason = record.reason
     return { message: "当前分享需要支持 Agent-Net 直连的组主机和执行机。请检查分享关联及执行机授权。" +

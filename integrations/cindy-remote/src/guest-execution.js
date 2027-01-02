@@ -59,10 +59,13 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     id.unref?.()
     return id
   }
-  function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport }) {
+  function createRun(owner, shareId, { runId, sessionId, model, agentKind, preferredExecutorDeviceId, ownerTransport, diagnostics }) {
     if (ownerTransport?.linked !== true) throw diagnosticError("agent_net_required")
     const task = JSON.stringify([owner, sessionId])
-    if (tasks.has(task) || runs.has(runId)) throw diagnosticError("open_queue_full")
+    if (tasks.has(task) || runs.has(runId)) {
+      diagnostics?.mark({guest_task_busy:tasks.has(task),guest_run_busy:runs.has(runId)})
+      throw diagnosticError("open_queue_full")
+    }
     tasks.add(task)
     const life = new AbortController()
     const transport = ownerTransport
@@ -70,7 +73,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     let running = false, opened = false, closeSent = false, allocating = false, ended = false
     const elapsed = start => Math.max(now() - start.monotonic, wall() - start.wall)
     const remaining = () => grant ? grant.duration - elapsed(grant) : Infinity
-    const ownerRpc = (op, timeout = 30_000) => rpc(owner, op, timeout, ownerTransport)
+    const ownerRpc = (op, timeout = 30_000, options) => rpc(owner, op, timeout, ownerTransport, options)
     async function release(row) {
       flush(owner, ownerTransport)
       const op = { op: "direct-release", sessionId, generation: row.generation }
@@ -133,7 +136,10 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       grant = row
       check()
       deadlineTimer = timer(() => void finish(expired()), remaining())
-      renewTimer = timer(() => track(renew()), Math.min(20 * 60_000, row.duration * 2 / 3) - elapsed(row))
+      const due=Math.min(20 * 60_000,row.duration * 2 / 3)
+      const phase=row.batch ? createHash("sha256").update(sessionId).digest().readUInt32BE(0) % 60_000 : 0
+      const stagger=phase/60_000 * Math.min(60_000,(row.duration-due)/2)
+      renewTimer = timer(() => track(renew()), due + stagger - elapsed(row))
       if (!heartbeat) heartbeat = timer(beat, 30_000)
       report(running, true)
     }
@@ -152,9 +158,10 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       check()
       signal.throwIfAborted()
       const start = { monotonic: now(), wall: wall() }
-      const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId, linkedShareExecutor:true,
-        ...(preferred && { preferredExecutorDeviceId: preferred }) })
-      if (result === null) throw diagnosticError("agent_net_required")
+      const result = await ownerRpc({ op: "allocate", agentKind, model, sessionId, ...(!ownerTransport.nativeShare && {linkedShareExecutor:true}),
+        ...(preferred && { preferredExecutorDeviceId: preferred }) }, 30_000,
+        {preSend:()=>{check();signal.throwIfAborted();ownerTransport.assertCurrent?.()}})
+      if (result === null) { diagnostics?.mark({grant_missing:true}); throw diagnosticError("agent_net_required") }
       if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
       const { deviceId, generation, leaseDurationMs = maxLease } = result
       try {
@@ -163,7 +170,10 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (typeof generation !== "string" || !generationId.test(generation) ||
             !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0 ||
             (result.linkedShareExecutor !== undefined && typeof result.linkedShareExecutor !== "boolean")) throw invalid()
-        if (result.linkedShareExecutor !== true) throw diagnosticError("agent_net_required")
+        if (!ownerTransport.nativeShare && result.linkedShareExecutor !== true) {
+          diagnostics?.mark({grant_link_missing:true})
+          throw diagnosticError("agent_net_required")
+        }
         const target = providerShareHostPeer(shareId, deviceId)
         const duration = Math.min(maxLease, leaseDurationMs)
         if (elapsed(start) >= duration) throw expired()
@@ -183,8 +193,9 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         next = await allocate(previous.deviceId, life.signal)
       } catch (error) {
         if (ending) return
-        if (remaining() > 1000 && transient(error)) {
-          renewTimer = timer(() => track(renew()), Math.min(10_000, remaining() / 2))
+        if (remaining() > 1000 && (transient(error) || error?.status === 429)) {
+          const retryAfter=Number.isFinite(error.retryAt) ? error.retryAt-wall() : 0
+          renewTimer = timer(() => track(renew()), Math.max(retryAfter,Math.min(10_000, remaining() / 2)))
           return
         }
         return finish(expired())
@@ -220,10 +231,10 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         caps = parseRemoteAgentCaps(raw)
         if (!caps.agents.some(a => a.kind === agentKind && a.available)) throw diagnosticError("capability_unsupported")
         if (typeof raw.directGuestExecution !== "boolean") throw invalid()
-        if (!caps.directGuestExecution) throw diagnosticError("agent_net_required")
+        if (!caps.directGuestExecution) { diagnostics?.mark({executor_direct_missing:true}); throw diagnosticError("agent_net_required") }
         arm(row)
       } catch (error) {
-        if (unsupported(error)) throw diagnosticError("agent_net_required", error)
+        if (unsupported(error)) { diagnostics?.mark({guest_rpc_unsupported:true}); throw diagnosticError("agent_net_required", error) }
         throw error
       }
     }
@@ -283,6 +294,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       try { return await bound.invoke(REMOTE_AGENT_CHANNEL, [op], timeout) }
       finally { if (op.op === "close") await bound.finish() }
     },
+    using: transport => Array.from(runs.values()).some(run => run.ownerTransport === transport),
     has: runId => runs.has(runId),
     abandon(owner, runId) {
       const run = runs.get(runId)

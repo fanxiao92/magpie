@@ -2,7 +2,7 @@ import { createBackend } from "./backend.js"
 import { untilCancelled } from "./recovery.js"
 import { turnDeadline } from "./turn-deadline.js"
 import { parseChat, chatResponse, errorResponse } from "./chat.js"
-import { clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
+import { classifyFailure, clientError, createDiagnostics, diagnosticError } from "./diagnostics.js"
 
 export const PROVIDER = "cindy-remote"
 let announced = false
@@ -13,6 +13,7 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
   const settings = { directory, ...(magpie?.holdReload && { holdReload: magpie.holdReload }), share: options.share, shareRegion: options.shareRegion }
   const backends = new Map()
   const catalogs = new Map()
+  const failures = new WeakMap()
   async function closeBackends() {
     const draining = [...backends.values()]
     backends.clear()
@@ -43,6 +44,13 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
   }
   async function catalog(backend, force, signal, diagnostics, wanted) {
     signal?.throwIfAborted()
+    const previous = failures.get(backend)
+    const remaining = previous && previous.until - now()
+    if (remaining > 0 && previous.revision === backend.catalogRevision?.()) {
+      diagnostics?.stage("catalog_lookup")
+      diagnostics?.mark({ catalog_circuit_open:true, catalog_backoff_ms:Math.ceil(remaining) })
+      throw previous.error
+    }
     let entry = catalogs.get(backend)
     if (entry?.rows && entry.revision === backend.catalogRevision?.() && now() < entry.expires) {
       if (wanted && !entry.rows.some(wanted)) force = true
@@ -59,10 +67,22 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
       entry = { controller, force, waiters: 0 }
       catalogs.set(backend, entry)
       entry.pending = Promise.resolve().then(() => backend.catalog(controller.signal, diagnostics, force)).then(rows => {
+        if (catalogs.get(backend) === entry) failures.delete(backend)
         entry.rows = rows
         entry.expires = now() + 120_000
         entry.revision = backend.catalogRevision?.()
         return rows
+      }, error => {
+        // Count completed discoveries, not callers. A cancelled or superseded
+        // refresh must never poison the next account or its fresh catalog.
+        const { reason } = classifyFailure(error, controller.signal.aborted)
+        if (catalogs.get(backend) === entry && reason === "connection_lost") {
+          const step = Math.min((previous?.step ?? -1) + 1, 4)
+          const delay = [5000,10000,30000,60000,120000][step]
+          const safe = Object.assign(new Error("Agent-Net catalog temporarily unavailable"), {code:"NOT_CONNECTED"})
+          failures.set(backend, { step, until:now()+delay, error:safe, revision:backend.catalogRevision?.() })
+        }
+        throw error
       }).finally(() => {
         delete entry.pending
         if (!entry.rows && catalogs.get(backend) === entry) catalogs.delete(backend)
@@ -77,6 +97,13 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
         signal.addEventListener("abort", abort, { once: true })
       })
       return await Promise.race([entry.pending, cancelled])
+    } catch (error) {
+      const delay = failures.get(backend)?.until - now()
+      if (delay > 0) {
+        diagnostics?.stage("catalog_lookup")
+        diagnostics?.mark({ catalog_backoff_ms:Math.ceil(delay) })
+      }
+      throw error
     } finally {
       if (abort) signal.removeEventListener("abort", abort)
       if (--entry.waiters === 0 && entry.pending) {
@@ -140,6 +167,9 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
               const route = (await catalog(backend, false, signal, diagnostic, wanted)).find(wanted)
               deadline.check()
               if (!route) throw Object.assign(diagnosticError("model_unavailable"), { status: 404 })
+              if (route.toolCall === false && (inputChat.parsed.tools?.length || inputChat.transcript.some(m=>m.role==="tool" || m.tool_calls?.length))) {
+                throw clientError("This shared ACP model accepts text only. Client tools are not authorized.",400,"unsupported_request")
+              }
               const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
               const session = headers.get("x-magpie-session")
               const sessionKey = session && session.length <= 256 ? [session, headers.get("x-magpie-subagent")] : undefined
@@ -162,9 +192,9 @@ export function createPlugin({ directory, magpie }, options = {}, deps = {}) {
         } finally { guard.finish() }
         return Object.fromEntries(rows.map(row => [row.id, { id: row.id, name: row.name,
           api: { id: row.id, npm: "@ai-sdk/openai-compatible", url: "https://cindy-remote.invalid/v1" },
-          limit: { context: row.context, output: row.output }, tool_call: true, reasoning: !!row.efforts?.length,
+          limit: { context: row.context, output: row.output }, tool_call: row.toolCall !== false, reasoning: !!row.efforts?.length,
           variants: Object.fromEntries([...(row.efforts || []), ...(row.canDisableThinking ? ["none"] : [])].map(effort => [effort, { reasoningEffort: effort }])),
-          capabilities: { toolcall: true }, tag: "Remote",
+          capabilities: { toolcall: row.toolCall !== false }, tag: "Remote",
           temperature: false, attachment: !!row.supportsImageInput,
           modalities: { input: row.supportsImageInput ? ["text", "image"] : ["text"], output: ["text"] } }]))
       },

@@ -1,3 +1,5 @@
+import { bindPluginRun, isPluginShare } from "../plugin-engine.js";
+import { listDirectories, closeDirectory } from "../provider-directory.js";
 import { diagnosticError } from "../diagnostics.js";
 import WebSocket from "ws";
 import manifest from "../../package.json" with { type: "json" };
@@ -12,7 +14,7 @@ export async function receivedShares(account, runtime, { region = account.endpoi
   if (region !== account.endpoints.region || account.guestOnly) throw diagnosticError("agent_net_required");
   const api = createProviderShareApi({ captureScope: () => ({ isCurrent: () => !signal?.aborted }),
     request: (path, options) => cindyRequest(account, runtime, path, { ...options, signal, shareList:true, diagnostics, wait }) });
-  return { shares: await api.listReceived(), endpoints: account.endpoints,
+  return { shares: await listDirectories(account, () => api.listReceived(), signal), endpoints: account.endpoints,
     authorizationScheme: "Bearer", getToken: async () => (await resolveCindyAuthorization(account, runtime, { signal }))?.auth.apiKey ?? null };
 }
 
@@ -68,8 +70,8 @@ async function pairShare(account, session, row, channel, args, signal) {
   }
 }
 
-async function invokeShare(client, peer, channel, args, timeoutMs) {
-  const result = await client.invoke(peer, { channel, args }, timeoutMs);
+async function invokeShare(client, peer, channel, args, timeoutMs, options) {
+  const result = await client.invoke(peer, { channel, args }, timeoutMs, options);
   if (!result.ok) throw Object.assign(new Error(`${result.error?.code ?? "REMOTE_ERROR"}: ${result.error?.message ?? "Remote share request failed"}`),
     { code: result.error?.code ?? "REMOTE_ERROR",
       ...(channel === REMOTE_AGENT_CHANNEL && args[0]?.op === "open"
@@ -91,6 +93,7 @@ function stopTransport(state) {
 
 export function closeSharedConnections(account) {
   closedSharedAccounts.add(account);
+  closeDirectory(account);
   const state = sharedTransports.get(account);
   if (!state) return;
   sharedTransports.delete(account);
@@ -113,6 +116,7 @@ async function readySharedPeer(account, state, peer, signal, refresh = false) {
   }
   await waitForCaller(state.online, signal);
   check();
+  state.assertCurrent?.();
   await state.authorize(peer, signal);
   check();
   if (refresh || state.opening.has(peer) || !client.isLinkReady(peer)) {
@@ -140,14 +144,18 @@ export async function connectShare(account, session, share, { signal, shared = f
   const peer = providerShareHostPeer(share.shareId, share.hostDeviceId);
   let state = shared && sharedTransports.get(account);
   if (!state) {
-    state = { session };
+    state = { session, users:new WeakMap() };
     state.routes = makeRoutes(account, {
+      inUse: transport => state.users.has(transport) || state.router.using(transport),
       makeClient: transport => shareClient(account, transport),
       bootstrap: (row, channel, args, active) => pairShare(account, state.session, row, channel, args, active),
     });
     state.router = createGuestRouter({
       ready: (target, active, refresh, transport) => readySharedPeer(account, transport, target, active, refresh),
-      rpc: (target, op, timeout, transport) => invokeShare(transport.client, target, REMOTE_AGENT_CHANNEL, [op], timeout),
+      rpc: async (target, op, timeout, transport, options) => {
+        transport.assertCurrent?.();
+        return invokeShare(transport.client, target, REMOTE_AGENT_CHANNEL, [op], timeout, options);
+      },
     });
     if (shared) sharedTransports.set(account, state);
   } else {
@@ -157,17 +165,39 @@ export async function connectShare(account, session, share, { signal, shared = f
     state.session = session;
   }
   const { router } = state;
-  let ownerTransport;
+  let ownerTransport, held = false;
+  function release() {
+    if (!held) return;
+    held = false;
+    const left = state.users.get(ownerTransport)-1;
+    if (left) state.users.set(ownerTransport,left);
+    else state.users.delete(ownerTransport);
+  }
   try {
     ownerTransport = await waitForCaller(state.routes.select(share, session), signal);
     if (ownerTransport?.linked !== true) throw diagnosticError("agent_net_required");
+    state.users.set(ownerTransport,(state.users.get(ownerTransport) || 0)+1);
+    held = true;
     await readySharedPeer(account, ownerTransport, peer, signal);
-  } catch (error) { if (!shared) stopTransport(state); throw error; }
+    ownerTransport.ownerReady?.();
+  } catch (error) {
+    release();
+    if (!signal?.aborted) ownerTransport?.ownerFailure?.(error);
+    if (!shared) stopTransport(state);
+    if (!signal?.aborted && ownerTransport?.denied) throw Object.assign(new Error("Agent-Net authorization refused"), {code:"ACCESS_REVOKED"});
+    throw error;
+  }
   const client = ownerTransport.client;
   let released = false;
   const check = () => { if (released || state.closed) throw disconnected(); };
   async function prepareRun(options) {
     check();
+    if (options.agentKind === "acp") {
+      if (!isPluginShare(share) || options.providerId !== share.providerId) throw diagnosticError("model_unavailable");
+      return { ...bindPluginRun({peer, transport:ownerTransport, signal, runId:options.runId, caps:options.engineCaps,
+        invoke:async(channel,args,timeout)=>{ownerTransport.assertCurrent?.();return invokeShare(client,peer,channel,args,timeout)},
+        reconnect:()=>readySharedPeer(account,ownerTransport,peer,signal)}), client };
+    }
     const run = await router.prepare(peer, share.shareId, { ...options, signal, ownerTransport });
     // Keep the shared upload window keyed by transport and actual executor.
     return { ...run, client:run.transport.client };
@@ -215,6 +245,7 @@ export async function connectShare(account, session, share, { signal, shared = f
       check();
     }, close: () => {
       released = true;
+      release();
       if (!shared) return stopTransport(state);
     } };
 }

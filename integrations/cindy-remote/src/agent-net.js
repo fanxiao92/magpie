@@ -4,11 +4,12 @@ import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { identityHome, resolveCindyAuthorization } from "./core/cindy-account.js"
 import { protectAgentNetRecord } from "./core/windows-cindy-store.js"
+import { membershipHealth, networkEvent, networkFailure, renewDelegation } from "./agent-net-health.js"
 import { untilCancelled } from "./recovery.js"
 
 // The route is supplied by the owner. Only the official endpoint for this
 // authenticated realm may receive an identity card, even on a cache hit.
-const origins = { cn:"https://agent-net.cindy.com.cn", global:"https://agent-net.cindy.app" }
+export const origins = { cn:"https://agent-net.cindy.com.cn", global:"https://agent-net.cindy.app" }
 const revoked = () => Object.assign(new Error("Agent-Net share is no longer authorized"), {code:"FORBIDDEN"})
 const offline = () => Object.assign(new Error("Agent-Net peer unavailable"), {code:"NOT_CONNECTED"})
 const hash = data => createHash("sha256").update(data).digest()
@@ -16,7 +17,7 @@ const coreURL = new URL("./core/cindy-upstream/agent-net-core.wasm",import.meta.
 let compiled
 export async function loadAgentNetCore() {
   if (!compiled) compiled = readFile(coreURL).then(data => {
-    if (hash(data).toString("hex") !== "e8997e2d977de0c23e925b65d08644528933a295ef768be2060d5ef50443c8fb") {
+    if (hash(data).toString("hex") !== "636aba3bb2183ad51bf8b856f2c728d5bf5285c9b6b3f70ea273bf7f7bb0dc2b") {
       throw new Error("Unexpected Cindy Agent-Net core")
     }
     return WebAssembly.compile(data)
@@ -56,7 +57,7 @@ export function createLinkStore(dir = join(identityHome(),"agent-net-v1"), prote
   }
 }
 
-async function identityCard(account, nonce, signal) {
+export async function identityCard(account, nonce, signal) {
   const auth = await resolveCindyAuthorization(account,null,{signal})
   if (!auth?.auth.apiKey) throw revoked()
   const result = await account.fetch(account.endpoints.auth+"/api/me/identity-card",{
@@ -71,7 +72,7 @@ async function identityCard(account, nonce, signal) {
 // The Device Link RPC codec accepts a WsLike. Supply the actual scoped
 // Agent-Net socket, never a legacy WebSocket with an Agent-Net flag.
 export function createAgentNetTransport({ sdk, account, identity, businessSeed, share, route, userId, makeClient,
-  loadCore = loadAgentNetCore, getCard = identityCard }) {
+  loadCore = loadAgentNetCore, getCard = identityCard, report = () => {}, connected = () => {} }) {
   const controller = new AbortController()
   const { signal } = controller
   const accountKey = account.sessionBridge.accountKey
@@ -82,7 +83,8 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
   }
   const signer = identity => ({ identity, sign:async value => sdk.signature(identity.signingPrivateKey,value),
     random:async () => randomBytes(18).toString("base64url") })
-  const business = sdk.identityFromSeed("cindy-agent-net/linked-sharing-business/1",businessSeed,account.device.id)
+  const business = sdk.identityFromSeed(share.network ? "cindy-agent-net/sharing-business/2" :
+    "cindy-agent-net/linked-sharing-business/1",businessSeed,account.device.id)
   const api = new sdk.AgentNetSharingClient({ base:server, networkId, rootPublicKey, hash, signer:signer(business),
     assertCurrent:guard, fetch:account.fetch, getIdentityCard:nonce => { guard(); return getCard(account,nonce,signal) } })
   const lease = new sdk.AgentNetSharingTransport({ client:api,applicant:signer(identity),assertCurrent:guard,
@@ -90,21 +92,34 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
     scope:{kind:"provider-share",resourceId:shareId,networkId,rootPublicKey,hostDeviceId,memberId,
       guestSubject:sdk.agentNetSharingSubject(userId,account.endpoints.region,region)} })
   const clientFor = grant => new sdk.AgentNetClient(server,identity,grant.issuerCertificate,rootPublicKey,grant,{fetch:account.fetch})
-  let socket
+  let socket, renewal, rejections=0, stable
   const connectedAt = new Map()
   const invalidate = (error,grant) => {
     if (sdk.isAgentNetGuestAuthRejection(error) || sdk.isAgentNetDelegationExpired(error)) lease.invalidate(grant)
   }
   async function open() {
     guard()
+    let phase = "acquire"
+    try {
+      const result = await connect(value => { phase = value })
+      connected()
+      return result
+    } catch (error) {
+      if (!signal.aborted) report(error?.upstreamStatus ? "identity_card" : phase, error)
+      throw error
+    }
+  }
+  async function connect(phase) {
     let grant = await lease.acquire()
     guard()
     const client = clientFor(grant)
+    phase("core")
     const module = await loadCore()
     guard()
     const stun = await discoverStun(account,server,sdk,client,signal)
     guard()
-    let current
+    phase("socket")
+    let current, watcher, replacing=false
     try {
       current = await sdk.AgentNetSocket.openWithBindings({ client,userId,scoped:true,assertCurrent:guard,lanDiscovery:false,
         onPathChanged(id,path) {
@@ -112,7 +127,17 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
           else connectedAt.delete(id)
         },
         onRelayClosed(code,_server,_local,closedGrant) {
-          if ([4401,4403,4408,4410].includes(code)) lease.invalidate(closedGrant ?? grant)
+          if (!signal.aborted && Number.isInteger(code) && code >= 1000 && code <= 4999)
+            networkEvent("relay",{outcome:"closed",close_code:code})
+          if (![4401,4403,4408,4410].includes(code))return
+          const currentGrant=watcher?.current() ?? grant
+          if(closedGrant && (closedGrant.id!==currentGrant.id || closedGrant.signature!==currentGrant.signature))return
+          if(watcher && current!==socket)return
+          lease.invalidate(currentGrant)
+          if(!watcher || replacing)return
+          clearTimeout(stable)
+          if(code!==4408 && ++rejections>=2)return report("renew",{status:403,code:"GRANT_INVALID"})
+          watcher.refresh()
         },
         bindings:{ verifyCertificate:sdk.verifyCertificate,verifyDelegation:sdk.verifyDelegation,
           createTransport:options => sdk.createCoreTransport({...options,identity:identity.transportPrivateKey,
@@ -124,29 +149,23 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
         handlers:peer=>sessions.handlers(peer) })
     } catch (error) { current?.close(); invalidate(error,grant); throw error }
     socket = current
-    let timer, ended = false
-    function schedule(retry) {
-      if (ended || signal.aborted || socket!==current) return
-      const left = grant.expiresAt-Date.now()
-      if (left<=0) { current.close(); return }
-      timer=setTimeout(renew,retry ? Math.min(5000,left) : Math.max(1000,left-60_000))
-      timer.unref?.()
-    }
-    async function renew() {
-      if (ended || socket!==current || signal.aborted) return
-      let next
-      try {
-        if (Date.now()>=grant.expiresAt) return current.close()
-        next=await lease.acquire()
+    clearTimeout(stable)
+    stable=setTimeout(()=>{ if(socket===current)rejections=0 },60_000)
+    stable.unref?.()
+    watcher=renewal=renewDelegation({grant, acquire:()=>lease.acquire(), active:()=>!signal.aborted && current===socket,
+      expire:()=>current.close(), invalidate, report,
+      connected:()=>{rejections=0;connected()},
+      replace:async next=>{
         guard()
-        if (ended || current!==socket) return
-        await current.replaceClient(clientFor(next))
-        grant=next
-        schedule(false)
-      } catch(error) { invalidate(error,next ?? grant); schedule(true) }
-    }
-    current.once("close",()=>{ended=true;clearTimeout(timer);if(socket===current){socket=undefined;connectedAt.clear()}})
-    schedule(false)
+        replacing=true
+        try {await current.replaceClient(clientFor(next));guard()}
+        finally {replacing=false}
+      }})
+    current.once("close",()=>{
+      watcher.stop()
+      if(socket===current){clearTimeout(stable);socket=undefined;connectedAt.clear()}
+    })
+    if(!watcher.valid())throw offline()
     return current
   }
   const frames=makeClient({scopedPeersOnly:true,transportAllowed:()=>!signal.aborted && account.sessionBridge.accountKey===accountKey,
@@ -167,7 +186,11 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
     log:{debug(){},info(){},warn(){},error(){}}
   })
   const client=sdk.routeSessionPeers(frames,sessions)
-  const transport={client,peers:new Set(),opening:new Map(),linked:true,
+  const transport={client,peers:new Set(),opening:new Map(),linked:true,nativeShare:!!share.network,
+    assertCurrent() {
+      guard()
+      if(renewal && !renewal.valid())throw offline()
+    },
     nativeSession:peer=>sessions.isLinkReady(peer),
     async authorize(peer,parent) {
       guard()
@@ -189,6 +212,8 @@ export function createAgentNetTransport({ sdk, account, identity, businessSeed, 
     close() {
       if(transport.closed)return
       transport.closed=true
+      clearTimeout(stable)
+      renewal?.stop()
       controller.abort()
       lease.close()
       api.close()
@@ -214,7 +239,7 @@ async function discoverStun(account,server,sdk,client,signal) {
 // Single-flight per received membership. A cached, verified route can start
 // without connecting to the legacy WebSocket at all.
 export function createAgentNetRoutes(account,{ bootstrap,makeClient,store=createLinkStore(),
-  now=Date.now,loadSdk=()=>import("./core/cindy-upstream/agent-net.js"),createTransport=createAgentNetTransport }) {
+  now=Date.now, inUse=()=>false, loadSdk=()=>import("./core/cindy-upstream/agent-net.js"),createTransport=createAgentNetTransport }) {
   const slots=new Map(), stop=new AbortController()
   let business
   const guard=()=>stop.signal.throwIfAborted()
@@ -222,45 +247,114 @@ export function createAgentNetRoutes(account,{ bootstrap,makeClient,store=create
     guard()
     const realm=account.endpoints?.region, key=account.sessionBridge?.accountKey
     if (!key || !origins[realm] || account.guestOnly || session.endpoints.region!==realm ||
-        share.owner?.region!==realm || !share.memberId || share.status!=="active") return
+        (!share.network && share.owner?.region!==realm) || !share.memberId || share.status!=="active") return
     const [accountRealm,userId]=JSON.parse(key)
     if(accountRealm!==realm || !userId)throw revoked()
     const {shareId,hostDeviceId,memberId}=share
-    const scope=JSON.stringify(["magpie-agent-net-v1",key,account.device.id,shareId,memberId,hostDeviceId])
-    const current=slots.get(scope)
-    if(current?.transport || current?.until>now())return current.transport
-    if(current?.pending)return current.pending
-    const slot={}
-    slots.set(scope,slot)
+    const network=share.network
+    const scope=network ? JSON.stringify(["magpie-native-v2",key,account.device.id,shareId,memberId,hostDeviceId,
+      network.server,network.networkId,network.rootPublicKey]) :
+      JSON.stringify(["magpie-agent-net-v1",key,account.device.id,shareId,memberId,hostDeviceId])
+    let slot=slots.get(scope)
+    if (!slot) {
+      slot={health:membershipHealth(now)}
+      slots.set(scope,slot)
+    }
+    if (slot.pending) return slot.pending
+    const {health}=slot
+    if (health.blockedUntil>now()) throw revoked()
+    if (health.retryAt>now()) throw offline()
+    if (slot.until>now()) return
+    const relink=!network && health.shouldRelink(share)
+    if (slot.transport) {
+      if (!health.rebuild && !relink && !slot.transport.closed) return slot.transport
+      // Runs may be parked between Pi tool calls. Never replace their socket.
+      if (inUse(slot.transport)) return slot.transport
+      slot.transport.close()
+      slot.transport=undefined
+      health.replaced()
+      networkEvent("rebuild",{outcome:"started",relink})
+    }
     slot.pending=(async()=>{
       const [sdk,record]=await Promise.all([loadSdk(),store(scope)])
       guard()
-      const identity=sdk.linkedTransportIdentity(shareId,record.seed,account.device.id)
-      let route=record.route
-      if(!route) {
-        const result=await bootstrap(share,sdk.PROVIDER_SHARE_AGENT_NET_LINK_CHANNEL,
-          [{version:1,signingKey:identity.signingKey,transportKey:identity.transportKey}],stop.signal)
+      const identity=network ? sdk.identityFromSeed(JSON.stringify(["cindy-agent-net/sharing-transport/2",
+        network.rootPublicKey,"provider-share",shareId]),record.seed,account.device.id) :
+        sdk.linkedTransportIdentity(shareId,record.seed,account.device.id)
+      let route=network || record.route
+      const verify=() => {
         guard()
+        if (account.sessionBridge?.accountKey!==key || share.memberId!==memberId ||
+            share.hostDeviceId!==hostDeviceId || share.status!=="active") throw revoked()
+      }
+      verify()
+      if(!route || relink) {
+        if (relink) health.beginRelink()
+        const phase=relink ? "relink" : "pair"
+        networkEvent(phase,{outcome:"started"})
+        let result
+        try {
+          result=await bootstrap(share,sdk.PROVIDER_SHARE_AGENT_NET_LINK_CHANNEL,
+            [{version:1,signingKey:identity.signingKey,transportKey:identity.transportKey}],stop.signal)
+        } catch (error) {
+          if (!stop.signal.aborted) health.failure(phase,error)
+          throw error
+        }
+        verify()
         const answer=sdk.readLinkAnswer(result)
         if(!answer.route) {
+          networkEvent(phase,{outcome:"failed",code:networkFailure({code:answer.reason}).code})
           if(["agent-net-off","relay-unsupported","CHANNEL_NOT_ALLOWED","limit-reached","rate-limited"].includes(answer.reason)) {
             slot.until=now()+(answer.retryAfterMs ?? 300_000)
             return
           }
-          if(answer.reason==="ACCESS_REVOKED" || answer.reason==="invalid")throw revoked()
+          if(answer.reason==="ACCESS_REVOKED" || answer.reason==="invalid") {
+            health.blockedUntil=now()+300_000
+            throw revoked()
+          }
           throw offline()
         }
         route=answer.route
       }
-      if(!sdk.joinRouteAcceptable(route,{base:origins[realm],realm,hostDeviceId}))throw revoked()
+      if(network) {
+        if(network.v!==2 || !Object.hasOwn(origins,network.region) || network.server!==origins[network.region] ||
+          network.hostDeviceId!==hostDeviceId || !network.networkId.startsWith("account:") ||
+          !/^[A-Za-z0-9_-]{43}$/.test(network.rootPublicKey))throw revoked()
+      } else if(!sdk.joinRouteAcceptable(route,{base:origins[realm],realm,hostDeviceId}))throw revoked()
       // The account's sharing signer and the per-share transport signer
       // have different lifetimes. Keep both stable across process upgrades.
-      business ??= store(JSON.stringify(["magpie-agent-net-business-v1",key,account.device.id]))
+      if (!network) business ??= store(JSON.stringify(["magpie-agent-net-business-v1",key,account.device.id]))
         .catch(error=>{business=undefined;throw error})
-      const [credentials]=await Promise.all([business,record.route ? undefined : record.pin(route)])
-      guard()
-      slot.transport=createTransport({sdk,account,identity,businessSeed:credentials.seed,share,route,userId,makeClient})
-      return slot.transport
+      const credentials=network ? await store(JSON.stringify(["magpie-agent-net-business-v2",key,account.device.id])) : await business
+      verify()
+      if (!network && (!record.route || relink)) {
+        if (JSON.stringify(record.route)!==JSON.stringify(route)) await record.pin(route)
+        verify()
+        health.relinked()
+        networkEvent(relink ? "relink" : "pair",{outcome:"ok"})
+      }
+      const active=()=>!stop.signal.aborted && slot.transport===transport && !transport.closed
+      const report=(phase,error)=>{
+        if (!active()) return
+        if (health.failure(phase,error)) {
+          // A refused delegation must not leave the SDK reconnecting on its own.
+          transport.denied=true
+          transport.close()
+        }
+      }
+      const transport=createTransport({sdk,account,identity,businessSeed:credentials.seed,share,route,userId,makeClient,
+        report, connected:()=>{ if(active()) health.connected() }})
+      slot.transport=transport
+      transport.ownerFailure=error=>{
+        if (!active()) return
+        if (["NOT_CONNECTED","DEVICE_OFFLINE","LINK_NOT_OPEN","INVOKE_TIMEOUT"].includes(error?.code)) {
+          if (++slot.misses>=2) health.rebuild=true
+        }
+      }
+      slot.misses=0
+      transport.ownerReady=()=>{ if(active()) slot.misses=0 }
+      networkEvent("select",{outcome:"ready",pinned:!!record.route,host_online:(share.hostDeviceOnline ?? share.hostOnline)===true})
+      return transport
     })().finally(()=>{delete slot.pending})
     return slot.pending
   }

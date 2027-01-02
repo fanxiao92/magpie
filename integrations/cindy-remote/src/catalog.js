@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 // The supplier publishes a separate model directory for each engine. Pi's
 // native directory can be much smaller than the picker shown by Cindy.
 const effortNames = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
@@ -89,4 +90,37 @@ export function thinkingForModel(model, requested = model.defaultEffort) {
     throw Object.assign(new Error("The selected thinking level is not supported by this shared model"), { status: 400, code: "unsupported_reasoning_effort" })
   }
   return { effort: requested, thinkingEnabled: true }
+}
+
+// Existing linked routes retain their short names. Native networks always get
+// a separate namespace. Keep assignments through renames and partial outages.
+export function stableAliases(load) {
+  let pending=Promise.resolve()
+  return shares=>{
+    const work=pending.then(async()=>{
+      const file=await load()
+      const entries=new Map(file.route?.aliases || [])
+      const used=new Set(entries.values()), result=new Map()
+      let changed=false
+      const ordered=[...shares].sort((a,b)=>Number(!!a.network)-Number(!!b.network) || a.shareId.localeCompare(b.shareId))
+      for(const row of ordered) {
+        const key=createHash("sha256").update(JSON.stringify([row.shareId,row.network?.networkId,row.network?.rootPublicKey])).digest("hex")
+        let alias=entries.get(key)
+        if(!alias) {
+          const base=ownerAlias(row), part=readablePart(row.providerLabel) || "provider"
+          alias=row.network || used.has(base) ? base+"/"+part : base
+          if(used.has(alias)) alias+="-"+key.slice(0,12)
+          if(used.has(alias)) throw new Error("Shared provider names collide")
+          entries.set(key,alias)
+          used.add(alias)
+          changed=true
+        }
+        result.set(row.shareId,alias)
+      }
+      if(changed)await file.pin({aliases:[...entries]})
+      return result
+    })
+    pending=work.catch(()=>{})
+    return work
+  }
 }

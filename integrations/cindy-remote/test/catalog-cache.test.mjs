@@ -82,3 +82,39 @@ test("separate accounts and fresh adoption never reuse another catalog", async (
   await plugin.auth.methods[0].authorize()
   assert.ok((await models())["model-3"])
 })
+
+test("outage has one half-open discovery, bounded backoff and no gateway retry or prompt replay",async()=>{
+  let time=0,calls=0,up=false
+  const { plugin,models }=fixture(async()=>{
+    calls++
+    if(!up) throw Object.assign(Error("private"),{code:"NOT_CONNECTED"})
+    return rows("model")
+  },()=>time)
+  const {fetch}=await plugin.auth.loader(async()=>auth)
+  const chat=()=>fetch("https://cindy-remote.invalid/v1/chat/completions",{method:"POST",
+    body:JSON.stringify({model:"model",messages:[{role:"user",content:"test"}]})})
+  for (const [i,wait] of [5000,10000,30000,60000,120000,120000].entries()) {
+    const many=await Promise.all(Array.from({length:6},()=>chat()))
+    for(const result of many) {
+      assert.equal(result.status,422)
+      assert.equal(result.headers.get("x-should-retry"),"false")
+      const {error}=await result.json()
+      assert.equal(error.reason,"connection_lost")
+      assert.equal(error.retryable,false)
+      assert.ok(!error.message.includes("private"))
+    }
+    time+=wait-1
+    await assert.rejects(models({refresh:true}),{code:"NOT_CONNECTED"})
+    assert.equal(calls,i+1)
+    time++
+  }
+  up=true
+  assert.equal((await chat()).status,200)
+  assert.equal(calls,7)
+  up=false
+  await assert.rejects(models({refresh:true}))
+  time+=5000
+  up=true
+  assert.ok((await models()).model)
+  assert.equal(calls,9)
+})

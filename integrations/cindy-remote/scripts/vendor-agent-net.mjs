@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
-const revision = "f97e6d2ee60a41a636c67592bd325312a40e6a6b"
+const revision = "225e182294b253b109e331b2edfeac017840b7b2"
 const require = createRequire(import.meta.url)
 const esbuild = require(process.argv[3] || "esbuild")
 const root = resolve(process.argv[2])
@@ -16,11 +16,12 @@ if (esbuild.version !== "0.25.12" || git("rev-parse",revision) !== revision) thr
 const dir = "packages/agent-net-core/prebuilt"
 const wasm = readFileSync(join(root,dir,"core.wasm"))
 const digest = createHash("sha256").update(wasm).digest("hex")
-if (digest !== "e8997e2d977de0c23e925b65d08644528933a295ef768be2060d5ef50443c8fb" ||
+if (digest !== "636aba3bb2183ad51bf8b856f2c728d5bf5285c9b6b3f70ea273bf7f7bb0dc2b" ||
     digest !== JSON.parse(readFileSync(join(root,dir,"manifest.json"),"utf8")).binaryDigest) throw Error("Unexpected Agent-Net core")
 const entry = [
   'export { AgentNetSessionLinks, agentNetSessionLane } from "./packages/agent-net/src/session/sessionLinks.ts"',
   'export { routeSessionPeers } from "./packages/agent-net/src/session/sessionRouting.ts"',
+  'export { createProviderShareMembershipReader } from "./packages/agent-net/src/sharingMemberships.ts"',
   'export { AgentNetSharingClient } from "./packages/agent-net/src/sharingClient.ts"',
   'export { AgentNetSharingTransport, isAgentNetDelegationExpired, isAgentNetGuestAuthRejection } from "./packages/agent-net/src/sharingTransport.ts"',
   'export { AgentNetSocket } from "./packages/agent-net/src/portableSocket.ts"',

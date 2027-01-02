@@ -503,3 +503,22 @@ Magpie 用 Windows 当前用户的 DPAPI 保护密钥和路由，保存在设备
 等待本地工具时仍保持续租和状态心跳。租约失效时客户端会停止等待，不能靠重复发送原任务恢复。
 更换宿主后，直连检查点只允许在重新获准的原执行机上关闭旧运行。正常结束、取消和宿主有序退出会尝试释放租约。
 强制终止、断电或持续断网可能阻止释放送达，此时依赖服务端租约到期回收。
+
+### 0.1.56 访客连接恢复
+
+分享明确拒绝授权时停止重试。连接连续失败后，在没有在途任务或待回传工具的情况下重建连接。
+当组主机在线且持续无法签发授权时，使用同一设备和密钥限频重新关联。目录、分配和执行仍仅使用 Agent-Net。
+目录连接失败会触发 5 至 120 秒退避，不自动重发原请求。诊断事件 agent_net_connection 仅记录连接阶段、受限错误码和状态。
+
+### Agent-Net directories and ACP in 0.1.57
+
+Keep the existing Magpie device. Read official Agent-Net memberships and
+received shares from verified network origins, including encrypted local
+pins from linked shares. Linked-only accounts keep their original pairing
+channel. No model request falls back to a legacy relay.
+
+Each share has its own catalog and a persistent public alias. An unreachable
+group does not clear a healthy one. Ordinary ACP guests use a virtual
+workspace and are advertised as text only. Use Pi with --no-tools for
+those routes. Requests with tools or tool history are rejected before
+model dispatch. A subscription can still be busy or exhausted after discovery.

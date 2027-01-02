@@ -34,14 +34,17 @@ async function preparePayload(json, caps, invoke, signal, diagnostics, connectio
 
 function rpcResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 
-export function clientOnlyReply(request, allowedModels = [], tools = []) {
+export function clientOnlyReply(request, allowedModels = [], tools = [], textGuest = false) {
   if (request.type === "model-access") return { type: "callback", value: request.model ? allowedModels.includes(request.model) : allowedModels };
   if (request.type === "callback") return { type: "callback" };
   if (request.type !== "http") return { type: "error", error: { code: "PI_CLIENT_ONLY", message: "Only declared client tool requests are supported in this session" } };
   const response = (status, body) => ({ type: "http", status, headers: [["content-type", "application/json"]],
     ...(body === undefined ? {} : { body: Buffer.from(JSON.stringify(body)).toString("base64") }) });
   if (request.path === "/cindy/mcp-prewarm") return response(200, { servers: {} });
-  if (request.path.split("?")[0] !== "/mcp/pi_client") return response(403, { error: "Client-only session" });
+  // A text-only ACP guest has an empty controller MCP server. It has no
+  // file, command, approval, or Pi tool implementation, even on a raw call.
+  if (textGuest) tools = [];
+  if (request.path.split("?")[0] !== (textGuest ? "/mcp/cindy_exec" : "/mcp/pi_client")) return response(403, { error: "Client-only session" });
   if (request.method === "GET") return response(405);
   if (request.method === "DELETE") return response(204);
   let message;
@@ -157,7 +160,7 @@ function passiveQuotaTail(pending, token) {
  * An MCP call is a completion boundary. The next request carries the client's
  * actual result in its transcript; no ambiguous paid operation is replayed. */
 export async function* askCindyShare(connection, { providerId, model, prompt, imageRows, instructions = "", signal,
-  taskId, effort, thinkingEnabled, tools = [], agentKind = "pi", applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
+  taskId, effort, thinkingEnabled, tools = [], agentKind = "pi", engineTools = false, applicationId = "pi-remote-providers", onStage = () => {}, diagnostics, recovery, pollRecovery, caps: cachedCaps, continuation, contextWindowBudget, history, openGate }) {
   const prior = continuation?.state;
   const runId = prior?.runId ?? randomUUID(), sessionId = prior?.nativeTask || history?.task || taskId || recovery?.sessionId || randomUUID(), callId = prior?.callId ?? randomUUID();
   diagnostics?.remoteRun?.(runId);
@@ -268,7 +271,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   };
   diagnostics?.stage("capabilities");
   let caps = cachedCaps ?? parse(parseRemoteAgentCaps, await invoke({ op: "caps" }));
-  if (!["pi", "codex", "claude-code"].includes(agentKind)) throw diagnosticError("capability_unsupported");
+  const plugin = agentKind === "acp", textOnly = plugin && !engineTools;
+  if (plugin ? (!caps.pluginEngines || !connection.prepareRun ||
+       (textOnly ? tools.length || imageRows?.length : !caps.pluginEngineLocalApplication || !caps.localApplication)) :
+      !["pi", "codex", "claude-code"].includes(agentKind)) throw diagnosticError("capability_unsupported");
   const payload = {
     sessionId, virtualWorkspace: true,
     ...(recovery ? { acceptsGroupSwitch: true,
@@ -277,26 +283,26 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       userPrompt: [instructions, ...(tools.length ? [
         "You are connected to a client tool bridge. Use the pi_client MCP tools for all requested file and command operations on the client's computer. The supplier's virtual workspace and sandbox describe the remote runtime, not the client's filesystem. The client enforces its own permissions when executing each tool. Use the actual client result when supplied by the bridge or in the next conversation transcript. Continue from completed tool results without repeating completed actions. Report a client permission failure only when a client tool result reports that failure.",
       ] : [])].filter(Boolean).join("\n\n"),
-      localApplication: { mcpName: "pi_client", hostToolsOnly: true,
-        storageKey: createHash("sha256").update(applicationId).digest("hex") } },
+      ...(!textOnly && {localApplication: { mcpName: "pi_client", hostToolsOnly: true,
+        storageKey: createHash("sha256").update(applicationId).digest("hex") } }) },
     workspace: { workingDir: process.platform === "win32" ? "C:\\pi-workspace" : "/pi-workspace",
       extraDirs: [], writableDirs: [], platform: process.platform, shell: process.platform === "win32" ? "powershell" : "sh", isGitRepo: false },
-    projectFiles: [], ancestorFiles: [], personal: { files: [], managedSkills: [] }, mcpServers: ["pi_client"],
+    projectFiles: [], ancestorFiles: [], personal: { files: [], managedSkills: [] }, mcpServers: textOnly ? [] : ["pi_client"],
   };
   let opened = !!prior, sent = !!prior, done = false, returned = prior?.returned ?? false, cursor = prior?.cursor ?? 0, receivedBytes = 0, pending = Buffer.alloc(0);
   const abort = () => { if (opened) void invoke({ op: "call", runId, callId: randomUUID(), method: "abort", payload: { json: [] } }).catch(() => {}); };
   let bound, mayClose = !connection.prepareRun;
   try {
     if (connection.prepareRun) {
-      bound = await connection.prepareRun({ runId, sessionId, model, agentKind, resume: !!prior,
+      bound = await connection.prepareRun({ runId, sessionId, model, agentKind, resume: !!prior, diagnostics, ...(plugin && {providerId,engineCaps:caps}),
         preferredExecutorDeviceId: history?.executorDeviceId });
       connection = bound;
       mayClose = true;
       signal = bound.signal;
       caps = bound.caps ?? caps;
-      diagnostics?.mark({ guest_direct: !!bound.executorDeviceId, guest_agent_net: bound.transport?.linked === true });
+      diagnostics?.mark({ guest_direct: plugin || !!bound.executorDeviceId, ...(plugin && {guest_acp:true, acp_text_only:textOnly}), guest_agent_net: bound.transport?.linked === true });
     }
-    if (!caps.virtualWorkspace || !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available)) {
+    if (!caps.virtualWorkspace || (plugin ? !caps.pluginEngines : !caps.localApplication || !caps.agents.some(agent => agent.kind === agentKind && agent.available))) {
       throw diagnosticError("capability_unsupported");
     }
     signal?.addEventListener("abort", abort, { once: true });
@@ -396,7 +402,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           // switch hint is still a control boundary, even mixed with text.
           if (item.t === "state") {
             hasState = true;
-            bound?.report(item.state.turnRunning);
+            bound?.report?.(item.state.turnRunning);
             if (item.state.turnRunning === false || item.state.providerGroupSwitch !== undefined) control = true;
           } else if (item.t === "event" && item.event?.type === "text") hasText = true;
           else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
@@ -473,7 +479,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               return;
             }
             await invoke({ op: "reply", runId, requestId: item.requestId,
-              payload: { json: clientOnlyReply(item.request, [model], tools) } });
+              payload: { json: clientOnlyReply(item.request, [model], tools, textOnly) } });
           } else if (!sent && ((item.t === "started" && !budgetCall) ||
               (budgetCall && item.t === "result" && item.callId === budgetCall))) {
             signal?.throwIfAborted();
@@ -520,7 +526,10 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
               if (history.compactedTool) diagnostics?.mark({tool_compact_restored:true});
             }
             const sendPayload = await preparePayload([
-                userMessage(prompt, imageRows), { toolsDisabled: tools.length === 0 },
+                // Ordinary ACP guests have no local tools. The empty MCP
+                // controller denies all calls. ACP's optional turn gate is
+                // not part of the ordinary guest send contract.
+                userMessage(prompt, imageRows), textOnly ? {} : { toolsDisabled: tools.length === 0 },
               ], caps, dispatch, signal, diagnostics, connection);
             diagnostics?.deadline?.check();
             signal?.throwIfAborted();
@@ -584,7 +593,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             }
             if (event?.type === "done" && event.turnContinuationId === undefined) done = true;
             if (done) {
-              bound?.report(false);
+              bound?.report?.(false);
               diagnostics?.mark({ terminal_seen: true });
             }
             yield awaiting.length && event?.type === "text" ? { ...event, standaloneText: true } : event;

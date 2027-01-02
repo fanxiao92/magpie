@@ -664,3 +664,67 @@ a guest, group owner and executor with the official socket and prebuilt WASM
 core. An in-memory uplink replaces the external network. The executor is
 published after allocation. These tests exercise control and execution RPCs,
 encrypted storage, cooldowns, shutdown and refusal to downgrade after denial.
+
+### Agent-Net recovery in 0.1.56
+
+A failed RPC with `ACCESS_REVOKED` is a terminal authorization error. Do not
+replay it. A 400 or 403 from the delegation endpoint stops the client and
+blocks fresh attempts for five minutes. Network timeouts alone never
+authorize a pairing. A new checkout may replace an idle socket after three
+connection failures or two failed owner handshakes. Active and parked runs
+keep their original transport. Two consecutive missing delegation responses
+(404), or three host-unavailable results, permit a new public-key exchange
+when the membership is active and its owner is online. Reuse the device,
+membership seed and business identity. Check origin, realm and host before
+updating the protected route. Limit this exchange to once every five minutes.
+Only pairing uses the association channel. There is no legacy execution path.
+
+The plugin coalesces catalog refreshes per backend. Connection failures
+back off for 5, 10, 30, 60 and then 120 seconds. A successful refresh clears
+the delay. Discovery failures before dispatch are terminal for the HTTP
+request, so a gateway retry cannot multiply the wait. The next request
+after cooldown can try again. Use the sanitized agent_net_connection events
+for the failing stage, protocol code and optional status. These events do
+not establish that a model executed.
+
+See [membership health](../../integrations/cindy-remote/src/agent-net-health.js),
+[route selection](../../integrations/cindy-remote/src/agent-net.js) and
+[catalog tests](../../integrations/cindy-remote/test/catalog-cache.test.mjs).
+
+If a cold catalog has no models, normal Pi routing cannot reach the plugin.
+The gateway's [plugin watch loop](../../internal/plugin/store.go) uses a
+[scoped refresh](../../internal/plugin/cindy_catalog.go) for a signed-in,
+empty Cindy fallback after an online wait or catalog transport failure.
+The first eligible watch tick is after 35 seconds. Subsequent retries double
+up to five minutes. A new listing with models or a permanent authorization
+error clears the retry state. It never opens a run.
+
+### Multiple authorized Agent-Net directories and plugin engines (0.1.57)
+
+[Directory discovery](../../integrations/cindy-remote/src/provider-directory.js)
+uses the upstream membership reader for official networks and verified
+account-network pins from linked shares when the server does not advertise
+membership enumeration. Each received list must be fetched again for a new
+run. A returned share never selects a server for identity cards. Conflicting
+share IDs are quarantined. The [alias map](../../integrations/cindy-remote/src/catalog.js)
+uses the same per-user protection as existing route records. Session and
+metadata scopes include network and membership. At most four independent
+group discoveries run concurrently. Failed sources cannot authorize new runs.
+
+[Transport renewal](../../integrations/cindy-remote/src/agent-net-health.js)
+rotates a verified delegation before expiry with a separate hard deadline.
+Reject stale callbacks, honor server retry hints and isolate revoked
+transports. [Task renewal](../../integrations/cindy-remote/src/guest-execution.js)
+checks cancellation before queued writes, staggers batch-capable tasks,
+and releases late grants by generation. Only linked memberships request
+the linked executor flag. Native grants still need a verified scoped peer.
+
+[Plugin-engine discovery](../../integrations/cindy-remote/src/plugin-engine.js)
+uses the host-filtered plugin listing, engine availability, the exact provider
+and the shared guest capability. Ordinary ACP tasks use a virtual workspace
+on the authorized provider peer. An empty controller MCP server exposes no
+executable tools or permissions. An application bridge requires affirmative
+controller and engine support. Requests with tools on a text-only route
+return HTTP 400. Diagnostics distinguish guest_acp and acp_text_only from
+guest_agent_net. A subscription can be unavailable after discovery. Never
+replay a failed request elsewhere. See [network regressions](../../integrations/cindy-remote/test/multi-network.test.mjs).

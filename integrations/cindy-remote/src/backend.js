@@ -18,7 +18,10 @@ import { createCindySessionBridge } from "./core/cindy-session.js"
 import { createCindyAccount, loadCindyDevice, CINDY_CN } from "./core/cindy-account.js"
 import { receivedShares, connectShare, closeSharedConnections } from "./core/cindy-shares.js"
 import { askCindyShare } from "./core/cindy-agent.js"
-import { sharedModels, shareRouteAliases, thinkingForModel } from "./catalog.js"
+import { boundedMap } from "./provider-directory.js"
+import { createLinkStore } from "./agent-net.js"
+import { pluginModels, isPluginShare } from "./plugin-engine.js"
+import { sharedModels, shareRouteAliases, stableAliases, thinkingForModel } from "./catalog.js"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, parseRemoteAgentPollResult } from "./core/cindy-upstream/link.js"
 import { classifyFailure, clientError, diagnosticError } from "./diagnostics.js"
 
@@ -32,11 +35,13 @@ export async function createBackend(config, { directory, share, shareRegion, hol
     if (!["cn", "global"].includes(region)) throw new Error("shareRegion must be cn or global")
     const checkpointDir = bridge.accountKey && join(directory, "cindy-remote", "compact-v1",
       transcriptKey([bridge.accountKey, bridge.profile, bridge.sourceDeviceId, device.id, region]))
-    return shareBackend({ bridge, account, region, share, holdReload, checkpointDir })
+    const aliasFile = createLinkStore()
+    const aliases = stableAliases(()=>aliasFile(JSON.stringify(["magpie-aliases-v1",bridge.accountKey,device.id,region])))
+    return shareBackend({ bridge, account, region, share, holdReload, checkpointDir, aliases })
   } catch (error) { bridge.close(); throw error }
 }
 
-export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, list = receivedShares, connect = connectShare, authWait }) {
+export function shareBackend({ bridge, account, region, share, holdReload, checkpointDir, aliases = shareRouteAliases, list = receivedShares, connect = connectShare, authWait }) {
   const matches = row => row.status === "active" && (!share || row.shareId === share || row.owner?.displayName === share)
   async function session(signal, diagnostics) {
     try {
@@ -69,7 +74,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
     checkpoints.clear()
     throw diagnosticError("authorization_revoked")
   }
-  const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel])
+  const keyOf = row => JSON.stringify([region, row.shareId, row.hostDeviceId, row.providerId, row.owner?.displayName, row.providerLabel, row.memberId, row.network?.networkId,row.network?.rootPublicKey])
   // Keep only a share key, never the completed HTTP request or its transcript.
   const holdFor = key => async ({ runId, cursor }, parent) => {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(20_000)])
@@ -91,6 +96,12 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
     // This short-lived lease belongs to discovery, not its first waiter.
     const link = await leaseFor(current, row, sharedSignal)
     try {
+      if (isPluginShare(row)) {
+        const raw=await untilCancelled(()=>link.invoke(REMOTE_AGENT_CHANNEL,[{op:"caps"}]),sharedSignal)
+        const caps={...parseRemoteAgentCaps(raw),pluginEngineLocalApplication:raw.pluginEngineLocalApplication===true}
+        const engines=caps.pluginEngines ? await untilCancelled(()=>link.invoke("maker:list-plugin-engines",[]),sharedSignal) : []
+        return {caps,rows:pluginModels(engines,row,caps)}
+      }
       const [raw, catalog] = await untilCancelled(() => Promise.all([
         link.invoke(REMOTE_AGENT_CHANNEL, [{ op: "caps" }]), link.invoke("maker:provider:list", [])
       ]), sharedSignal)
@@ -107,12 +118,20 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       diagnostics?.stage("authorization")
       const current = await session(signal, diagnostics)
       const result = []
-      const shares = current.shares.filter(matches), aliases = shareRouteAliases(shares)
-      for (const row of shares) {
-        diagnostics?.stage("catalog_lookup")
-        const { rows } = await discover(current, row, signal, diagnostics, force)
-        for (const model of rows) result.push({ ...model, id: aliases.get(row.shareId) + model.id.slice(model.id.indexOf("/")) })
-      }
+      const shares = current.shares.filter(matches), names = await aliases(shares)
+      diagnostics?.stage("catalog_lookup")
+      const groups = await boundedMap(shares,4,async row=>{
+        const active = shares.length>1 ? AbortSignal.any([...(signal?[signal]:[]), AbortSignal.timeout(15_000)]) : signal
+        const {rows}=await discover(current,row,active,diagnostics,force)
+        return rows.map(model=>({...model, scope:keyOf(row), id:names.get(row.shareId)+model.id.slice(model.id.indexOf("/"))}))
+      })
+      signal?.throwIfAborted()
+      for(const group of groups) if(group.status==="fulfilled")result.push(...group.value)
+      const failures=groups.filter(group=>group.status==="rejected")
+      if(failures.length && !result.length)throw failures[0].reason
+      if(shares.length>1 || failures.length)console.error("[cindy-remote] "+JSON.stringify({schema:1,event:"share_catalog",
+        groups:shares.length,failed:failures.length,models:result.length,acp:result.filter(r=>r.agentKind==="acp").length,
+        text_only:result.filter(r=>r.toolCall===false).length}))
       return result
     },
     async *stream(route, request, signal, diagnostics, recovery) {
@@ -122,6 +141,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
       diagnostics?.stage("share_lookup")
       const row = current.shares.find(s => s.shareId === route.shareId && matches(s))
       if (!row) revoked()
+      if (route.scope && route.scope!==keyOf(row)) throw diagnosticError("authorization_revoked")
       diagnostics?.stage("share_connect")
       const connection = await leaseFor(current, row, signal)
       let retained = false, claimedRun
@@ -132,11 +152,14 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         }
         // Another request can refill the cache while this one backs off.
         // Require a live capabilities/catalog round trip on an open retry.
-        let { caps, rows } = await discover(current, row, signal, diagnostics, !!(recovery?.groupSwitchToken || recovery?.retryOpen))
+        let { caps, rows } = await discover(current, row, signal, diagnostics, !!(isPluginShare(row) || recovery?.groupSwitchToken || recovery?.retryOpen))
         const matchesRoute = m => m.legacyId === route.legacyId && m.model === route.model && m.agentKind === route.agentKind
         const selected = rows.find(matchesRoute)
         if (!selected) {
           throw diagnosticError("model_unavailable")
+        }
+        if (selected.toolCall===false && (request.tools?.length || request.transcript?.some(m=>m.role==="tool" || m.tool_calls?.length))) {
+          throw clientError("This shared ACP engine has no client tool permission",400,"unsupported_request")
         }
         if (request.imageTokens && !selected.supportsImageInput) {
           throw clientError("The selected Cindy model no longer accepts images", 400, "unsupported_request")
@@ -366,7 +389,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           const taskId = connection.prepareRun && attempt?.sessionId === recovery?.sessionId
             ? guestTaskId(account.device.id, region, row.shareId, request.guestSession ?? request.sessionKey) : undefined
           return askCindyShare(connection, { providerId: row.providerId, model: route.model, taskId,
-            agentKind: route.agentKind, contextWindowBudget: selected.contextWindowBudget,
+            agentKind: route.agentKind, engineTools:selected.toolCall===true, contextWindowBudget: selected.contextWindowBudget,
             prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,
             signal, diagnostics:observer, recovery: attempt, caps, continuation, history, openGate, applicationId: "magpie-cindy-remote" })
         }

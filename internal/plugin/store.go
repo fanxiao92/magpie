@@ -510,10 +510,11 @@ func checkList() bool {
 func KeepNoticing(ctx context.Context, every func() time.Duration) {
 	// what an older version kept with a token, kept without it (#8194)
 	LeaveUsersOut()
+	var catalog coldCatalog
 	for {
 		// taken before the look, so a write made during it isn't missed
 		written := filememo.Written()
-		if checkList() || noticeOptions(ctx) {
+		if checkList() || noticeOptions(ctx) || catalog.invalidate(time.Now()) {
 			// listed again now, as the Plugins page asks its host at once
 			Cached()
 		}

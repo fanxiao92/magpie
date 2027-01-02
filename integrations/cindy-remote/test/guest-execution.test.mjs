@@ -40,8 +40,8 @@ function fixture({ allocate = () => grant(), capabilities = () => caps, rpc, rea
     now: () => time, wall: () => time + drift,
     schedule: (fn, delay) => { timers.set(fn,time+delay); return fn }, clear: fn => timers.delete(fn),
     ready: async (peer, signal, refresh) => { links.push({peer, refresh}); await ready?.(peer, signal, refresh) },
-    async rpc(peer, op, timeout) {
-      calls.push({peer,...op,at:time})
+    async rpc(peer, op, timeout, transport, requestOptions) {
+      calls.push({peer,...op,at:time,...(requestOptions && {requestOptions})})
       if (op.op === "allocate") return allocate(op)
       if (op.op === "caps") return capabilities(op)
       return rpc ? rpc(peer, op, timeout) : true
@@ -396,4 +396,37 @@ test("Pi receives a non-retryable Agent-Net error with no provider details",asyn
   assert.equal(error.code,"agent_net_required")
   assert.equal(error.retryable,false)
   assert.doesNotMatch(error.message,/private-provider/)
+})
+
+test("a native Agent-Net allocation uses the scoped link and no linked upgrade flag",async()=>{
+  const f=fixture({allocate:()=>grant({linkedShareExecutor:undefined})})
+  const b=await f.prepare({...options(),ownerTransport:{linked:true,nativeShare:true}})
+  await f.advance(120_000)
+  assert.equal(f.by("allocate").length,3)
+  assert.ok(f.by("allocate").every(call=>!("linkedShareExecutor" in call)))
+  await b.finish()
+  assert.equal(f.by("direct-release").length,1)
+})
+test("task collision is reported without a second allocation",async()=>{
+  const f=fixture(),opts=options(),first=await f.prepare(opts),fields={}
+  await assert.rejects(f.prepare({...opts,runId:randomUUID(),diagnostics:{mark:v=>Object.assign(fields,v)}}))
+  assert.deepEqual(fields,{guest_task_busy:true,guest_run_busy:false})
+  assert.equal(f.by("allocate").length,1)
+  await first.finish()
+})
+
+test("withdrawn renewal cannot leave the wire queue or retain a late generation",async()=>{
+  let settle
+  const initial=grant(),late=grant()
+  const f=fixture({allocate:op=>op.preferredExecutorDeviceId ? new Promise(resolve=>settle=resolve):initial})
+  const b=await f.prepare()
+  await f.advance(60_000)
+  const queued=f.by("allocate")[1].requestOptions
+  queued.preSend()
+  await b.finish()
+  assert.throws(()=>queued.preSend())
+  settle(late)
+  await stamp()
+  assert.deepEqual(f.by("direct-release").map(c=>c.generation),[initial.generation,late.generation])
+  assert.equal(f.by("open").length,0)
 })
