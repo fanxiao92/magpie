@@ -99,6 +99,11 @@ function modeFor(error, recovery, exposed, signal) {
   // A generic Pi startup error gets one chance on the initial, unsent
   // request. It cannot extend another retry chain or borrow a send receipt.
   if (recovery.retryOpen && !recovery.sendDispatched) return undefined
+  if (recovery.startRejected) {
+    return recovery.startBusy && recovery.startClosed && recovery.canRetryStart &&
+      !recovery.sendDispatched && !recovery.resumed && !recovery.toolBoundary &&
+      failure.reason === "start_busy" ? "start_retry" : undefined
+  }
   if (recovery.startTimedOut) {
     if (recovery.startClosed && !recovery.sendDispatched && recovery.canRetryStart) return "start_retry"
     return undefined

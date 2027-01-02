@@ -101,6 +101,13 @@ function errorBody(error, started, diagnostics) {
     return { message: message + " [diagnostic_id=" + diagnostic_id + " stage=" + stage + " reason=" + reason + detail + "]",
       type:"invalid_request_error", code:reason, reason, retryable:false, diagnostic_id, stage }
   }
+  if (["start_denied","subscription_required","start_limited"].includes(record?.reason)) {
+    const { reason, diagnostic_id, stage } = record
+    const message = reason === "subscription_required" ? "远端启动失败，请分享方核对该模型的订阅。"
+      : reason === "start_limited" ? "远端启动受限，请核对模型额度或限流状态。" : "远端启动被拒绝，请核对分享权限。"
+    return {message:message + " [diagnostic_id=" + diagnostic_id + " stage=" + stage + " reason=" + reason + "]",
+      type:"invalid_request_error", code:reason, reason, retryable:false, diagnostic_id, stage}
+  }
   if (record?.reason === "agent_net_required") {
     const reason = record.reason
     return { message: "当前分享需要支持 Agent-Net 直连的组主机和执行机。请检查分享关联及执行机授权。" +

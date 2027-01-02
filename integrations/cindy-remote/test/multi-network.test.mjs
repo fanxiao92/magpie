@@ -8,6 +8,8 @@ import { shareBackend } from "../src/backend.js"
 import { bindPluginRun, pluginModels } from "../src/plugin-engine.js"
 import { clientOnlyReply } from "../src/core/cindy-agent.js"
 import { REMOTE_AGENT_CHANNEL as channel } from "../src/core/cindy-upstream/link.js"
+import { createDiagnostics } from "../src/diagnostics.js"
+import { chatResponse } from "../src/chat.js"
 import { createPlugin } from "../src/plugin.js"
 const network={v:2,server:"https://example.test",networkId:"account:fixture",region:"cn",hostDeviceId:"host",rootPublicKey:"pinned"}
 const row={shareId:randomUUID(),memberId:randomUUID(),status:"active",deviceName:"owner",owner:{displayName:"supplier",region:"cn"},hostDeviceId:"host",hostOnline:true,hostCapable:true,providerId:"builtin",providerLabel:"native"}
@@ -176,4 +178,40 @@ test("a late grant cannot revive a cancelled socket",async()=>{
   resolve({expiresAt:120_000})
   await pending
   assert.equal(f.replaced.length,0)
+})
+test("guest ACP retries a closed busy startup once and stops at a subscription refusal",async t=>{
+  const ops=[], waits=[], tasks=[]
+  const invoke=async (name,[op])=>{
+    if(name==="maker:list-plugin-engines")return [view]
+    if(op.op==="caps")return caps
+    ops.push(op.op)
+    if(op.op==="open")tasks.push(op.payload.json.sessionId)
+    if(op.op==="poll"){
+      const code=tasks.length===1?"REMOTE_AGENT_BUSY":"NO_SUBSCRIPTION"
+      const bytes=Buffer.from(JSON.stringify({t:"start-failed",error:{code,message:"private-startup"}})+"\n")
+      return {runs:[{runId:op.runs[0].runId,from:0,cursor:bytes.length,data:bytes.toString("base64")}]}
+    }
+    return {}
+  }
+  const backend=shareBackend({account:{device:{id:"fixture"}},bridge:{close(){}},region:"cn",aliases:aliases()(),
+    list:async()=>({shares:[engine]}),connect:async(_a,_s,_r,{signal}={})=>({
+      close(){},reconnect(){},invoke,prepareRun:({runId})=>bindPluginRun({runId,signal,peer:"fixture",caps,
+        transport:{linked:true},invoke,reconnect(){}})
+    })})
+  t.after(()=>backend.close())
+  backend.recovery={random:()=>0,wait:async ms=>{waits.push(ms)}}
+  const ctl=new AbortController()
+  const [route]=await backend.catalog(ctl.signal)
+  const records=[]
+  const d=createDiagnostics({write:line=>records.push(JSON.parse(line.slice(line.indexOf("{"))))})
+  const res=await chatResponse({model:route.id,messages:[{role:"user",content:"question"}]},route,backend,ctl.signal,d,"test")
+  assert.equal(records.at(-1).engine,"acp")
+  assert.equal(records.at(-1).model_send_attempts,0)
+  const body=await res.text()
+  assert.equal(res.status,422,body)
+  assert.match(body,/subscription_required/)
+  assert.doesNotMatch(body,/private-startup/)
+  assert.deepEqual(waits,[5000])
+  assert.ok(tasks[0] && tasks[0]===tasks[1])
+  assert.deepEqual(ops,["open","poll","close","open","poll","close"])
 })

@@ -743,3 +743,9 @@ may wait up to two seconds for the reservation to clear. An active writer
 (including a parked tool handoff) cannot be replaced. A late cancelled grant
 is released before ownership changes. Two empty renewal retries retain the
 original executor and never move the expiry deadline without a new grant.
+Only a structured busy or temporary startup refusal can use the single
+startup retry after a confirmed close, before a start, tool action or send.
+[Startup handling](../../integrations/cindy-remote/src/core/cindy-agent.js)
+treats an opaque unavailable response as inconclusive. Subscription, policy
+and limit failures stop the request without guessing from upstream text or
+rebuilding a native session.

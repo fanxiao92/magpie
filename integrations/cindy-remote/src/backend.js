@@ -501,7 +501,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
                 diagnostics?.deadline?.expired?.deadline_kind === "waiting_start") history.claim.release()
             // No second paid operation, even if the send receipt was lost.
             if (signal?.aborted || recovery.sendDispatched || recovery.resumed || recovery.retryOpen || recovery.openBlocked || error.status === 422) throw error
-            if (recovery.startTimedOut) {
+            if (recovery.startTimedOut || recovery.startRejected) {
               if (recovery.startClosed) request.retryBinding = { key, binding }
               throw error
             }
@@ -513,7 +513,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             if (history.checkpoint) {
               const failure = classifyFailure(error,false)
               if (!history.closed || failure.upstream_status || failure.source_code ||
-                  !["session_missing","remote_start_failed"].includes(failure.reason)) {
+                  failure.reason !== "session_missing") {
                 // A transport retry would lose the claimed binding, then send
                 // a fresh history without ever verifying the restored peer.
                 recovery.resumed = true

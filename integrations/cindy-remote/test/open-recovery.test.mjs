@@ -10,7 +10,7 @@ const fault = fields => Object.assign(new Error(secret), fields)
 const share = { shareId:"share", status:"active", providerId:"p", hostDeviceId:"host", owner:{displayName:"owner"} }
 
 // Exercise the real Chat -> backend -> open/close -> recovery path without a live relay.
-async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect, closeReceipt, probe } = {}) {
+async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onConnect, closeReceipt, probe, startFailure } = {}) {
   const calls = [], waits = [], logs = [], opens = [], sends = [], pending = new Map()
   const ctl = new AbortController()
   let lists = 0
@@ -31,7 +31,10 @@ async function fixture(t, { fail, onWait, maxAttempts, jitter = 0, onList, onCon
         if (name === "close" && closeReceipt !== undefined) return closeReceipt
         if (name === "caps") return {version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
           localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
-        if (name === "open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
+        if (name === "open") {
+          const code=startFailure?.(opens.length)
+          pending.set(op.runId,code ? [{t:"start-failed",error:{code,message:secret}}] : [{t:"started",handle:{id:"native"}}])
+        }
         if (name === "send") {
           if (!pending.has(op.runId)) pending.set(op.runId,[])
           pending.get(op.runId).push({t:"result",callId:op.callId,ok:true},
@@ -476,3 +479,38 @@ for (const mode of ["unknown","foreign","done","bad offset","negative close","ab
     if(mode==="denied") assert.equal(f.calls.includes("check"),false)
   })
 }
+test("an explicit busy startup rechecks access after confirmed closure and sends once",async t=>{
+  const f=await fixture(t,{startFailure:n=>n===1 && "REMOTE_AGENT_BUSY"})
+  assert.equal((await f.ask()).status,200)
+  assert.deepEqual(f.waits,[5000])
+  assert.equal(f.opens.length,2)
+  assert.ok(f.opens[0].payload.json.sessionId)
+  assert.equal(f.opens[0].payload.json.sessionId,f.opens[1].payload.json.sessionId)
+  assert.deepEqual(f.sends,[secret])
+  assert.equal(f.logs.at(-1).model_send_attempts,1)
+  assert.equal(f.logs.at(-1).start_cleanup_ok,true)
+})
+test("startup refusal cannot rebuild paid history or infer availability from generic errors",async t=>{
+  for(const [code,status,reason] of [
+    ["NO_SUBSCRIPTION",422,"subscription_required"],["REMOTE_AGENT_PROVIDER_NOT_ALLOWED",422,"start_denied"],
+    ["RATE_LIMITED",422,"start_limited"],["REMOTE_AGENT_UNAVAILABLE",409,"remote_start_failed"],
+    ["INTERNAL",409,"remote_start_failed"]
+  ]){
+    const f=await fixture(t,{startFailure:n=>n===2 && code})
+    assert.equal((await f.ask()).status,200)
+    f.messages.push({role:"assistant",content:"answer"},{role:"user",content:"follow up"})
+    assert.equal((await f.ask()).status,status,code)
+    assert.equal(f.logs.at(-1).reason,reason)
+    assert.equal(f.opens.length,2)
+    assert.deepEqual(f.waits,[])
+    assert.deepEqual(f.sends,[secret])
+  }
+})
+test("an unconfirmed close, repeated busy start or cancellation cannot open again",async t=>{
+  for(const [options,count] of [[{closeReceipt:{closed:false}},1],[{},2],[{onWait:ctl=>ctl.abort()},1]]){
+    const f=await fixture(t,{...options,startFailure:()=>"HOST_BUSY"})
+    assert.equal((await f.ask()).status,409)
+    assert.equal(f.opens.length,count)
+    assert.deepEqual(f.sends,[])
+  }
+})

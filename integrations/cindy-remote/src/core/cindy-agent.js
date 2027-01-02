@@ -13,6 +13,23 @@ import { boundedOnAbort } from "../turn-deadline.js";
 
 const compress = promisify(gzip);
 
+// The guest envelope may redact the cause. REMOTE_AGENT_UNAVAILABLE
+// includes revoked access. Never infer a transient error from its message.
+function startupReason(code) {
+  switch (code) {
+    case "REMOTE_AGENT_BUSY": case "HOST_BUSY": case "SERVER_BUSY":
+    case "TEMPORARILY_UNAVAILABLE": case "DIRECT_CAPACITY_FULL": case "DIRECT_QUEUE_FULL":
+      return "start_busy";
+    case "REMOTE_AGENT_PROVIDER_NOT_ALLOWED": case "REMOTE_AGENT_RESHARE_NOT_ALLOWED":
+    case "REMOTE_AGENT_ACCOUNT_CHANGED": case "UNAUTHORIZED": case "ACCESS_REVOKED":
+    case "FORBIDDEN": case "TOKEN_EXPIRED": return "start_denied";
+    case "NO_SUBSCRIPTION": case "SUBSCRIPTION_REQUIRED": case "SUBSCRIPTION_EXPIRED":
+      return "subscription_required";
+    case "RATE_LIMITED": case "USAGE_LIMIT": return "start_limited";
+    default: return "remote_start_failed";
+  }
+}
+
 // Mirror Cindy runClient: send a reference only after all gzip chunks are acknowledged.
 async function preparePayload(json, caps, invoke, signal, diagnostics, connection) {
   const text = JSON.stringify(json);
@@ -291,7 +308,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
   };
   let opened = !!prior, sent = !!prior, done = false, returned = prior?.returned ?? false, cursor = prior?.cursor ?? 0, receivedBytes = 0, pending = Buffer.alloc(0);
   const abort = () => { if (opened) void invoke({ op: "call", runId, callId: randomUUID(), method: "abort", payload: { json: [] } }).catch(() => {}); };
-  let bound, mayClose = !connection.prepareRun;
+  let bound, mayClose = !connection.prepareRun, startSeen = false;
   try {
     if (connection.prepareRun) {
       bound = await connection.prepareRun({ runId, sessionId, model, agentKind, resume: !!prior, diagnostics, ...(plugin && {providerId,engineCaps:caps}),
@@ -407,6 +424,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
           } else if (item.t === "event" && item.event?.type === "text") hasText = true;
           else if (item.t !== "event" || !["status", "thinking", "account_usage", "session_id"].includes(item.event?.type)) control = true;
           if (item.t === "started") {
+            startSeen = true;
             startup?.check();
             startup?.finish();
             startup = undefined;
@@ -425,7 +443,15 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             offeredAfterSend = sent && !!recovery.nextGroupSwitchToken;
             if (recovery.nextGroupSwitchToken) diagnostics?.mark({ group_switch_offered: true });
           }
-          if (item.t === "start-failed") throw diagnosticError("remote_start_failed", item.error);
+          if (item.t === "start-failed") {
+            const reason = startupReason(item.error.code);
+            if (recovery) {
+              recovery.startRejected = true;
+              recovery.startBusy = reason === "start_busy" && !startSeen && !sent && !quotaBlocked &&
+                !acknowledgedTool && !recovery.resumed && !signal?.aborted;
+            }
+            throw diagnosticError(reason, item.error);
+          }
           if (item.t === "cancel" && item.requestId === answeredId) throw diagnosticError("session_closed");
           if (item.t === "request") {
             if (item.requestId === answeredId) throw diagnosticError("protocol_invalid");
@@ -681,7 +707,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
         runClosed = closed;
         if (quotaRejected && closed && !signal?.aborted) recovery.quotaTask = sessionId;
         if (recovery?.openFailure) recovery.openFailure.closed = closed;
-        if (recovery?.startTimedOut) recovery.startClosed = closed;
+        if (recovery?.startTimedOut || recovery?.startRejected) recovery.startClosed = closed;
         if (closed && history) {
           history.closed = true;
           if (done && returned && nativeId) history.completed = { nativeId, task: sessionId, ...(bound?.executorDeviceId && { executorDeviceId: bound.executorDeviceId }) };
@@ -700,7 +726,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       if (summaryTimedOut || (sent && diagnostics?.beforeSummarySend && diagnostics.deadline?.expired)) {
         diagnostics.summaryState(runClosed ? "closed" : await summaryRunState(connection,runId,cursor));
       }
-      if (recovery?.startTimedOut) diagnostics?.mark({start_cleanup_ok:!!recovery.startClosed});
+      if (recovery?.startTimedOut || recovery?.startRejected) diagnostics?.mark({start_cleanup_ok:!!recovery.startClosed});
       if (recovery?.openFailure) {
         diagnostics?.mark({ open_failure_kind: recovery.openFailure.kind, open_failure_detail: recovery.openFailure.detail, open_cleanup_ok: recovery.openFailure.closed });
       }
