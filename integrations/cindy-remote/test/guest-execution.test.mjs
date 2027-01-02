@@ -329,7 +329,9 @@ test("a cancelled wait keeps the session reserved until late grant cleanup",asyn
   await sent.promise
   ctl.abort()
   await assert.rejects(original)
-  await assert.rejects(f.prepare({...opts,runId:randomUUID()}))
+  const timeout=assert.rejects(f.prepare({...opts,runId:randomUUID()}))
+  await f.advance(2000)
+  await timeout
   late.resolve(grant())
   await stamp()
   assert.equal(f.by("allocate").length,1)
@@ -474,5 +476,63 @@ test("allocation exhaustion is retryable only before tool, summary or model work
     assert.equal(response.status,key==="clean"?503:422,key)
     assert.equal(response.headers.get("retry-after"),key==="clean"?"5":null,key)
     assert.equal((await response.json()).error.retryable,key==="clean")
+  }
+})
+test("one follower waits for cleanup while another cannot start a second writer",async()=>{
+  const release=Promise.withResolvers(), opts=options(), fields={}
+  const f=fixture({rpc:(_,op)=>op.op==="direct-release"?release.promise:true})
+  const first=await f.prepare(opts), done=first.finish()
+  const second=f.prepare({...opts,runId:randomUUID(),diagnostics:{mark:v=>Object.assign(fields,v)}})
+  await assert.rejects(f.prepare({...opts,runId:randomUUID()}))
+  await f.advance(250)
+  assert.equal(f.by("allocate").length,1)
+  release.resolve(true)
+  await done
+  const next=await second
+  assert.equal(fields.guest_wait_ms,250)
+  assert.equal(f.by("allocate").length,2)
+  await next.finish()
+  assert.equal(f.timers.size,0)
+})
+test("concurrent admissions share the decision without sharing the live grant",async()=>{
+  const late=Promise.withResolvers(),opts=options(),f=fixture({allocate:()=>late.promise})
+  const first=f.prepare(opts)
+  const duplicate=assert.rejects(f.prepare({...opts,runId:randomUUID()}),e=>classifyFailure(e).reason==="open_queue_full")
+  late.resolve(grant())
+  const b=await first
+  await duplicate
+  assert.equal(f.by("allocate").length,1)
+  await b.finish()
+  assert.equal(f.timers.size,0)
+})
+test("cancel or shutdown while awaiting release cannot dispatch a new allocation",async()=>{
+  for(const stop of [false,true]){
+    const ctl=new AbortController(),release=Promise.withResolvers(),opts=options()
+    const f=fixture({rpc:()=>release.promise})
+    const first=await f.prepare(opts),done=first.finish()
+    const queued=assert.rejects(f.prepare({...opts,runId:randomUUID(),signal:ctl.signal}))
+    if(stop)void f.router.stop()
+    else ctl.abort()
+    await queued
+    release.resolve(true)
+    await done
+    assert.equal(f.by("allocate").length,1)
+    assert.equal(f.timers.size,0)
+  }
+})
+test("empty renewal keeps the original deadline and affinity, with bounded retries",async()=>{
+  for(const recovers of [true,false]){
+    let n=0
+    const first=grant(),next=grant(),f=fixture({allocate:()=>++n===1?first:recovers&&n===3?next:null})
+    const b=await f.prepare()
+    await b.invoke(channel,[{op:"open"}])
+    await f.advance(81_000)
+    assert.equal(b.signal.aborted,!recovers)
+    assert.equal(f.by("allocate").length,recovers?3:4)
+    assert.ok(f.by("allocate").slice(1).every(c=>c.preferredExecutorDeviceId==="executor"))
+    assert.equal(f.by("open").length,1)
+    await b.finish()
+    assert.deepEqual(f.by("direct-release").map(c=>c.generation),[recovers?next.generation:first.generation])
+    assert.equal(f.timers.size,0)
   }
 })

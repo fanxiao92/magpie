@@ -738,3 +738,8 @@ A temporary catalog disconnect or exhausted empty assignment before any
 dispatch returns 503 with Retry-After. Pending tools, resumed runs and
 summary work remain protected. Access revocation and explicit lack of
 Agent-Net capability keep their non-retryable responses.
+A task has one writer. During admission or teardown one independent caller
+may wait up to two seconds for the reservation to clear. An active writer
+(including a parked tool handoff) cannot be replaced. A late cancelled grant
+is released before ownership changes. Two empty renewal retries retain the
+original executor and never move the expiry deadline without a new grant.

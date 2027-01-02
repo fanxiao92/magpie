@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { REMOTE_AGENT_CHANNEL, parseRemoteAgentCaps, providerShareHostPeer } from "./core/cindy-upstream/link.js"
-import { diagnosticError } from "./diagnostics.js"
+import { classifyFailure, diagnosticError } from "./diagnostics.js"
 import { untilCancelled } from "./recovery.js"
 
 const maxLease = 30 * 60_000
@@ -26,7 +26,8 @@ export function guestTaskId(deviceId, region, shareId, sessionKey) {
 // A run can survive HTTP/tool boundaries but never changes transports.
 export function createGuestRouter({ rpc, ready, now = () => performance.now(), wall = Date.now,
   schedule = setTimeout, clear = clearTimeout, random = Math.random }) {
-  const runs = new Map(), tasks = new Set(), pending = new Set()
+  const runs = new Map(), tasks = new Map(), pending = new Set()
+  const shutdown = new AbortController()
   let closing = false
   const batches = new Map()
   function flush(owner, transport) {
@@ -80,7 +81,14 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       diagnostics?.mark({guest_task_busy:tasks.has(task),guest_run_busy:runs.has(runId)})
       throw diagnosticError("open_queue_full")
     }
-    tasks.add(task)
+    // One writer per owner/task. A follower can wait for a failed admission
+    // or a closing writer, but must never borrow a live grant or tool run.
+    const slot = { phase:"authorizing" }
+    tasks.set(task, slot)
+    function dropSlot() {
+      tasks.delete(task)
+      slot.wake?.()
+    }
     const life = new AbortController()
     const transport = ownerTransport
     let grant, peer, caps, ending, renewTimer, deadlineTimer, heartbeat
@@ -110,6 +118,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     }
     function finish(reason) {
       if (ending) return ending
+      slot.phase = "closing"
       clear(renewTimer)
       clear(deadlineTimer)
       clear(heartbeat)
@@ -128,7 +137,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }).finally(() => {
         runs.delete(runId)
         ended = true
-        if (!allocating) tasks.delete(task)
+        if (!allocating) dropSlot()
       })
       if (reason) life.abort(reason)
       return track(ending)
@@ -177,7 +186,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
       }
       finally {
         allocating = false
-        if (ended) tasks.delete(task)
+        if (ended) dropSlot()
       }
     }
     async function requestGrant(preferred, signal) {
@@ -212,6 +221,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         throw error
       }
     }
+    let emptyRenewals = 0
     async function renew() {
       if (ending) return
       const previous = grant
@@ -220,7 +230,9 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         next = await allocate(previous.deviceId, life.signal)
       } catch (error) {
         if (ending) return
-        if (remaining() > 1000 && (transient(error) || error?.status === 429)) {
+        const empty = classifyFailure(error).reason === "grant_unavailable"
+        // Keep the existing deadline and executor while the owner recovers.
+        if (remaining() > 1000 && (transient(error) || error?.status === 429 || (empty && ++emptyRenewals <= 2))) {
           const retryAfter=Number.isFinite(error.retryAt) ? error.retryAt-wall() : 0
           renewTimer = timer(() => track(renew()), Math.max(retryAfter,Math.min(10_000, remaining() / 2)))
           return
@@ -232,6 +244,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (next.target !== peer) throw expired()
         await ready(peer, life.signal, true, transport)
         check()
+        emptyRenewals = 0
         arm(next)
       } catch {
         const end = finish(expired())
@@ -260,6 +273,8 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (typeof raw.directGuestExecution !== "boolean") throw invalid()
         if (!caps.directGuestExecution) { diagnostics?.mark({executor_direct_missing:true}); throw diagnosticError("agent_net_required") }
         arm(row)
+        slot.phase = "active"
+        slot.wake?.()
       } catch (error) {
         if (unsupported(error)) { diagnostics?.mark({guest_rpc_unsupported:true}); throw diagnosticError("agent_net_required", error) }
         throw error
@@ -301,6 +316,25 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
         if (!run || run.owner !== owner || run.ownerTransport !== options.ownerTransport || run.sessionId !== sessionId || run.agentKind !== agentKind || run.model !== model) throw stopped()
         return run.bind(signal)
       }
+      const slot = tasks.get(JSON.stringify([owner, sessionId]))
+      if (slot && slot.phase !== "active" && !slot.wake && !runs.has(runId)) {
+        const active = signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal
+        const start = now()
+        try {
+          await new Promise((resolve, reject) => {
+            const abort = () => { clear(id); reject(active.reason) }
+            const done = () => { active.removeEventListener("abort", abort); resolve() }
+            const id = schedule(done, 2000)
+            slot.wake = () => { clear(id); done() }
+            active.addEventListener("abort", abort, { once:true })
+          })
+        } finally {
+          delete slot.wake
+          options.diagnostics?.mark({guest_wait_ms:Math.round(now() - start)})
+        }
+        active.throwIfAborted()
+      }
+      // Recheck both keys atomically with reservation, also after a timeout.
       const run = createRun(owner, shareId, options)
       const active = signal ? AbortSignal.any([signal, run.life.signal]) : run.life.signal
       try {
@@ -329,6 +363,7 @@ export function createGuestRouter({ rpc, ready, now = () => performance.now(), w
     },
     stop() {
       closing = true
+      shutdown.abort(stopped())
       for (const run of runs.values()) void run.finish(stopped())
       if (pending.size) return Promise.allSettled([...pending])
     }
