@@ -90,7 +90,22 @@ export function createContinuations({ now = () => performance.now(), schedule = 
       const entry = parked.get(id)
       if (!entry) return
       if (now() >= entry.expires) return remove(id, entry, "expired")
+      // Another branch can reuse a call ID. It has no authority to
+      // release the active guest writer or invalidate its pending result.
+      if (entry.state.executorDeviceId && entry.fingerprint !== fingerprint) return
       return remove(id, entry, entry.fingerprint === fingerprint ? "claimed" : "mismatch")
+    },
+    // A direct guest cannot open a second writer while this tool is parked.
+    // Return only the native binding. The caller must spend the receipt and
+    // detach this exact entry synchronously before attempting a close.
+    guestFollowup(id, fingerprint, task) {
+      const entry = parked.get(id)
+      if (!task || !entry || entry.fingerprint !== fingerprint || now() >= entry.expires) return
+      const state = entry.state
+      if (state.checkpoint || state.nativeTask !== task || !state.nativeId || !state.executorDeviceId) return
+      const {runId, nativeId, executorDeviceId, context, branchRef, awaiting} = state
+      return {liveFollowup:true, runId, nativeId, task, executorDeviceId, context, branchRef,
+        pending:awaiting.map(row=>row.index)}
     },
     // Observing a follow-up is not a claim. Keep the old tool live until
     // its exact successor finishes. Concurrent claims and reuse of an ID

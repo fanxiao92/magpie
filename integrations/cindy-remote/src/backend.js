@@ -184,6 +184,8 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         request.quotaScope = quotaScope
         if (recovery && request.toolBoundary) recovery.toolBoundary = true
         const transcript = request.transcript
+        const guestTask = connection.prepareRun
+          ? guestTaskId(account.device.id, region, row.shareId, request.guestSession ?? request.sessionKey) : undefined
         if (transcript?.at(-1)?.role === "tool") diagnostics?.mark({tool_result_pending:false})
         let continuation, fingerprint, followup, resultIndex, claimTools = request.tools
         const sessionFor = tools => request.sessionKey && transcriptKey([request.sessionKey, keyOf(row),
@@ -306,6 +308,12 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
           if (!checkpoint && followup && !timedOutBranch) {
             checkpoint = checkpoints.takeFollowup(claimKey, followup, diagnostics)
             diagnostics?.mark({followup_checkpoint_hit:!!checkpoint})
+            // Older Pi clients send tool images as separate user messages.
+            // Keep every user row intact, including actual instructions.
+            // Match the parked call and branch, never the attachment caption.
+            if (!checkpoint && guestTask) {
+              checkpoint = parked.guestFollowup(transcript[resultIndex].tool_call_id, followup, guestTask)
+            }
           }
           if (checkpoint?.runId && (fingerprint || followup)) {
             const suffix = resultSuffix(checkpoint,transcript,resultIndex)
@@ -315,6 +323,11 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
             recovery.resumed = true
             signal?.throwIfAborted()
             if (followup) {
+              if (checkpoint.liveFollowup) {
+                checkpoints.spendTool(claimKey, followup, diagnostics, {followup:true})
+                claimedRun = checkpoint.runId
+                diagnostics?.mark({followup_live_hit:true,tool_result_pending:true})
+              }
               parked.releaseCheckpoint(transcript[resultIndex].tool_call_id, followup, checkpoint.runId)
               diagnostics?.mark({followup_messages:transcript.length-resultIndex-1})
             }
@@ -327,7 +340,9 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               : connection.invoke(REMOTE_AGENT_CHANNEL, [{op:"close",runId:checkpoint.runId,mode:"close",reason:"navigation"}]), signal)
             if (!confirmedClose(result)) throw diagnosticError("session_closed")
             signal?.throwIfAborted()
-            recovery.resumed = false
+            // The in-memory binding has no rollback checkpoint. A failed
+            // resume cannot authorize a fresh send or a second allocation.
+            recovery.resumed = !!checkpoint.liveFollowup
             if (pressurePlan) {
               // Only the foreground send may consume this reservation.
               continuation.state = undefined
@@ -353,7 +368,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
         if (binding?.branchRef) request.branchRef = binding.branchRef
         delete request.retryBinding
         let history = binding ? {task:binding.task, executorDeviceId:binding.executorDeviceId, resume:binding.nativeId, claim:binding.claim, checkpoint:!!binding.fromCheckpoint,
-          cancelled:binding.cancelled, compactedTool:binding.compactedTool,
+          liveFollowup:binding.liveFollowup, cancelled:binding.cancelled, compactedTool:binding.compactedTool,
           expectedWindow:binding.context?.window ?? selected.context} : {}
         if (binding?.followup || binding?.compactedTool) {
           const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base")
@@ -386,8 +401,7 @@ export function shareBackend({ bridge, account, region, share, holdReload, check
               imageTokens:imageAllowance(prior ? transcript.slice(-1) : rows),
               increment:prior ? continuation.result : prompt}
           }
-          const taskId = connection.prepareRun && attempt?.sessionId === recovery?.sessionId
-            ? guestTaskId(account.device.id, region, row.shareId, request.guestSession ?? request.sessionKey) : undefined
+          const taskId = attempt?.sessionId === recovery?.sessionId ? guestTask : undefined
           return askCindyShare(connection, { providerId: row.providerId, model: route.model, taskId,
             agentKind: route.agentKind, engineTools:selected.toolCall===true, contextWindowBudget: selected.contextWindowBudget,
             prompt, imageRows:rows, instructions: request.instructions, tools: request.tools, ...thinking,

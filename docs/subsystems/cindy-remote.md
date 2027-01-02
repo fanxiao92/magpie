@@ -202,8 +202,11 @@ See the [Pi adapter tests](../../integrations/pi-magpie/test/tool-images.test.mj
 
 ## Retiring a replaced tool run
 
-A fresh Pi branch with a completed tool and a following user message
-can supersede one parked run. The [continuation store](../../integrations/cindy-remote/src/continuations.js)
+For transports without an exclusive guest task, a fresh Pi branch with
+a completed tool and a following user message can supersede one parked run.
+For a direct guest, see [Pi guest follow-ups](#pi-guest-follow-ups-in-0159).
+
+The [continuation store](../../integrations/cindy-remote/src/continuations.js)
 matches the scoped call and prefix digest and checks the original entry
 again at completion. A successful final reply or a newly parked tool
 releases the old heartbeat and reload hold and closes its run. A failed,
@@ -744,7 +747,7 @@ Agent-Net capability keep their non-retryable responses.
 
 A task has one writer. During admission or teardown one independent caller
 may wait up to two seconds for the reservation to clear. An active writer
-(including a parked tool handoff) cannot be replaced. A late cancelled grant
+(including a parked tool handoff) cannot be displaced by a competing open. A late cancelled grant
 is released before ownership changes. Two empty renewal retries retain the
 original executor and never move the expiry deadline without a new grant.
 
@@ -758,3 +761,32 @@ rebuilding a native session.
 A rejection while acquiring a guest run cannot invalidate a saved session.
 The [backend](../../integrations/cindy-remote/src/backend.js) keeps that failure
 out of history reconstruction, so it cannot double the allocation budget.
+
+### Pi guest follow-ups in 0.1.59
+
+An inline image result with a matching call and prefix continues the parked
+run by MCP reply. A different guest branch with the same call ID cannot evict
+that run. A tool result followed by user rows is a different operation. Older
+Pi clients can put images in those rows. [The backend](../../integrations/cindy-remote/src/backend.js)
+preserves their roles, text and image order even when a caption looks like a
+generated label. Only the Pi adapter has the original tool result to compare.
+
+After a checkpoint miss, [guestFollowup](../../integrations/cindy-remote/src/continuations.js)
+can supply a still-live native binding for the exact scoped call, prefix
+and task. Before closing, the backend validates the remaining results and
+spends the same exclusive receipt used by direct replies. Only the receipt
+marker persists. A competing callback cannot send the same result again.
+The gateway requires an acknowledged close, the original executor and
+native session, and a verified context budget. It sends the outstanding
+suffix once
+and never falls back to replaying history after a failed live restore.
+Diagnostics distinguish `followup_live_hit` from a persisted checkpoint hit.
+
+[Guest admission](../../integrations/cindy-remote/src/guest-execution.js)
+reports `guest_task_busy` or `guest_run_busy` for a writer conflict, with
+the run ID collision taking precedence when both keys match.
+[Open admission](../../integrations/cindy-remote/src/open-gate.js) reserves
+`open_queue_full` for the per-peer waiting limit and reports `open_peer_limit`
+for the peer table bound. These HTTP 409 responses disable automatic retry.
+The [guest handoff tests](../../integrations/cindy-remote/test/shared-connections.test.mjs)
+exercise both image layouts, cancellation, concurrent claims and restart.

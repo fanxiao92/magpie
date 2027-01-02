@@ -530,3 +530,9 @@ A signed-in directory still loading may return 503 and Retry-After.
 Respect the delay. A 422 for a pending tool, unconfirmed summary, denied
 share or missing subscription must not trigger a blind retry. A structured
 busy start can reopen once after the original run closes, before any send.
+
+### Pi 工具回传与并发诊断（0.1.59）
+
+工具图片随工具结果返回时，Magpie 在原运行中直接答复。旧版 Pi 可能把图片放在后续用户消息里。此时 Magpie 保留图片和追问，按会话、历史和工具调用匹配内存中的原任务。只有原运行确认关闭、执行机和原生会话一致、上下文余量充足时，才发送尚未处理的结果和后续消息。恢复失败会停止，不自动重做工具。
+
+遇到 HTTP 409 时请先核对原任务进度，保留已有工具结果。`guest_task_busy` 表示同一任务已有写入者，`guest_run_busy` 表示运行标识冲突。`open_peer_limit` 表示跟踪的远端主机数达到上限。只有 `open_queue_full` 表示目标主机的打开队列已满。

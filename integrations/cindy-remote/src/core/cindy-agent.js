@@ -320,6 +320,7 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
       connection = bound;
       mayClose = true;
       signal = bound.signal;
+      if (history?.liveFollowup && bound.executorDeviceId !== history.executorDeviceId) throw diagnosticError("session_missing");
       caps = bound.caps ?? caps;
       diagnostics?.mark({ guest_direct: plugin || !!bound.executorDeviceId, ...(plugin && {guest_acp:true, acp_text_only:textOnly}), guest_agent_net: bound.transport?.linked === true });
     }
@@ -573,7 +574,8 @@ export async function* askCindyShare(connection, { providerId, model, prompt, im
             try {
               const ack = await invoke({ op: "call", runId, callId, method: "send", payload: sendPayload });
               if (ack === false || ack?.ok === false || ack?.accepted === false) quotaBlocked = true;
-              if (history?.claim) acknowledgeTool(ack);
+              if (history?.claim || history?.liveFollowup) acknowledgeTool(ack);
+              if (history?.liveFollowup && acknowledgedTool) diagnostics?.mark({tool_result_pending:false});
             } catch (error) {
               // Only this send's explicit transport receipt proves it never
               // reached the wire. A failed later poll cannot clear this flag.

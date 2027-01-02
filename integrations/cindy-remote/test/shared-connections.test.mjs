@@ -2,6 +2,9 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import * as shares from "../src/core/cindy-shares.js"
 import { randomUUID } from "node:crypto"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
 import manifest from "../package.json" with {type:"json"}
 import { shareBackend } from "../src/backend.js"
 import { chatResponse } from "../src/chat.js"
@@ -273,7 +276,7 @@ test("a rejected socket warmup is shared and the next checkout can recover",asyn
   lease.close()
 })
 
-test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, native follow-up and host replacement",async t=>{
+async function piHandoff(t, {reads=1, close, worker, checkpointDir, native, tokens=500}={}) {
   const calls=[], versions=[], pending=new Map(), logs=[]
   const row={...share(), providerId:"p",owner:{displayName:"fixture"}}
   const owner=providerShareHostPeer(row.shareId,row.hostDeviceId)
@@ -281,27 +284,28 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
   const caps={version:1,agents:[{kind:"pi",available:true}],virtualWorkspace:true,
     localApplication:true,maxRuns:4,uploadChunkBytes:524288,maxPayloadBytes:67108864}
   const by=op=>calls.filter(c=>c.op===op)
-  let sentTool=false
+  let remaining=reads
   const remote=async (peer,{channel,args:[op]})=>{
     if(channel==="maker:provider:list") {
       assert.equal(peer,owner)
-      return {providers:[{id:"p",models:{pi:[{id:"model",contextWindow:272000}]}}]}
+      return {providers:[{id:"p",models:{pi:[{id:"model",contextWindow:272000,supportsImageInput:true}]}}]}
     }
     assert.equal(channel,REMOTE_AGENT_CHANNEL)
     calls.push({peer,...op})
-    if(op.op==="allocate") return {deviceId:"worker",linkedShareExecutor:true,generation:randomUUID(),leaseDurationMs:90000}
-    if(op.op==="caps") return {...caps,directGuestExecution:peer===executor}
-    if(op.op==="open") pending.set(op.runId,[{t:"started",handle:{id:"native"}}])
-    if(op.method==="send"){
+    if(op.op==="allocate") return {deviceId:worker?.() ?? "worker",linkedShareExecutor:true,generation:randomUUID(),leaseDurationMs:90000}
+    if(op.op==="caps") return {...caps,directGuestExecution:peer!==owner}
+    if(op.op==="open") pending.set(op.runId,[{t:"started",handle:{id:native?.() ?? "native"}}])
+    if(op.op==="close" && close) return close(op)
+    if(op.method==="getContextUsage") pending.get(op.runId).push({t:"result",callId:op.callId,ok:true,
+      value:{maxTokens:272000,totalTokens:tokens}})
+    if(op.method==="send" || op.op==="reply"){
       const frames=pending.get(op.runId)
-      frames.push({t:"result",callId:op.callId,ok:true})
-      if(!sentTool) {
-        sentTool=true
+      if(op.method==="send") frames.push({t:"result",callId:op.callId,ok:true})
+      if(remaining-- > 0) {
         frames.push({t:"request",requestId:randomUUID(),request:{type:"http",method:"POST",path:"/mcp/pi_client",headers:[],
           body:Buffer.from(JSON.stringify({id:42,method:"tools/call",params:{name:"read",arguments:{}}})).toString("base64")}})
       } else frames.push({t:"event",event:{type:"done",data:{result:"finished"}}})
     }
-    if(op.op==="reply") pending.get(op.runId).push({t:"event",event:{type:"done",data:{result:"finished"}}})
     if(op.op==="poll") {
       const {runId,cursor}=op.runs[0]
       const frames=pending.get(runId).splice(0)
@@ -312,20 +316,29 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
     return {}
   }
   fixture(t,{remote,versions})
-  const create=()=>shareBackend({bridge:{close(){}},account:account(),region:"cn",
+  const create=()=>shareBackend({bridge:{close(){}},account:account(),region:"cn",checkpointDir,
     connect:checkout,list:async()=>({...session(),shares:[row]})})
   let backend=create()
   t.after(()=>backend.close())
   const [route]=await backend.catalog()
   const messages=[{role:"user",content:"fixture"}]
-  async function ask(){
+  async function request(signal,stream=false){
     const d=createDiagnostics({write:line=>logs.push(JSON.parse(line.slice(line.indexOf("{"))))})
-    const body={model:route.id,messages,tools:[{type:"function",function:{name:"read",parameters:{type:"object"}}}]}
-    const response=await chatResponse(body,route,backend,undefined,d,["pi-task",null])
+    const body={model:route.id,messages,stream,tools:[{type:"function",function:{name:"read",parameters:{type:"object"}}}]}
+    return chatResponse(body,route,backend,signal,d,["pi-task",null])
+  }
+  async function ask(){
+    const response=await request()
     const data=await response.json()
     assert.equal(response.status,200,JSON.stringify(data.error))
     return data.choices[0].message
   }
+  return {calls,by,versions,logs,messages,ask,request,owner,executor,
+    async restart(){await backend.close();backend=create()}}
+}
+
+test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, native follow-up and host replacement",async t=>{
+  const {calls,by,versions,logs,messages,ask,owner,executor,restart}=await piHandoff(t)
   const first=await ask()
   assert.equal(by("direct-release").length,0)
   messages.push(first,{role:"tool",tool_call_id:first.tool_calls[0].id,content:"x".repeat(75000)})
@@ -340,8 +353,7 @@ test("Pi uses the allocated executor across HTTP tool handoff, chunk upload, nat
   assert.equal((await ask()).content,"finished")
   assert.equal(by("allocate")[1].preferredExecutorDeviceId,"worker")
   assert.equal(by("open")[1].payload.json.options.resumeSessionId,"native")
-  await backend.close()
-  backend=create()
+  await restart()
   messages.splice(0,messages.length,{role:"user",content:"new request after host replacement"})
   assert.equal((await ask()).content,"finished")
   assert.equal(new Set(by("allocate").map(op=>op.sessionId)).size,1)
@@ -455,4 +467,203 @@ test("a cross-region or guest-only account cannot request a legacy guest session
     await assert.rejects(shares.receivedShares(acct,null,settings),e=>classifyFailure(e).reason==="agent_net_required")
     assert.equal(sent,0)
   }
+})
+
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRcsAAAAASUVORK5CYII="
+const gif="R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+const media=[["image/png",png],["image/gif",gif]]
+const pictures=()=>media.map(([mime,data])=>({type:"image_url",image_url:{url:"data:"+mime+";base64,"+data}}))
+const attachment=()=>({role:"user",content:[{type:"text",text:"Attached image(s) from tool result:"},...pictures()]})
+const sends=f=>f.by("call").filter(op=>op.method==="send")
+async function readResult(f,inline=false) {
+  const assistant=await f.ask()
+  const tool={role:"tool",tool_call_id:assistant.tool_calls[0].id,content:"synthetic read result"}
+  if(inline) tool.content=[{type:"text",text:tool.content},...pictures()]
+  f.messages.push(assistant,tool)
+}
+
+test("Pi inline images return to two consecutive reads on the same guest run",async t=>{
+  const f=await piHandoff(t,{reads:2})
+  await readResult(f,true)
+  await readResult(f,true)
+  assert.equal((await f.ask()).content,"finished")
+  assert.equal(f.by("allocate").length,1)
+  assert.equal(f.by("open").length,1)
+  assert.equal(sends(f).length,1)
+  assert.equal(f.by("reply").length,2)
+  for(const op of f.by("reply")){
+    assert.equal(op.runId,f.by("open")[0].runId)
+    const {result}=JSON.parse(Buffer.from(op.payload.json.body,"base64").toString())
+    assert.deepEqual(result.content.filter(b=>b.type==="image").map(b=>[b.mimeType,b.data]),media)
+  }
+  assert.equal(f.by("direct-release").length,1)
+})
+
+for(const extra of [false,true]) test("legacy Pi images resume a live guest without a checkpoint, extra user="+extra,async t=>{
+  const f=await piHandoff(t)
+  await readResult(f)
+  assert.equal(f.logs.at(-1).run_parked,true)
+  assert.notEqual(f.logs.at(-1).checkpoint_saved,true)
+  f.messages.push(attachment())
+  if(extra)f.messages.push({role:"user",content:"also verify"})
+  assert.equal((await f.ask()).content,"finished")
+  const log=f.logs.at(-1)
+  assert.equal(log.followup_checkpoint_hit,false)
+  assert.equal(log.followup_live_hit,true)
+  assert.equal(log.tool_result_acknowledged,true)
+  assert.equal(log.tool_result_pending,false)
+  assert.equal(log.terminal_seen,true)
+  assert.equal(log.followup_messages,extra?2:1)
+  assert.equal(log.history_resumed,true)
+  assert.equal(log.replayed,false)
+  assert.equal(f.by("reply").length,0)
+  assert.equal(f.by("open").length,2)
+  assert.equal(f.by("allocate")[1].sessionId,f.by("allocate")[0].sessionId)
+  assert.equal(f.by("allocate")[1].preferredExecutorDeviceId,"worker")
+  assert.equal(f.by("open")[1].payload.json.options.resumeSessionId,"native")
+  assert.ok(f.calls.indexOf(f.by("close")[0])<f.calls.indexOf(f.by("allocate")[1]))
+  assert.equal(sends(f).length,2)
+  const message=sends(f)[1].payload.json[0]
+  assert.deepEqual(message.attachments.map(a=>a.data),[png,gif])
+  const text=message.content[0].text
+  assert.doesNotMatch(text,/fixture/)
+  assert.match(text,/synthetic read result/)
+  assert.equal(text.includes("also verify"),extra)
+  assert.equal(f.by("direct-release").length,2)
+  assert.ok(!JSON.stringify(f.logs).includes(png))
+})
+
+test("a changed prefix cannot replace the active guest or consume its valid result",async t=>{
+  const f=await piHandoff(t)
+  await readResult(f)
+  f.messages.push(attachment())
+  f.messages[0].content="edited"
+  const response=await f.request()
+  assert.equal(response.status,409)
+  assert.equal((await response.json()).error.reason,"guest_task_busy")
+  assert.equal(f.by("close").length,0)
+  f.messages[0].content="fixture"
+  f.messages.pop()
+  assert.equal((await f.ask()).content,"finished")
+  assert.equal(f.by("reply").length,1)
+  assert.equal(sends(f).length,1)
+})
+
+for(const disk of [false,true]) test("simultaneous image callbacks spend one receipt, disk="+disk,async t=>{
+  const checkpointDir=disk ? await mkdtemp(join(tmpdir(),"mp-guest-images-")) : undefined
+  if(disk)t.after(()=>rm(checkpointDir,{recursive:true,force:true}))
+  const entered=Promise.withResolvers(), release=Promise.withResolvers()
+  const f=await piHandoff(t,{checkpointDir,close:()=>{entered.resolve();return release.promise}})
+  await readResult(f)
+  f.messages.push(attachment())
+  const first=f.request()
+  try{
+    await entered.promise
+    const second=await f.request()
+    assert.equal((await second.json()).error.reason,"checkpoint_duplicate")
+    assert.equal(f.by("open").length,1)
+    assert.equal(f.by("close").length,1)
+    assert.equal(f.by("allocate").length,1)
+  }finally{release.resolve({})}
+  assert.equal((await first).status,200)
+  if(disk){
+    const files=await readdir(checkpointDir)
+    assert.equal(files.filter(n=>n.endsWith(".used")).length,1)
+    assert.equal(files.some(n=>n.endsWith(".tool.bin")),false)
+    await f.restart()
+  }
+  for(const asTool of [false,true]){
+    if(asTool)f.messages.pop()
+    const response=await f.request()
+    assert.equal((await response.json()).error.reason,"checkpoint_duplicate")
+  }
+  assert.equal(sends(f).length,2)
+  assert.equal(f.by("reply").length,0)
+  assert.equal(f.by("open").length,2)
+})
+
+for(const mode of ["refused close","lost close","cancel","executor","native","budget"]) {
+  test("a live tool follow-up stops before send on "+mode,async t=>{
+    const ctl=new AbortController()
+    let worker="worker", native="native"
+    const f=await piHandoff(t,{worker:()=>worker,native:()=>native,tokens:mode==="budget"?244000:500,
+      close:()=>{
+        if(mode==="refused close")return {closed:false}
+        if(mode==="lost close")throw Object.assign(new Error("fixture"),{code:"NOT_CONNECTED"})
+        if(mode==="cancel")ctl.abort()
+        return {}
+      }})
+    await readResult(f)
+    if(mode==="executor")worker="different"
+    if(mode==="native")native="different"
+    f.messages.push(attachment())
+    const response=await f.request(ctl.signal)
+    assert.notEqual(response.status,200)
+    assert.equal(sends(f).length,1)
+    assert.equal(f.by("open").length,["native","budget"].includes(mode)?2:1)
+    assert.equal(f.by("reply").length,0)
+    assert.equal(f.logs.at(-1).replayed,false)
+    assert.equal(f.logs.at(-1).model_send_attempts,0)
+    assert.notEqual(f.logs.at(-1).history_fallback,true)
+    assert.equal(f.by("direct-release").length,f.by("allocate").length)
+    const duplicate=await f.request()
+    assert.equal((await duplicate.json()).error.reason,"checkpoint_duplicate")
+    assert.equal(sends(f).length,1)
+  })
+}
+
+test("a streaming follow-up preserves a genuine user message after an inline tool image",async t=>{
+  const f=await piHandoff(t)
+  await readResult(f,true)
+  f.messages.push({role:"user",content:"Please compare the two images."})
+  const result=await f.request(undefined,true)
+  assert.equal(result.status,200)
+  assert.match(await result.text(),/finished/)
+  const message=sends(f)[1].payload.json[0]
+  assert.match(message.content[0].text,/Please compare the two images\./)
+  assert.deepEqual(message.attachments.map(a=>a.data),[png,gif])
+  assert.equal(f.by("reply").length,0)
+  assert.equal(f.logs.at(-1).terminal_seen,true)
+})
+
+test("an edited inline reply cannot evict an active guest or steal the next valid callback",async t=>{
+  const f=await piHandoff(t)
+  await readResult(f,true)
+  f.messages[0].content="edited"
+  const response=await f.request()
+  assert.equal(response.status,409)
+  assert.equal((await response.json()).error.reason,"guest_task_busy")
+  assert.equal(f.by("close").length,0)
+  f.messages[0].content="fixture"
+  assert.equal((await f.ask()).content,"finished")
+  assert.equal(f.by("reply").length,1)
+  assert.equal(sends(f).length,1)
+})
+
+test("consecutive legacy reads only send images from the current tool boundary",async t=>{
+  const f=await piHandoff(t,{reads:2})
+  for(const block of pictures()){
+    await readResult(f)
+    f.messages.push({role:"user",content:[attachment().content[0],block]})
+  }
+  assert.equal((await f.ask()).content,"finished")
+  assert.equal(new Set(f.by("allocate").map(op=>op.sessionId)).size,1)
+  assert.equal(f.by("reply").length,0)
+  assert.deepEqual(sends(f).slice(1).map(op=>op.payload.json[0].attachments.map(a=>a.data)),[[png],[gif]])
+  assert.deepEqual(f.by("open").slice(1).map(op=>op.payload.json.options.resumeSessionId),["native","native"])
+  assert.equal(f.by("direct-release").length,3)
+})
+
+test("two identical inline callbacks produce one MCP reply and no second send",async t=>{
+  const f=await piHandoff(t)
+  await readResult(f,true)
+  const responses=await Promise.all([f.request(),f.request()])
+  assert.deepEqual(responses.map(r=>r.status).sort(),[200,422])
+  const refused=responses.find(r=>r.status!==200)
+  assert.equal((await refused.json()).error.reason,"checkpoint_duplicate")
+  assert.equal(f.by("allocate").length,1)
+  assert.equal(f.by("open").length,1)
+  assert.equal(sends(f).length,1)
+  assert.equal(f.by("reply").length,1)
+  assert.equal(f.by("direct-release").length,1)
 })

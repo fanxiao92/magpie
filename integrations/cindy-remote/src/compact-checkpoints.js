@@ -396,17 +396,19 @@ export function createCheckpoints({directory, now=Date.now, ttl=maxAge}={}) {
     take(scope,digest,diagnostics) { return take(scope,digest,diagnostics) },
     // A first, uncompacted handoff may have no restorable native handle.
     // Spend its exact call before delivery too, without storing any payload.
-    spendTool(scope,fingerprint,diagnostics) {
+    spendTool(scope,fingerprint,diagnostics,{followup=false}={}) {
       const name = nameOf(scope,fingerprint)
       if (!directory) {
         if (receipts.get(name)?.until > now()) duplicate(diagnostics)
-        remember(receipts,name,{until:now()+ttl})
+        remember(receipts,name,{until:now()+ttl,followup})
         return
       }
       try {
         mkdirSync(directory,{recursive:true,mode:0o700})
         maintain(diagnostics)
-        writeFileSync(join(directory,name.slice(0,64)+".used"),"",{flag:"wx",mode:0o600})
+        // A follow-up owns both forms of this callback, including another
+        // follow-up on a different host. Use the same marker as consume().
+        writeFileSync(join(directory,name.slice(0,64)+".used"),followup ? "1" : "",{flag:"wx",mode:0o600})
       } catch (error) {
         if (error.code === "EEXIST") duplicate(diagnostics)
         diagnostics?.mark({checkpoint_error:true})

@@ -226,6 +226,7 @@ export async function connectShare(account, session, share, { signal, shared = f
   async function closeCheckpoint(record, agentKind, model) {
     const op = { op: "close", runId: record.runId, mode: "close", reason: "navigation" };
     if (router.has(record.runId)) return invoke(REMOTE_AGENT_CHANNEL, [op]);
+    if (record.liveFollowup) throw diagnosticError("session_closed");
     check();
     signal?.throwIfAborted();
     // Never guess an owner route for an old record without an executor.
