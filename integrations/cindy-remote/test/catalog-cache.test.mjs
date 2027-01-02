@@ -96,11 +96,11 @@ test("outage has one half-open discovery, bounded backoff and no gateway retry o
   for (const [i,wait] of [5000,10000,30000,60000,120000,120000].entries()) {
     const many=await Promise.all(Array.from({length:6},()=>chat()))
     for(const result of many) {
-      assert.equal(result.status,422)
-      assert.equal(result.headers.get("x-should-retry"),"false")
+      assert.equal(result.status,503)
+      assert.equal(result.headers.get("retry-after"),String(wait/1000))
       const {error}=await result.json()
       assert.equal(error.reason,"connection_lost")
-      assert.equal(error.retryable,false)
+      assert.equal(error.retryable,true)
       assert.ok(!error.message.includes("private"))
     }
     time+=wait-1

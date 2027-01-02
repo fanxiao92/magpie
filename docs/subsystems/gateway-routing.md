@@ -5031,3 +5031,9 @@ go test -tags nogui ./internal/provider -run 'TestGroup|TestCodexCreditsSwitch|T
 
 The gateway's `TestMain` gives the package a home of its own, so these tests
 never read real providers or accounts.
+### Cindy Remote admission cooldown
+
+For Cindy Remote only, [routing](../../internal/gateway/gateway.go) releases
+a held 503 with Retry-After once. The caller controls the next attempt.
+An unavailable Agent-Net directory uses the background listing's 35-second
+initial interval. Other providers keep their existing retry policy.

@@ -5525,6 +5525,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			break
 		}
 		hw.settle()
+		// Cindy already bounded admission and catalog recovery. Forward the
+		// cooldown once, before generic same-provider and fallback retries.
+		if c.p.ID == "cindy-remote" && hw.status == http.StatusServiceUnavailable && hw.header.Get("Retry-After") != "" {
+			hw.release()
+		}
 		if hw.handedOver {
 			// its refusal came after its reasoning went to the agent: the
 			// next try's stream follows it as the same reply
@@ -7414,8 +7419,8 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		// would repeat the same failed routing decision six times.
 		if p.ID == "cindy-remote" && plugin.CindyCatalogUnavailable(p.ListError()) {
 			msg := "Cindy Remote: Agent-Net 分享连接暂不可用，正在后台恢复目录。本次未发送推理请求。"
-			w.Header().Set("X-Should-Retry", "false")
-			return writeError(w, from, http.StatusUnprocessableEntity, msg), msg
+			w.Header().Set("Retry-After", "35")
+			return writeError(w, from, http.StatusServiceUnavailable, msg), msg
 		}
 		msg := p.Name + " has no endpoint configured"
 		return writeError(w, from, 502, msg), msg

@@ -41,7 +41,7 @@ func TestCindyColdCatalogStopsBeforeEndpointRetry(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, req)
-	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "Agent-Net") {
-		t.Fatalf("expected a terminal catalog error, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != 503 || rec.Header().Get("Retry-After") != "35" || !strings.Contains(rec.Body.String(), "Agent-Net") {
+		t.Fatalf("expected a single catalog cooldown, got %d %s", rec.Code, rec.Body.String())
 	}
 }

@@ -734,3 +734,7 @@ replay a failed request elsewhere. See [network regressions](../../integrations/
 empty assignment from a missing capability. Only an explicit null gets the two
 extra initial allocation calls. The task, executor preference and cancellation
 scope stay fixed. Exhaustion reports `grant_unavailable`; explicit denials stop immediately.
+A temporary catalog disconnect or exhausted empty assignment before any
+dispatch returns 503 with Retry-After. Pending tools, resumed runs and
+summary work remain protected. Access revocation and explicit lack of
+Agent-Net capability keep their non-retryable responses.

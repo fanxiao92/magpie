@@ -465,3 +465,14 @@ test("persistent null, explicit denial and cancellation never fall through to op
     assert.equal(f.timers.size,0)
   }
 })
+test("allocation exhaustion is retryable only before tool, summary or model work",async()=>{
+  for (const key of ["clean","tool_result_pending","checkpoint_dispatched","send_dispatched","summary_pending","open_dispatched","run_resumed"]) {
+    const d=createDiagnostics({write(){}})
+    d.stage("capabilities")
+    if(key!=="clean")d.mark({[key]:true})
+    const response=errorResponse(diagnosticError("grant_unavailable"),true,d)
+    assert.equal(response.status,key==="clean"?503:422,key)
+    assert.equal(response.headers.get("retry-after"),key==="clean"?"5":null,key)
+    assert.equal((await response.json()).error.retryable,key==="clean")
+  }
+})
